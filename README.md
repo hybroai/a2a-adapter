@@ -4,6 +4,10 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
+<!-- yarkr:badges:start -->
+[![Indexed on Yarkr](https://api.yarkr.com/functions/v1/api/api/v1/badges/repos/hybroai/a2a-adapter/version.svg)](https://yarkr.com/arks/hybroai/a2a-adapter)
+<!-- yarkr:badges:end -->
+
 **Make any AI agent an A2A Protocol server: a few lines of Python for your own
 agent, or one command for a local agent like Claude Code or Pi.**
 
@@ -274,6 +278,40 @@ the same way you would without the adapter, in two ways:
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=hybroai/a2a-adapter&type=Date&legend=top-left&v=2)](https://www.star-history.com/?repos=hybroai%2Fa2a-adapter&type=date&legend=top-left)
+
+<!-- yarkr:install:start -->
+## Install with Yarkr
+
+This repo is indexed on [Yarkr](https://yarkr.com/arks/hybroai/a2a-adapter) as the ark [hybroai/a2a-adapter](https://yarkr.com/arks/hybroai/a2a-adapter), so its skills install into Claude Code, Codex, Cursor and other agent harnesses with one command.
+
+### CLI
+
+Install the whole ark, which Yarkr keeps equal to this repo:
+
+```bash
+npx yarkr-cli sync hybroai/a2a-adapter
+```
+
+Or add individual skills:
+
+```bash
+npx yarkr-cli add skill:hybroai/a2a-adapter/a2a-adapter
+npx yarkr-cli add skill:hybroai/a2a-adapter/verify
+npx yarkr-cli add skill:hybroai/a2a-adapter/verify-live
+```
+
+No Node.js? `curl -fsSL https://yarkr.com/install.sh | sh` (macOS, Linux) or `irm https://yarkr.com/install.ps1 | iex` (Windows PowerShell) installs `yarkr` as a standalone binary; then type `yarkr` in place of `npx yarkr-cli`.
+
+### MCP
+
+Connect your agent to the ark over MCP:
+
+```bash
+npx yarkr-cli mcp add hybroai/a2a-adapter
+```
+
+Or point any MCP client at `https://api.yarkr.com/functions/v1/api/mcp/o/hybroai/a2a-adapter`.
+<!-- yarkr:install:end -->
 
 ## License
 
