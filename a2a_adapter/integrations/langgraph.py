@@ -485,8 +485,8 @@ class LangGraphAdapter(BaseA2AAdapter):
         if self.state_key and self.state_key in state:
             return self._extract_value_text(state[self.state_key])
 
-        if "messages" in state:
-            messages = state["messages"]
+        messages = state.get("messages")
+        if messages is not None:
             if not isinstance(messages, list):
                 messages = [messages]
             # Select the latest AI message, matching invoke(): a channel
