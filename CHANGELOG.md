@@ -8,6 +8,19 @@ Conventional Commits. Earlier entries follow
 [Keep a Changelog](https://keepachangelog.com/). This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.7](https://github.com/hybroai/a2a-adapter/compare/v0.4.6...v0.4.7) (2026-12-02)
+
+
+### Bug Fixes
+
+* **langgraph:** preserve output when stream messages are null ([7c9d36f](https://github.com/hybroai/a2a-adapter/commit/7c9d36f3f4e56fb3cfe97bd3abe55b2be1e05967))
+* **langgraph:** preserve output when stream messages are null ([f6c4ba7](https://github.com/hybroai/a2a-adapter/commit/f6c4ba7751305555a1a02f4dc786f193c6c7f917))
+
+
+### Documentation
+
+* add AGENTS.md with code review rules ([c3d3439](https://github.com/hybroai/a2a-adapter/commit/c3d343915276d1f7646ee76c46b9d648104dcbac))
+
 ## [0.4.6](https://github.com/hybroai/a2a-adapter/compare/v0.4.5...v0.4.6) (2026-11-20)
 
 
