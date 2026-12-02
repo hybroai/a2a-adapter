@@ -7,6 +7,8 @@ metadata, and integration with to_a2a / build_agent_card / load_adapter.
 
 import asyncio
 import json
+from typing import TypedDict
+
 import pytest
 
 from a2a_adapter.base_adapter import InputRequired
@@ -751,6 +753,37 @@ async def test_stream_falls_through_to_output_keys_without_ai_message():
     for messages in ([], [TypedMessage("tool result", type="tool")]):
         graph = UpdatesGraph([{"agent": {"messages": messages, "output": "final"}}])
         assert await _collect(LangGraphAdapter(graph=graph)) == ["final"]
+
+
+@pytest.mark.asyncio
+async def test_nullable_message_state_streams_the_graph_output() -> None:
+    graph_module = pytest.importorskip("langgraph.graph")
+
+    class State(TypedDict, total=False):
+        question: str
+        messages: list[str] | None
+        output: str
+
+    def answer(state: State) -> State:
+        return {"messages": None, "output": f"Answer to {state['question']}"}
+
+    builder = graph_module.StateGraph(State)
+    builder.add_node("answer", answer)
+    builder.add_edge(graph_module.START, "answer")
+    builder.add_edge("answer", graph_module.END)
+    adapter = LangGraphAdapter(graph=builder.compile(), input_key="question")
+
+    assert await adapter.invoke("hello") == "Answer to hello"
+    assert [chunk async for chunk in adapter.stream("hello")] == ["Answer to hello"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("message", "expected"), [(0, ["0"]), (False, ["False"]), ("", ["final"])])
+async def test_stream_preserves_non_null_falsy_message_values(
+    message: int | bool | str, expected: list[str]
+) -> None:
+    graph = UpdatesGraph([{"agent": {"messages": message, "output": "final"}}])
+    assert await _collect(LangGraphAdapter(graph=graph)) == expected
 
 
 @pytest.mark.asyncio
