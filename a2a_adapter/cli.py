@@ -88,8 +88,9 @@ _OMP_MANAGED_OPTIONS = {
     "--model",
     "--approval-mode",
     "--max-time",
-    # Approves every tool call, silently overriding --approval-mode.
+    # Approve every tool call, silently overriding --approval-mode.
     "--auto-approve",
+    "--yolo",
 }
 _OMP_APPROVAL_MODES = ("always-ask", "always-ask-cached", "write", "yolo")
 _OPENCLAW_MANAGED_OPTIONS = {

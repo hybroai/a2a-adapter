@@ -342,6 +342,8 @@ def test_help_aliases_include_usage(argv, capsys):
         ("omp", "--approval-mode"),
         ("omp", "--max-time"),
         ("omp", "--auto-approve"),
+        ("omp", "--yolo"),
+        ("omp", "--yolo=true"),
         ("openclaw", "--message"),
         ("openclaw", "--message-file"),
         ("openclaw", "--message-file=prompt.md"),
