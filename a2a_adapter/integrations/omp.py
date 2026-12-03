@@ -260,6 +260,7 @@ class OmpRpcProcess:
             and self._process.returncode is None
             and self._failure is None
             and not self._closing
+            and not self._killed  # a kill may not be reaped yet
         )
 
     # ──── Startup ────

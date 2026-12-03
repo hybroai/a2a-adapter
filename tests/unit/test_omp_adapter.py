@@ -545,6 +545,18 @@ async def test_kill_children_now_kills_a_started_omp(omp, kills):
 
 
 @posix_only
+async def test_a_request_right_after_kill_children_now_starts_a_new_omp(omp, kills):
+    """No wait for the exit to be reaped: the killed omp must not be reused."""
+    fake, adapter = omp()
+    assert await _drain(adapter, "first", "t1") == ["ok"]
+    pid = fake.pid
+    adapter.kill_children_now()
+    assert await _drain(adapter, "again", "t2") == ["ok"]
+    assert fake.pid != pid
+    assert await wait_dead(pid)
+
+
+@posix_only
 async def test_cancel_with_no_active_task_returns(omp):
     _, adapter = omp()
     began = time.monotonic()
