@@ -572,7 +572,7 @@ async def test_close_during_an_active_turn_ends_it_and_reaps_omp(omp, kills):
     process = adapter._rpc._process
     began = time.monotonic()
     await asyncio.wait_for(adapter.close(), 15)
-    assert time.monotonic() - began < 10
+    assert time.monotonic() - began < 3  # well under the 5 s grace: no abort wait
     with pytest.raises(OmpProcessLostError) as caught:
         await asyncio.wait_for(task, 10)
     assert caught.value.accepted is True
