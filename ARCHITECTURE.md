@@ -116,11 +116,14 @@ that moves itself into a new session escapes the group, unless the adapter
 sets `_kill_detached_descendants` (Antigravity does, since `agy` starts each
 tool command in a session of its own): on a kill it then stops the CLI's
 group, finds its descendants with `ps`, and kills those outside the group
-first. Windows still kills only the direct child.
+first. Windows still kills only the direct child. `OmpAdapter`, which runs its
+own long-lived process, spawns omp the same way (its tools background jobs in
+process groups of their own) and always kills with SIGKILL while omp is alive,
+since a sweep finds nothing once omp has exited.
 A cancel that finds no running CLI queues a per-task marker; the executor
 calls `_release_task(task_id)` once the task's `execute()` and `cancel()`
 have both finished, so unconsumed markers do not pile up. Adapters that keep
-their own per-task cancel markers (Pi, DeepSeek Harness) override it.
+their own per-task cancel markers (Pi, omp, DeepSeek Harness) override it.
 `timeout` bounds the whole run for both invoke and stream (a streaming CLI
 that keeps printing still stops at the deadline). The stale-session retry
 gets a fresh budget.
@@ -200,7 +203,7 @@ first address silently drops packets can time out instead of falling back.
 
 The `a2a-adapter` console script is intentionally thin:
 
-- Supports `pi`, `codex`, `claude`, `antigravity`, `openclaw`, and `dsh` (DeepSeek Harness)
+- Supports `pi`, `omp`, `codex`, `claude`, `antigravity`, `openclaw`, and `dsh` (DeepSeek Harness)
 - Resolves the working directory and A2A server settings
 - Passes native agent arguments after `--` into the selected adapter
 - Rejects protocol/session flags owned by the adapter
@@ -242,6 +245,7 @@ Each adapter extends `BaseA2AAdapter` with framework-specific logic:
 | `HermesAdapter` | Gateway pattern: `SessionDB` + `AIAgent.run_conversation()` in a thread pool; requires Hermes on `PYTHONPATH`. A canceled run keeps its conversation's lock until its thread ends, so the next message waits, with no limit, for a tool call that has not returned | Yes (callback → queue) |
 | `OllamaAdapter` | Wraps `OllamaClient` HTTP client (`/api/chat`) | Yes (NDJSON streaming) |
 | `PiAdapter` | One persistent `pi --mode rpc` process and session | Yes (JSONL events) |
+| `OmpAdapter` | One persistent `omp --mode rpc` process and session; the stdout reader drives each turn's state, one abort per turn | Yes (JSONL events) |
 | `DeepSeekHarnessAdapter` | One `deepseek-harness-sdk` runtime (`dsh` over stdio JSON-RPC) on a single worker thread; one durable session per `context_id`; streams each assistant message | Yes |
 | `DeepSeekHarnessHeadlessAdapter` | `dsh --profile headless` subprocess, task on stdin; stateless by design, every turn is a fresh dsh session | No |
 | `CallableAdapter` | Direct function call | Optional |
@@ -288,6 +292,7 @@ a2a_adapter/
     ├── hermes.py        # HermesAdapter (Hermes Agent gateway pattern)
     ├── deepseek_harness.py  # DeepSeekHarnessAdapter (DeepSeek Harness SDK runtime)
     ├── deepseek_harness_headless.py  # DeepSeekHarnessHeadlessAdapter (stateless dsh CLI)
+    ├── omp.py           # OmpAdapter (oh-my-pi) and its persistent JSONL RPC runtime
     └── pi.py            # PiAdapter and internal persistent JSONL RPC runtime
 ```
 

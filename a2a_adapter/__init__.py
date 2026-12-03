@@ -46,6 +46,7 @@ _ADAPTER_LAZY_MAP = {
     "AntigravityAdapter": (".integrations.antigravity", "AntigravityAdapter"),
     "HermesAdapter": (".integrations.hermes", "HermesAdapter"),
     "PiAdapter": (".integrations.pi", "PiAdapter"),
+    "OmpAdapter": (".integrations.omp", "OmpAdapter"),
     "DeepSeekHarnessAdapter": (".integrations.deepseek_harness", "DeepSeekHarnessAdapter"),
     "DeepSeekHarnessHeadlessAdapter": (
         ".integrations.deepseek_harness_headless",
@@ -115,6 +116,7 @@ __all__ = [
     "AntigravityAdapter",
     "HermesAdapter",
     "PiAdapter",
+    "OmpAdapter",
     "DeepSeekHarnessAdapter",
     "DeepSeekHarnessHeadlessAdapter",
 ]

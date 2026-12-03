@@ -7,7 +7,7 @@ Get your first A2A agent running in under 5 minutes.
 | You have... | Use | Go to |
 |---|---|---|
 | Your own agent code, or a LangChain / LangGraph / CrewAI / n8n agent | the **Python SDK** | [Path 1](#path-1-make-your-own-agent-a2a-compatible-sdk) |
-| A local agent you already run in a terminal: Claude Code, Codex, Antigravity CLI, Pi, or OpenClaw | the **CLI** | [Path 2](#path-2-start-a-local-agent-with-one-command-cli) |
+| A local agent you already run in a terminal: Claude Code, Codex, Antigravity CLI, Pi, omp, or OpenClaw | the **CLI** | [Path 2](#path-2-start-a-local-agent-with-one-command-cli) |
 
 Both need Python 3.11+ and produce the same kind of A2A server.
 
@@ -198,7 +198,7 @@ The A2A SDK automatically:
 
 ## Path 2: Start a Local Agent with One Command (CLI)
 
-Use this path to put a classic local agent (Claude Code, Codex, Antigravity CLI, Pi, or OpenClaw)
+Use this path to put a classic local agent (Claude Code, Codex, Antigravity CLI, Pi, omp, or OpenClaw)
 on A2A without writing code.
 
 ### Step 1: Install the CLI
@@ -229,6 +229,7 @@ a2a-adapter claude --port 9010
 a2a-adapter pi --port 9012
 a2a-adapter codex --port 9011
 a2a-adapter antigravity --port 9014
+a2a-adapter omp --port 9015
 a2a-adapter openclaw --port 9008
 ```
 
@@ -240,6 +241,7 @@ a2a-adapter claude --port 9010 -- --model <model>
 a2a-adapter pi --port 9012 -- --model <model> --thinking high
 a2a-adapter codex --port 9011 -- --model <model> --sandbox workspace-write
 a2a-adapter antigravity --port 9014 -- --model <model>
+a2a-adapter omp --port 9015 --model <model> -- --thinking high
 a2a-adapter openclaw --port 9008 --agent-id main --thinking high
 ```
 
@@ -248,7 +250,7 @@ agent non-interactively, as you, in the `--cwd` folder, so it uses the agent's
 normal config files (for example `~/.claude/settings.json` and `CLAUDE.md`, or
 `~/.codex/config.toml` and `AGENTS.md`, or `~/.gemini/antigravity-cli/settings.json`). Edit those for lasting settings, and
 use flags after `--` for settings that apply only to this server. Changes apply
-to the next request, except for Pi, which needs a server restart.
+to the next request, except for Pi and omp, which need a server restart.
 
 The server binds to `127.0.0.1:9000` unless you pass `--host`/`--port`. Its
 Agent Card is named after the agent and the folder it works in, such as
@@ -348,6 +350,7 @@ asyncio.run(main())
 | OpenClaw | `OpenClawAdapter` | - |
 | Ollama | `OllamaAdapter` | Yes |
 | Pi | `PiAdapter` | Yes |
+| omp (oh-my-pi) | `OmpAdapter` | Yes |
 | Hermes | `HermesAdapter` | Yes |
 | Any function | `CallableAdapter` | Optional |
 | Custom class | `BaseA2AAdapter` | Optional |

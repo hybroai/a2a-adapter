@@ -16,6 +16,7 @@ from .integrations.claude_code import ClaudeCodeAdapter
 from .integrations.codex import CodexAdapter
 from .integrations.deepseek_harness import _INSTALL_HINT as _DSH_INSTALL_HINT
 from .integrations.deepseek_harness import DeepSeekHarnessAdapter, resolve_dsh_bin
+from .integrations.omp import OmpAdapter
 from .integrations.openclaw import OpenClawAdapter, VALID_THINKING_LEVELS
 from .integrations.pi import PiAdapter
 from .server import serve_agent
@@ -65,6 +66,36 @@ _ANTIGRAVITY_MANAGED_OPTIONS = {
     "-c",
     "--disable-slash-commands",
 }
+_OMP_MANAGED_OPTIONS = {
+    "--mode",
+    "--print",
+    "-p",
+    "--continue",
+    "-c",
+    "--resume",
+    "-r",
+    "--session",
+    "--session-id",  # omp 19.4.2+
+    "--fork",
+    "--restore",
+    "--session-dir",
+    "--no-session",
+    "--goal",
+    "--export",
+    "--alias",
+    "--from-claude",
+    "--from-codex",
+    "--cwd",
+    "--model",
+    # A resumed session's saved model would override it: use --model provider/id.
+    "--provider",
+    "--approval-mode",
+    "--max-time",
+    # Approve every tool call, silently overriding --approval-mode.
+    "--auto-approve",
+    "--yolo",
+}
+_OMP_APPROVAL_MODES = ("always-ask", "always-ask-cached", "write", "yolo")
 _OPENCLAW_MANAGED_OPTIONS = {
     "--local",
     "--message",
@@ -80,12 +111,13 @@ _MANAGED_OPTIONS = {
     "codex": _CODEX_MANAGED_OPTIONS,
     "claude": _CLAUDE_CODE_MANAGED_OPTIONS,
     "antigravity": _ANTIGRAVITY_MANAGED_OPTIONS,
+    "omp": _OMP_MANAGED_OPTIONS,
     "openclaw": _OPENCLAW_MANAGED_OPTIONS,
     # dsh runs through its SDK, which takes no native argv; see _validate_agent_args.
     "dsh": set(),
 }
 # Agents whose parsers (commander, clap, Go pflag) accept glued short options,
-# so "-pfoo" or "-print" reaches them as "-p". Pi matches each flag exactly.
+# so "-pfoo" or "-print" reaches them as "-p". Pi and omp match each flag exactly.
 # Only clusters that start with a managed flag are caught; "-xp" is not.
 _GLUED_SHORT_OPTION_AGENTS = {"codex", "claude", "antigravity", "openclaw"}
 _AGENT_DISPLAY_NAMES = {
@@ -93,6 +125,7 @@ _AGENT_DISPLAY_NAMES = {
     "codex": "Codex",
     "claude": "Claude Code",
     "antigravity": "Antigravity",
+    "omp": "omp",
     "openclaw": "OpenClaw",
     "dsh": "DeepSeek Harness",
 }
@@ -257,6 +290,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_server_options(antigravity_parser)
 
+    omp_parser = subparsers.add_parser("omp", help="Serve omp (oh-my-pi) over A2A", add_help=False)
+    _add_server_options(omp_parser)
+    omp_parser.add_argument("--model", help="omp model (default: omp's own default)")
+    omp_parser.add_argument(
+        "--approval-mode",
+        choices=_OMP_APPROVAL_MODES,
+        help="omp tool approval mode; tools that need approval are denied",
+    )
+    omp_parser.add_argument("--session-dir")
+
     openclaw_parser = subparsers.add_parser(
         "openclaw", help="Serve OpenClaw over A2A", add_help=False
     )
@@ -319,6 +362,10 @@ def _validate_agent_args(
     agent_args: Sequence[str],
 ) -> None:
     managed = _MANAGED_OPTIONS[agent]
+    if agent == "omp" and "--" in agent_args:
+        # a2a-adapter's own omp flags follow the native ones: omp would take
+        # them as prompt text.
+        parser.error("omp options after '--' cannot contain another '--'")
     for value in agent_args:
         option = _managed_option(value, managed, glued_short=agent in _GLUED_SHORT_OPTION_AGENTS)
         if option is not None:
@@ -327,6 +374,10 @@ def _validate_agent_args(
             )
     if agent == "codex" and any(value in {"resume", "review"} for value in agent_args):
         parser.error("Codex subcommands are managed by a2a-adapter")
+    if agent == "omp" and agent_args and not agent_args[0].startswith("-"):
+        # omp would run it as a subcommand (e.g. `acp`). Only the first: a
+        # later bare value can belong to an option.
+        parser.error("omp subcommands are managed by a2a-adapter")
     if agent == "dsh" and agent_args:
         parser.error("dsh does not accept native options after '--'; use the dsh options instead")
 
@@ -395,6 +446,15 @@ def _pi_command(parser: argparse.ArgumentParser, executable: str | None) -> list
     return command
 
 
+def _omp_command(parser: argparse.ArgumentParser, executable: str | None) -> list[str]:
+    if executable:
+        return [executable]
+    command = shlex.split(os.getenv("A2A_OMP_COMMAND", "omp"))
+    if not command:
+        parser.error("A2A_OMP_COMMAND must not be empty")
+    return command
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse CLI arguments, construct an existing adapter, and serve it."""
     parser = _build_parser()
@@ -450,6 +510,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             working_dir=working_dir,
             agy_path=args.executable or "agy",
             cli_args=agent_args,
+            timeout=args.timeout,
+            name=name,
+            description=description,
+            skills=skills,
+        )
+    elif args.agent == "omp":
+        omp_command = _omp_command(parser, args.executable)
+        command = shlex.join([*omp_command, *agent_args])
+        adapter = OmpAdapter(
+            working_dir=working_dir,
+            omp_command=omp_command,
+            cli_args=agent_args,
+            session_dir=args.session_dir,
+            model=args.model,
+            approval_mode=args.approval_mode,
             timeout=args.timeout,
             name=name,
             description=description,

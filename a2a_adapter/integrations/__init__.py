@@ -14,6 +14,7 @@ This package contains concrete adapter implementations for various agent framewo
 - Ollama: Local model HTTP integration
 - Hermes: Multi-purpose AI agent with tool use and persistent memory
 - Pi: Persistent coding agent RPC wrapper
+- omp: Persistent oh-my-pi coding agent RPC wrapper
 - DeepSeek Harness: dsh coding agent via its Python SDK runtime
 - DeepSeek Harness headless: stateless one-task dsh CLI wrapper
 
@@ -37,6 +38,7 @@ __all__ = [
     "OllamaClient",
     "HermesAdapter",
     "PiAdapter",
+    "OmpAdapter",
     "DeepSeekHarnessAdapter",
     "DeepSeekHarnessHeadlessAdapter",
     # v0.1 (deprecated)
@@ -104,6 +106,10 @@ def __getattr__(name: str):
         from .pi import PiAdapter
 
         return PiAdapter
+    elif name == "OmpAdapter":
+        from .omp import OmpAdapter
+
+        return OmpAdapter
     elif name == "DeepSeekHarnessAdapter":
         from .deepseek_harness import DeepSeekHarnessAdapter
 

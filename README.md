@@ -12,7 +12,7 @@ frameworks behind the [A2A (Agent-to-Agent) Protocol](https://github.com/a2aproj
 It handles AgentCard generation, JSON-RPC, task lifecycle, and streaming through
 the official A2A SDK, so your adapter only needs to invoke the underlying agent.
 
-Works with Claude Code, Codex, Antigravity CLI, Pi, OpenClaw, n8n, LangGraph, LangChain,
+Works with Claude Code, Codex, Antigravity CLI, Pi, omp, OpenClaw, n8n, LangGraph, LangChain,
 CrewAI, Ollama, Hermes Agent, and custom Python functions.
 
 ## Two Ways to Use It
@@ -83,6 +83,7 @@ client can make the server send requests.
 | Codex | `CodexAdapter` | No | [codex_agent.py](examples/codex_agent.py) |
 | Antigravity CLI (`agy`) | `AntigravityAdapter` | Yes | [antigravity_agent.py](examples/antigravity_agent.py) |
 | Pi | `PiAdapter` | Yes | [pi_agent.py](examples/pi_agent.py) |
+| omp (oh-my-pi) | `OmpAdapter` | Yes | [omp_agent.py](examples/omp_agent.py) |
 | OpenClaw | `OpenClawAdapter` | No | [openclaw_agent.py](examples/openclaw_agent.py) |
 | n8n | `N8nAdapter` | No | [n8n_agent.py](examples/n8n_agent.py) |
 | LangGraph | `LangGraphAdapter` | Yes | [langgraph_server.py](examples/langgraph_server.py) |
@@ -101,8 +102,8 @@ kickoff may still overlap the next request there).
 
 ## 2. Use It as a CLI
 
-Start a classic local agent (Claude Code, Codex, Antigravity CLI, Pi, OpenClaw,
-or DeepSeek Harness) as an A2A server with one command.
+Start a classic local agent (Claude Code, Codex, Antigravity CLI, Pi, omp,
+OpenClaw, or DeepSeek Harness) as an A2A server with one command.
 
 **Install the CLI** as an isolated tool, so the `a2a-adapter` command lands on
 your `PATH`:
@@ -125,6 +126,7 @@ already have; it doesn't install it. For example, install Claude Code and run
 ```bash
 a2a-adapter claude --port 9010
 a2a-adapter pi --port 9012
+a2a-adapter omp --port 9015
 a2a-adapter codex --port 9011
 a2a-adapter antigravity --port 9014
 a2a-adapter openclaw --port 9008
@@ -137,6 +139,7 @@ to the underlying agent CLI:
 ```bash
 a2a-adapter claude --port 9010 -- --model <model>
 a2a-adapter pi --port 9012 -- --model <model> --thinking high
+a2a-adapter omp --port 9015 --model <model> -- --thinking high
 a2a-adapter codex --port 9011 -- --model <model> --sandbox workspace-write
 a2a-adapter antigravity --port 9014 -- --model <model> --mode accept-edits
 a2a-adapter openclaw --port 9008 --agent-id main --thinking high
@@ -161,6 +164,40 @@ approves everything. If a stored Antigravity conversation no longer exists, agy
 starts a new one without the earlier history; the adapter logs a warning and
 uses the new one from then on.
 
+omp (oh-my-pi) runs as one long-lived `omp --mode rpc` process with one durable
+session, like Pi. Before serving it, know that:
+
+- omp runs tools without asking unless you pass `--approval-mode`
+  (`always-ask`, `always-ask-cached`, `write` or `yolo`). With an approval mode
+  set, a tool call that needs approval is denied: the A2A client is not asked.
+- omp's own settings stay in effect. `providers.cacheWarming` defaults to
+  `idle`, which sends small paid requests between turns to keep the provider's
+  prompt cache warm; turn it off in omp's settings or with
+  `-- --config <overlay.yml>`.
+- Messages starting with `/` run as omp slash commands, from any A2A client:
+  `/new`, `/fork`, `/resume`, plugin installs and model switches included, and
+  none of them go through `--approval-mode`. A command that switches sessions
+  moves the server to that session (after a restart, omp reopens the newest
+  non-empty session in the session directory).
+- Work omp keeps running after its reply (background jobs, goals) belongs to
+  the task until omp settles, within `--timeout`; if the last of those runs
+  fails, so does the task. A turn that ends with no text fails; a local slash
+  command such as `/compact` may print nothing.
+- When an omp turn fails, the client gets a generic error (a fixed "cost cap"
+  message at omp's cost cap) and omp's message, which can hold provider URLs,
+  goes to the server log.
+- A cancel sends one `abort`. omp is killed, with the background jobs it
+  started, if it has not settled and answered within the cancel grace period
+  (10 seconds, `cancel_grace_timeout` in Python; an abort that cannot be
+  written in that time counts), and at once if writing the abort fails or a
+  second cancel arrives; a turn timeout and shutdown always kill it.
+  Processes run by omp's daemon (`omp ps`) are not stopped, and jobs are left
+  running if omp exits on its own.
+- `--model` wins over the model a resumed session recorded (give it as
+  `provider/id`: `--provider` after `--` is rejected). Set
+  `A2A_OMP_COMMAND` to run omp from a source command. Do not share a
+  `--session-dir` between working directories.
+
 Each A2A context gets its own OpenClaw session: `<session_id>-<context_id>` when
 the context id is valid as it is and the result fits in 64 characters, otherwise
 a readable head plus a digest. A saved session whose context id was altered by earlier releases
@@ -180,7 +217,7 @@ history stays on disk, unused, because it may mix several conversations.
 | `--description` | `<Agent> agent working in <folder>` | Agent Card description |
 | `--skill` | one skill from the card name and description | Agent Card skill as JSON (`id`, `name`, `description`, at least one entry in `tags`, optional `examples`); repeatable |
 | `--timeout` | `600` | Total time per request, in seconds |
-| `--executable` | `claude`, `codex`, `agy`, `pi`, `openclaw`; for `dsh`, the runtime bundled with the SDK | Path to the agent executable |
+| `--executable` | `claude`, `codex`, `agy`, `pi`, `omp`, `openclaw`; for `dsh`, the runtime bundled with the SDK | Path to the agent executable |
 
 On POSIX, cancel, timeout and shutdown stop the agent and everything it
 started (shells, MCP servers, tool processes). Ctrl+C or closing the terminal stops running agents
@@ -222,17 +259,21 @@ a2a-adapter dsh --port 9013 --model <model>
 
 Run `a2a-adapter -help` for the supported agents, or
 `a2a-adapter <agent> -help` for agent-specific usage.
-The adapter owns protocol and session flags such as Pi's `--mode rpc`,
-Codex's `--json`, and Antigravity's `-p`/`--print`, `--output-format` and
-`--conversation`; those flags cannot be overridden after `--`.
+The adapter owns protocol and session flags such as Pi's and omp's
+`--mode rpc`, Codex's `--json`, and Antigravity's `-p`/`--print`,
+`--output-format` and `--conversation`; those flags cannot be overridden after
+`--` (for omp, `--model`, `--approval-mode` and `--session-dir` are server
+options instead, and an omp subcommand such as `acp` or a second `--` is
+rejected).
 
-Claude Code, Codex, Antigravity and Pi keep their session state per user, outside the
+Claude Code, Codex, Antigravity, Pi and omp keep their session state per user, outside the
 project: under `$XDG_STATE_HOME/a2a-adapter/<agent>/<hash of --cwd>/`, or
 `~/.local/state/a2a-adapter/...` when `XDG_STATE_HOME` is unset. Each working
 directory gets its own store. With Claude Code, Codex and Antigravity, each A2A
 conversation (`contextId`) resumes the same agent session after the server
 restarts; requests without a `contextId` all share one saved session. Pi keeps
-its single session (`--session-id`) for the working directory.
+its single session (`--session-id`) for the working directory; omp reopens the
+newest session in its session directory.
 
 Versions up to 0.2.15 kept this state in `<cwd>/.a2a-adapter/`, which is no
 longer read. To keep existing Codex or Pi sessions, move the contents of
@@ -256,10 +297,10 @@ the same way you would without the adapter, in two ways:
   `--cwd` folder, so it reads your usual setup: `~/.claude/settings.json`,
   `CLAUDE.md`, and MCP servers for Claude Code; `~/.codex/config.toml` and
   `AGENTS.md` for Codex; `~/.gemini/antigravity-cli/settings.json` for the
-  Antigravity CLI; Pi's settings and installed extensions. Claude Code,
+  Antigravity CLI; Pi's and omp's settings and installed extensions. Claude Code,
   Codex, Antigravity, and OpenClaw start a fresh process for each request, so changes apply
-  to the next request. Pi keeps one process running, so restart the server
-  after changing Pi's config.
+  to the next request. Pi and omp keep one process running, so restart the server
+  after changing their config.
 - **Native CLI flags after `--`.** Use these for settings that should apply
   only to this server, such as a different model or sandbox mode.
 

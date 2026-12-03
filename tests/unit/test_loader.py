@@ -46,3 +46,15 @@ async def test_load_callable_adapter_missing_function():
     """Test that callable adapter requires callable function."""
     with pytest.raises(ValueError, match="callable adapter requires 'callable'"):
         await load_a2a_agent({"adapter": "callable"})
+
+
+def test_load_omp_adapter(tmp_path):
+    from a2a_adapter.integrations.omp import OmpAdapter
+    from a2a_adapter.loader import load_adapter
+
+    adapter = load_adapter(
+        {"adapter": "omp", "working_dir": str(tmp_path), "model": "p/m", "approval_mode": "write"}
+    )
+    assert isinstance(adapter, OmpAdapter)
+    assert adapter.model == "p/m"
+    assert adapter.approval_mode == "write"
