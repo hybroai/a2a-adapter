@@ -4,7 +4,8 @@ Prerequisites:
     - Install omp so ``omp`` is on PATH, or set ``A2A_OMP_COMMAND`` to a
       source command.
     - Set up a model in omp before starting this server (without one, omp
-      exits at startup and the first request fails with omp's message).
+      exits at startup and the first request fails; omp's message is in the
+      server log).
 
 Security:
     omp runs tools without asking by default. Set ``approval_mode`` (for
