@@ -584,6 +584,92 @@ async def test_close_during_an_active_turn_ends_it_and_reaps_omp(omp, kills):
 
 
 @posix_only
+async def test_kill_children_now_during_startup_kills_the_starting_omp(omp, kills):
+    """A SIGINT while omp starts must not leave it running."""
+    fake, adapter = omp({"startup": {"ready_delay": 3}})
+    task = asyncio.create_task(_drain(adapter, "go", "t1"))
+    pid = await fake.wait_child("pid")
+    began = time.monotonic()
+    adapter.kill_children_now()
+    assert kills == [pid]
+    with pytest.raises(Exception):
+        await asyncio.wait_for(task, 10)
+    assert time.monotonic() - began < 2  # not the 3 s ready delay
+    assert await wait_dead(pid)
+    assert fake.received("prompt") == []
+
+
+@posix_only
+async def test_close_during_startup_returns_without_waiting_for_it(omp, kills):
+    fake, adapter = omp({"startup": {"ready_delay": 3}})
+    task = asyncio.create_task(_drain(adapter, "go", "t1"))
+    pid = await fake.wait_child("pid")
+    began = time.monotonic()
+    await asyncio.wait_for(adapter.close(), 10)
+    assert time.monotonic() - began < 2  # not the 3 s ready delay
+    with pytest.raises(Exception):
+        await asyncio.wait_for(task, 10)
+    assert await wait_dead(pid)
+    assert adapter._rpc is None
+    assert fake.received("prompt") == []
+    with pytest.raises(RuntimeError, match="closed"):
+        await _drain(adapter, "again", "t2")
+
+
+async def test_close_while_start_finishes_does_not_keep_the_process(tmp_path):
+    """A start that completes after close() began is closed, not stored."""
+    rpc = FakeOmpRpcProcess()
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def slow_start():
+        entered.set()
+        await gate.wait()
+        rpc.running = True
+
+    rpc.start = slow_start
+    adapter = OmpAdapter(working_dir=str(tmp_path), _rpc_factory=lambda: rpc)
+    task = asyncio.create_task(_drain(adapter, "go", "t1"))
+    await entered.wait()
+    closing = asyncio.create_task(adapter.close())
+    await asyncio.sleep(0)
+    gate.set()  # FakeOmpRpcProcess.close() does not interrupt the start
+    await asyncio.wait_for(closing, 5)
+    with pytest.raises(RuntimeError, match="closed"):
+        await asyncio.wait_for(task, 5)
+    assert adapter._rpc is None
+    assert rpc.prompt_calls == []
+    assert not rpc.running
+
+
+async def test_close_while_a_stale_process_closes_starts_no_new_one(tmp_path):
+    stale = FakeOmpRpcProcess()
+    fresh = FakeOmpRpcProcess()
+    made = iter([stale, fresh])
+    adapter = OmpAdapter(working_dir=str(tmp_path), _rpc_factory=lambda: next(made))
+    assert await _drain(adapter, "go", "t1") == ["hello", " world"]
+    stale.running = False  # omp died
+    gate = asyncio.Event()
+    closing_stale = asyncio.Event()
+
+    async def slow_close():
+        closing_stale.set()
+        await gate.wait()
+        stale.close_calls += 1
+
+    stale.close = slow_close
+    task = asyncio.create_task(_drain(adapter, "again", "t2"))
+    await closing_stale.wait()
+    closing = asyncio.create_task(adapter.close())
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.wait_for(closing, 5)
+    with pytest.raises(RuntimeError, match="closed"):
+        await asyncio.wait_for(task, 5)
+    assert fresh.start_calls == 0
+
+
+@posix_only
 async def test_cancel_with_no_active_task_returns(omp):
     _, adapter = omp()
     began = time.monotonic()

@@ -291,6 +291,7 @@ class OmpRpcProcess:
         self._closing = False
         self._close_task: asyncio.Task[None] | None = None
         self._killed = False
+        self._kill_requested = False  # kill_now() came before omp was spawned
         self._active: _Turn | None = None
         self._abort_turns: dict[str, _Turn] = {}  # abort request id -> its turn
         self._stderr_tail: deque[bytes] = deque(maxlen=64)
@@ -359,6 +360,16 @@ class OmpRpcProcess:
                 f"omp executable not found at '{self.command[0]}'. "
                 "Install omp or set omp_command."
             ) from error
+        if self._kill_requested or self._closing:
+            # Killed or closed while the spawn was in flight: nothing else
+            # knows this process yet.
+            self.kill_now()
+            await _wait_reaped(self._process)
+            raise OmpStartupError(
+                "omp was killed while starting"
+                if self._kill_requested
+                else "omp RPC process is closing"
+            )
 
         self._ready = loop.create_future()
         self._stdout_task = asyncio.create_task(self._read_stdout())
@@ -1041,10 +1052,12 @@ class OmpRpcProcess:
     def kill_now(self) -> None:
         """SIGKILL omp and its process group immediately (signal-handler safe)."""
         process = self._process
-        if process is not None:
-            self._killed = True
-            _kill_process_tree(process)
-            _forget_own_group(process)
+        if process is None:
+            self._kill_requested = True  # start() kills it once spawned
+            return
+        self._killed = True
+        _kill_process_tree(process)
+        _forget_own_group(process)
 
     async def _terminate_process(self) -> None:
         process = self._process
@@ -1182,6 +1195,7 @@ class OmpAdapter(BaseA2AAdapter):
         self._icon_url = icon_url
 
         self._rpc: OmpRpcProcess | None = None
+        self._starting_rpc: OmpRpcProcess | None = None  # set while it starts
         self._rpc_factory = _rpc_factory
         self._startup_lock = asyncio.Lock()
         self._turn_lock = asyncio.Lock()
@@ -1254,16 +1268,20 @@ class OmpAdapter(BaseA2AAdapter):
         self._cancelled_tasks.discard(task_id)
 
     def kill_children_now(self) -> None:
-        """SIGKILL the omp process group, synchronously."""
-        rpc = self._rpc
-        if rpc is not None:
-            rpc.kill_now()
+        """SIGKILL the omp process group, synchronously, a starting one too."""
+        for rpc in (self._rpc, self._starting_rpc):
+            if rpc is not None:
+                rpc.kill_now()
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        starting = self._starting_rpc
+        if starting is not None:
+            # Ends the startup now instead of waiting for it.
+            await starting.close()
         async with self._startup_lock:
-            if self._closed:
-                return
-            self._closed = True
             rpc = self._rpc
             self._rpc = None
         if rpc is not None:
@@ -1297,13 +1315,21 @@ class OmpAdapter(BaseA2AAdapter):
             if stale_rpc is not None:
                 # Fully reaped first: two processes would append to one session.
                 await stale_rpc.close()
+                if self._closed:  # close() came meanwhile
+                    raise RuntimeError("OmpAdapter is closed")
 
             rpc = self._create_rpc()
+            self._starting_rpc = rpc
             try:
                 await rpc.start()
             except BaseException:  # a cancel during startup must not orphan omp
                 await asyncio.shield(rpc.close())
                 raise
+            finally:
+                self._starting_rpc = None
+            if self._closed:  # close() came as the start finished
+                await asyncio.shield(rpc.close())
+                raise RuntimeError("OmpAdapter is closed")
             self._rpc = rpc
             return rpc
 

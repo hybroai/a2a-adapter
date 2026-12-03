@@ -1914,3 +1914,48 @@ async def test_a_parse_error_with_no_waiting_prompt_is_ignored(make, caplog):
     with caplog.at_level("WARNING", logger=omp_module.logger.name):
         assert await collect(rpc.prompt("go")) == ["ok"]
     assert "byte cap" in caplog.text
+
+
+# ──── Kill or close before omp is spawned ────
+
+
+async def _start_with_slow_spawn(make, monkeypatch, act):
+    """Start an rpc whose spawn waits; run act(rpc) during it; return the start error."""
+    fake, rpc = make()
+    real = omp_module._spawn_cli
+    spawning = asyncio.Event()
+
+    async def slow_spawn(*args, **kwargs):
+        spawning.set()
+        await asyncio.sleep(0.3)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(omp_module, "_spawn_cli", slow_spawn)
+    task = asyncio.create_task(rpc.start())
+    await spawning.wait()
+    await act(rpc)
+    with pytest.raises(OmpRpcError) as caught:
+        await asyncio.wait_for(task, 10)
+    return fake, rpc, caught.value
+
+
+async def test_kill_now_before_the_spawn_kills_the_spawned_omp(make, monkeypatch, kills):
+    async def kill(rpc):
+        rpc.kill_now()
+
+    _, rpc, error = await _start_with_slow_spawn(make, monkeypatch, kill)
+    assert "killed" in str(error)
+    pid = rpc._process.pid  # killed before the fake could write its pid file
+    assert kills and kills[0] == pid
+    assert rpc._process.returncode is not None  # reaped
+    assert not rpc.is_running
+
+
+async def test_close_before_the_spawn_kills_the_spawned_omp(make, monkeypatch, kills):
+    async def close(rpc):
+        await asyncio.wait_for(rpc.close(), 5)
+
+    _, rpc, error = await _start_with_slow_spawn(make, monkeypatch, close)
+    assert "closing" in str(error)
+    assert kills and kills[0] == rpc._process.pid
+    assert rpc._process.returncode is not None  # reaped
