@@ -444,13 +444,20 @@ class OmpRpcProcess:
         self._pending[request_id] = future
         try:
             async with asyncio.timeout(limit):
-                await self._write_payload({**command, "id": request_id})
+                try:
+                    await self._write_payload({**command, "id": request_id})
+                except OmpRpcError:
+                    if not future.done():
+                        raise
+                    # omp was lost while this waited to write: raise that cause.
                 response = await future
         except TimeoutError:
             raise OmpCommandTimeoutError(f"omp RPC command {kind!r} timed out") from None
         finally:
             # A late reply then finds no future and is dropped.
             self._pending.pop(request_id, None)
+            if future.done() and not future.cancelled():
+                future.exception()  # read, so asyncio does not log it
 
         if not response.get("success", False):
             error = response.get("error") or "unknown omp RPC error"
@@ -464,6 +471,8 @@ class OmpRpcProcess:
         encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode()
         try:
             async with self._write_lock:
+                if not self.is_running:  # lost while waiting for the lock
+                    raise OmpRpcError("omp RPC process is not running") from self._failure
                 process.stdin.write(encoded)
                 await process.stdin.drain()
         except OSError as error:

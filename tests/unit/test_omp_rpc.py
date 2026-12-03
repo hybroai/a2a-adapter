@@ -326,6 +326,37 @@ async def test_a_stderr_read_error_does_not_break_close(make):
     assert await wait_dead(fake.pid)
 
 
+async def test_a_request_waiting_to_write_when_omp_dies_raises_the_real_cause(make):
+    """Not a write error, and no 'exception was never retrieved' log."""
+    loop = asyncio.get_running_loop()
+    reported: list[dict] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reported.append(context))
+    try:
+        fake, rpc = await started(make)
+        await rpc._write_lock.acquire()
+        request = asyncio.create_task(rpc.request({"type": "get_state"}, timeout=10))
+        await asyncio.sleep(0.05)
+        rpc.kill_now()
+        for _ in range(100):  # the exit watcher records the loss
+            if rpc._failure is not None:
+                break
+            await asyncio.sleep(0.05)
+        failure = rpc._failure
+        assert failure is not None
+        rpc._write_lock.release()
+        with pytest.raises(OmpRpcError) as caught:
+            await asyncio.wait_for(request, 10)
+        assert caught.value is failure
+        assert await wait_dead(fake.pid)
+        del request, caught
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous)
+    assert [c.get("message") for c in reported] == []
+
+
 # ──── argv ────
 
 
