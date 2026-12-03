@@ -1857,3 +1857,60 @@ async def test_an_agent_command_with_only_its_own_output_succeeds(make):
         },
     )
     assert await collect(rpc.prompt("/retry")) == ["Retrying."]
+
+
+# ──── A line omp could not parse ────
+
+_PARSE_ERROR = {
+    "type": "response",
+    "command": "parse",
+    "success": False,
+    "error": "Failed to parse command: line is over the 67108864-byte cap",
+}
+
+
+async def test_a_prompt_omp_cannot_parse_fails_fast(make, kills):
+    """An oversized line gets an id-less parse error, then nothing."""
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "big": [{"frame": _PARSE_ERROR}, {"hang": True}],
+                "*": [{"reply": {}}, {"delta": "ok"}, {"result": {"status": "completed"}}],
+            }
+        },
+        timeout=30,
+    )
+    began = time.monotonic()
+    with pytest.raises(OmpCommandError, match="byte cap"):
+        await asyncio.wait_for(collect(rpc.prompt("big")), 10)
+    assert time.monotonic() - began < 5
+    assert kills == []
+    assert rpc.is_running
+
+
+async def test_a_prompt_write_stuck_after_a_parse_error_ends_by_the_turn_deadline(make, kills):
+    """The parse error ends the turn (and its timer); the write must still be bounded."""
+    fake, rpc = await started(
+        make, {"prompts": {"*": [{"frame": _PARSE_ERROR}, {"hang": True}]}}, timeout=1
+    )
+
+    async def stuck_drain():
+        # Patched after startup: only the prompt's drain gets here. The line
+        # is already in the pipe, so the fake still answers with the error.
+        await asyncio.Event().wait()  # omp stopped reading
+
+    rpc._process.stdin.drain = stuck_drain
+    began = time.monotonic()
+    with pytest.raises(OmpCommandError, match="byte cap"):
+        await asyncio.wait_for(collect(rpc.prompt("go")), 10)
+    assert time.monotonic() - began < 5
+    assert kills == [fake.pid]
+    assert not rpc.is_running
+
+
+async def test_a_parse_error_with_no_waiting_prompt_is_ignored(make, caplog):
+    _, rpc = await started(make, {"after_ready": [{"frame": _PARSE_ERROR}]})
+    with caplog.at_level("WARNING", logger=omp_module.logger.name):
+        assert await collect(rpc.prompt("go")) == ["ok"]
+    assert "byte cap" in caplog.text

@@ -150,6 +150,7 @@ class _Turn:
         self.out: asyncio.Queue[Any] = asyncio.Queue()
         self.outcome: BaseException | None = None
         self.timer: asyncio.TimerHandle | None = None
+        self.deadline = 0.0  # loop time the turn may run until
         self.abort: _Abort | None = None
         self.detached = False  # no generator reads the text any more
         self.emitted = False  # any text was queued
@@ -551,7 +552,8 @@ class OmpRpcProcess:
         loop = asyncio.get_running_loop()
         turn = _Turn(self._next_id())
         self._active = turn
-        turn.timer = loop.call_at(loop.time() + self.timeout, self._on_turn_deadline, turn)
+        turn.deadline = loop.time() + self.timeout
+        turn.timer = loop.call_at(turn.deadline, self._on_turn_deadline, turn)
         try:
             await self._write_prompt(turn, message)
             while True:
@@ -593,7 +595,14 @@ class OmpRpcProcess:
                     return
                 process.stdin.write(encoded)
                 turn.state = _State.SENT  # a cancel during the drain knows the line is out
-                await process.stdin.drain()
+                # Bounded on its own: a parse error can end the turn (and its
+                # timer) while the line is still being written.
+                async with asyncio.timeout_at(turn.deadline):
+                    await process.stdin.drain()
+        except TimeoutError:
+            turn.finish(OmpTurnTimeoutError(f"omp turn timed out after {self.timeout} seconds"))
+            if self._kill_once():
+                self._signal_failure(OmpRpcError("omp was killed: it stopped reading the prompt"))
         except Exception as error:
             if turn.state in (_State.NEW, _State.SENT):
                 turn.finish(self._process_lost(error, accepted=False))
@@ -822,6 +831,7 @@ class OmpRpcProcess:
 
         if kind == "response":
             if frame.get("id") is None:
+                self._on_parse_error(frame)
                 return
             request_id = str(frame["id"])
             turn = self._active
@@ -844,6 +854,21 @@ class OmpRpcProcess:
         turn = self._active
         if turn is not None and not turn.done:
             self._on_turn_frame(turn, frame)
+
+    def _on_parse_error(self, frame: dict[str, Any]) -> None:
+        """omp could not read a line (e.g. over its 64 MiB cap): it sends no id.
+
+        Only a prompt can be that line; anything else omp would answer is a
+        small command of ours. Without this the prompt waits for its timeout.
+        """
+        if frame.get("command") != "parse" or frame.get("success", True):
+            return
+        error = frame.get("error") or "unknown error"
+        turn = self._active
+        if turn is not None and turn.state is _State.SENT:
+            turn.finish(OmpCommandError(f"omp could not read the prompt: {error}"))
+        else:
+            logger.warning("omp could not parse a command: %s", error)
 
     def _on_prompt_reply(self, turn: _Turn, frame: dict[str, Any]) -> None:
         if turn.state not in (_State.NEW, _State.SENT):
