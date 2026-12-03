@@ -146,6 +146,7 @@ class _Turn:
         self.state = _State.NEW
         self.collected: list[str] = []  # command_output seen before the reply
         self.result: dict[str, Any] | None = None
+        self.wake_up_failure: BaseException | None = None  # the last wake-up run's
         self.out: asyncio.Queue[Any] = asyncio.Queue()
         self.outcome: BaseException | None = None
         self.timer: asyncio.TimerHandle | None = None
@@ -200,6 +201,27 @@ def _result_outcome(result: dict[str, Any] | None) -> BaseException | None:
             return OmpCostCapError("omp stopped at its cost cap")
         return OmpTurnError(f"omp turn failed: {message}" if message else "omp turn failed")
     return OmpTurnError(f"omp ended the turn with an unknown status {status!r}")
+
+
+def _run_outcome(messages: Any) -> BaseException | None:
+    """How a run ended, from its ``agent_end`` messages: None when it completed.
+
+    omp derives a ``prompt_result`` the same way; a wake-up run after the
+    result gets none, so its ``agent_end`` is all there is.
+    """
+    for message in reversed(messages if isinstance(messages, list) else []):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        reason = message.get("stopReason")
+        if reason == "error":
+            detail = str(message.get("errorMessage") or "").strip()
+            return OmpTurnError(
+                f"omp background run failed: {detail}" if detail else "omp background run failed"
+            )
+        if reason == "aborted":
+            return OmpTurnAbortedError("omp aborted a background run")
+        return None
+    return None
 
 
 def _is_home(path: str) -> bool:
@@ -862,10 +884,14 @@ class OmpRpcProcess:
                 turn.wake()
             else:
                 turn.finish(_result_outcome(frame))
+        elif kind == "agent_end":
+            # A wake-up run ended. isTerminal:false is a pause: more follows.
+            if state is _State.POST_RESULT and frame.get("isTerminal") is not False:
+                turn.wake_up_failure = _run_outcome(frame.get("messages"))
         elif kind == "session_settled":
             # Before the result it can only be an earlier turn's.
             if state is _State.POST_RESULT:
-                turn.finish(_result_outcome(turn.result))
+                turn.finish(_result_outcome(turn.result) or turn.wake_up_failure)
 
     def _on_abort_reply(self, turn: _Turn, frame: dict[str, Any]) -> None:
         record = turn.abort

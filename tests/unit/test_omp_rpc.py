@@ -1730,3 +1730,77 @@ def test_user_facing_errors():
     # Its text comes from omp and the provider (URLs, upstream bodies).
     assert not issubclass(OmpTurnError, UserFacingError)
     assert not issubclass(OmpProcessLostError, UserFacingError)
+
+
+# ──── Wake-up runs that fail ────
+
+
+def _wake_up(stop_reason, *, terminal=True, error="wake-up boom"):
+    message = {"role": "assistant", "stopReason": stop_reason}
+    if stop_reason == "error":
+        message["errorMessage"] = error
+    frame = {"type": "agent_end", "messages": [{"role": "user"}, message]}
+    if terminal is not None:
+        frame["isTerminal"] = terminal
+    return [{"frame": {"type": "agent_start"}}, {"delta": "w"}, {"frame": frame}]
+
+
+def _unsettled_turn(*runs):
+    return {
+        "prompts": {
+            "*": [
+                {"reply": {}},
+                {"delta": "a"},
+                {"result": {"status": "completed", "settled": False}},
+                *[action for run in runs for action in run],
+                {"settled": True},
+            ]
+        }
+    }
+
+
+@pytest.mark.parametrize("terminal", [True, None])
+async def test_a_failed_wake_up_run_fails_the_turn(make, terminal):
+    """omp sends no second prompt_result: the wake-up's agent_end is all there is."""
+    _, rpc = await started(make, _unsettled_turn(_wake_up("error", terminal=terminal)))
+    with pytest.raises(OmpTurnError, match="wake-up boom"):
+        await collect(rpc.prompt("go"))
+    assert rpc.is_running
+
+
+async def test_an_aborted_wake_up_run_fails_the_turn(make):
+    _, rpc = await started(make, _unsettled_turn(_wake_up("aborted")))
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(rpc.prompt("go"))
+
+
+async def test_a_later_successful_wake_up_clears_an_earlier_failure(make):
+    _, rpc = await started(make, _unsettled_turn(_wake_up("error"), _wake_up("stop")))
+    assert await collect(rpc.prompt("go")) == ["a", "w", "w"]
+
+
+async def test_a_paused_wake_up_run_does_not_fail_the_turn(make):
+    """isTerminal:false is a pause: a continuation follows."""
+    _, rpc = await started(
+        make, _unsettled_turn(_wake_up("error", terminal=False), _wake_up("stop"))
+    )
+    assert await collect(rpc.prompt("go")) == ["a", "w", "w"]
+
+
+async def test_an_agent_end_before_the_result_does_not_decide_the_turn(make):
+    """Before prompt_result, the result itself says how the run ended."""
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"delta": "a"},
+                    *_wake_up("error")[2:],
+                    {"result": {"status": "completed"}},
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    assert await collect(rpc.prompt("go")) == ["a"]
