@@ -180,7 +180,12 @@ session, like Pi. Before serving it, know that:
   moves the server to that session (after a restart, omp reopens the newest
   non-empty session in the session directory).
 - Work omp keeps running after its reply (background jobs, goals) belongs to
-  the task until omp settles, within `--timeout`.
+  the task until omp settles, within `--timeout`; if the last of those runs
+  fails, so does the task. A turn that ends with no text fails; a local slash
+  command such as `/compact` may print nothing.
+- When an omp turn fails, the client gets a generic error (a fixed "cost cap"
+  message at omp's cost cap) and omp's message, which can hold provider URLs,
+  goes to the server log.
 - A cancel sends one `abort`. omp is killed, with the background jobs it
   started, if it has not settled and answered within the cancel grace period
   (10 seconds, `cancel_grace_timeout` in Python; an abort that cannot be

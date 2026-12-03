@@ -1804,3 +1804,56 @@ async def test_an_agent_end_before_the_result_does_not_decide_the_turn(make):
         },
     )
     assert await collect(rpc.prompt("go")) == ["a"]
+
+
+# ──── Empty output ────
+
+
+async def test_a_completed_turn_with_no_text_fails(make):
+    _, rpc = await started(
+        make,
+        {"prompts": {"*": [{"reply": {}}, {"result": {"status": "completed"}}, {"settled": True}]}},
+    )
+    with pytest.raises(OmpTurnError, match="no output"):
+        await collect(rpc.prompt("go"))
+    assert rpc.is_running
+
+
+async def test_a_turn_whose_text_came_only_from_a_wake_up_succeeds(make):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"result": {"status": "completed", "settled": False}},
+                    *_wake_up("stop"),
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    assert await collect(rpc.prompt("go")) == ["w"]
+
+
+async def test_a_silent_local_command_succeeds(make):
+    """A local command such as /compact may print nothing."""
+    _, rpc = await started(make, {"prompts": {"*": [{"reply": {"data": {"agentInvoked": False}}}]}})
+    assert await asyncio.wait_for(collect(rpc.prompt("/compact")), 5) == []
+
+
+async def test_an_agent_command_with_only_its_own_output_succeeds(make):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"frame": {"type": "command_output", "text": "Retrying."}},
+                    {"reply": {"data": {"agentInvoked": True}}},
+                    {"result": {"status": "completed"}},
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    assert await collect(rpc.prompt("/retry")) == ["Retrying."]

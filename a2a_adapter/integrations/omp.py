@@ -152,6 +152,7 @@ class _Turn:
         self.timer: asyncio.TimerHandle | None = None
         self.abort: _Abort | None = None
         self.detached = False  # no generator reads the text any more
+        self.emitted = False  # any text was queued
 
     @property
     def done(self) -> bool:
@@ -159,6 +160,7 @@ class _Turn:
 
     def emit(self, text: Any) -> None:
         if text and not self.detached and not self.done:
+            self.emitted = True
             self.out.put_nowait(str(text))
 
     def wake(self) -> None:
@@ -168,12 +170,20 @@ class _Turn:
     def finish(self, outcome: BaseException | None) -> bool:
         """End the turn with ``outcome`` (None: completed). The first call wins.
 
-        Once an abort was requested the outcome is always an abort.
+        Once an abort was requested the outcome is always an abort. A run of
+        the agent that completed with no text fails; a local command (it
+        finishes before RUNNING) may print nothing.
         """
         if self.done:
             return False
         if self.abort is not None and not isinstance(outcome, OmpTurnAbortedError):
             outcome = OmpTurnAbortedError("omp turn was aborted")
+        elif (
+            outcome is None
+            and self.state in (_State.RUNNING, _State.POST_RESULT)
+            and not self.emitted
+        ):
+            outcome = OmpTurnError("omp returned no output")
         self.outcome = outcome
         self.state = _State.DONE
         if self.timer is not None:
@@ -1080,7 +1090,12 @@ class OmpAdapter(BaseA2AAdapter):
       that switches sessions moves this adapter to that session (a restart
       reopens the newest non-empty session in ``session_dir``).
     - Work omp runs after a reply (background jobs, goals) is part of the
-      task until omp settles, bounded by ``timeout``.
+      task until omp settles, bounded by ``timeout``; the task fails if the
+      last such run fails. A turn that ends with no text fails (a local
+      slash command may print nothing).
+    - A failed turn raises ``OmpTurnError``: the client gets a generic error
+      and its text (from omp and the provider) goes to the server log. At
+      omp's cost cap the client gets the fixed ``OmpCostCapError`` message.
     - A cancel sends one ``abort``. omp is killed (SIGKILL, with the
       background jobs it started) if it has not settled and answered within
       ``cancel_grace_timeout`` (an abort that cannot be written in that time
