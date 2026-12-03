@@ -8,6 +8,40 @@ Conventional Commits. Earlier entries follow
 [Keep a Changelog](https://keepachangelog.com/). This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.8](https://github.com/hybroai/a2a-adapter/compare/v0.4.7...v0.4.8) (2026-12-03)
+
+
+### Features
+
+* **omp:** add an adapter for the omp (oh-my-pi) coding-agent CLI ([0572162](https://github.com/hybroai/a2a-adapter/commit/0572162fee9b18055e657cb454d4911f8e2259ad))
+* **omp:** add an adapter for the omp (oh-my-pi) coding-agent CLI ([fd16618](https://github.com/hybroai/a2a-adapter/commit/fd1661878831f00226e0ae0bfd4284dbd7761356))
+
+
+### Bug Fixes
+
+* **cli:** reject omp arguments that would bypass the adapter's own flags ([7e91081](https://github.com/hybroai/a2a-adapter/commit/7e91081703216ac67f250870485b16a9e5293b35))
+* **omp:** do not reuse an omp that was killed but not yet reaped ([55cb786](https://github.com/hybroai/a2a-adapter/commit/55cb7860202940ebd3587b5696b870b0c7b34d87))
+* **omp:** fail a prompt omp could not parse instead of waiting for the timeout ([cf234de](https://github.com/hybroai/a2a-adapter/commit/cf234de0cf7b17d3b533a33a350f1c0f6bef32bb))
+* **omp:** fail an agent turn that ends with no text ([a14e61c](https://github.com/hybroai/a2a-adapter/commit/a14e61c4ace37b31e11fef0e1d5dd8ebe8001fae))
+* **omp:** fail the task when a background run after the reply fails ([17267d3](https://github.com/hybroai/a2a-adapter/commit/17267d3235f9cf4914de1d1968210b5467f11980))
+* **omp:** keep a stderr read error from breaking close ([ca432ad](https://github.com/hybroai/a2a-adapter/commit/ca432adfc1b86adf9ae4a1659e5479295c3229c1))
+* **omp:** keep omp's turn error text out of client responses ([6800d90](https://github.com/hybroai/a2a-adapter/commit/6800d90dcb0df49b63b27ff8984d5220a9f66b77))
+* **omp:** name the cause when omp cannot take a command ([be19d32](https://github.com/hybroai/a2a-adapter/commit/be19d32dee38dc4446f509bae6642e4ebb549b0f))
+* **omp:** raise the real cause when a request times out after omp died ([c3ef998](https://github.com/hybroai/a2a-adapter/commit/c3ef99824f1de393a68ff47d5f0104688de82790))
+* **omp:** raise the real cause when omp dies while a request waits to write ([9c93ce4](https://github.com/hybroai/a2a-adapter/commit/9c93ce433d164685b15092f801673a81a88d39d3))
+* **omp:** reject --yolo after -- like --auto-approve ([dd59d9f](https://github.com/hybroai/a2a-adapter/commit/dd59d9fe4d826b586bc29e0e72b0c99aedc64cf4))
+* **omp:** stop an omp that is still starting on kill or close ([5cd1463](https://github.com/hybroai/a2a-adapter/commit/5cd1463ae89c3e430c9b3f83cdd21b41addd8a46))
+* **omp:** stop asyncio logging an unretrieved error on failed startup ([a457ee6](https://github.com/hybroai/a2a-adapter/commit/a457ee680a464504f46da5d4359494552cff8747))
+
+
+### Documentation
+
+* **omp:** name every case where a cancel kills omp ([faee1ef](https://github.com/hybroai/a2a-adapter/commit/faee1efadc50b442a5580f01ec6c8bcaac4fd559))
+* **omp:** say a blocked abort write waits for the grace deadline ([0456ccd](https://github.com/hybroai/a2a-adapter/commit/0456ccd673b48e9c371d75504784815559d56566))
+* **omp:** say when a cancel kills omp ([c69e62b](https://github.com/hybroai/a2a-adapter/commit/c69e62b16dad663b14621fbaa438d2e6ac32fe79))
+* **omp:** say when a cancel kills omp in the adapter docstring ([a5fb994](https://github.com/hybroai/a2a-adapter/commit/a5fb994dba437e331695720687f59dcb56b17e94))
+* **omp:** say where a startup failure's message goes in the example ([5299a99](https://github.com/hybroai/a2a-adapter/commit/5299a99e7205035d4ed46c5fcd753426706c2eba))
+
 ## [0.4.7](https://github.com/hybroai/a2a-adapter/compare/v0.4.6...v0.4.7) (2026-12-02)
 
 
