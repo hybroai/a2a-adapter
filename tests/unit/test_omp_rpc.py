@@ -1,0 +1,1495 @@
+"""Protocol tests for the persistent omp RPC process, against a real fake omp.
+
+The fake (``tests/omp_fake.py``) is a subprocess speaking omp's JSONL RPC; it
+logs every command it reads and every frame it writes in order. Kills are
+counted by a spy around ``omp._kill_process_tree``, read before the process is
+closed (closing kills too).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import sys
+import time
+
+import pytest
+
+import a2a_adapter.integrations.omp as omp_module
+from a2a_adapter.integrations.omp import (
+    OmpCommandError,
+    OmpCommandTimeoutError,
+    OmpProcessLostError,
+    OmpRpcError,
+    OmpRpcProcess,
+    OmpStartupError,
+    OmpTurnAbortedError,
+    OmpTurnError,
+    OmpTurnTimeoutError,
+)
+from tests.omp_fake import FakeOmp, is_received, is_sent
+from tests.process_helpers import is_alive, wait_dead
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="the fake omp needs POSIX")
+
+WAIT_ABORT = [{"reply": {}}, {"delta": "a"}, {"until_abort": True}]
+IGNORE_ABORT: list = []
+
+
+# ──── Fixtures and helpers ────
+
+
+@pytest.fixture
+def kills(monkeypatch):
+    """PIDs passed to _kill_process_tree, in order."""
+    calls: list[int] = []
+    real = omp_module._kill_process_tree
+
+    def spy(process, *args, **kwargs):
+        calls.append(process.pid)
+        return real(process, *args, **kwargs)
+
+    monkeypatch.setattr(omp_module, "_kill_process_tree", spy)
+    return calls
+
+
+@pytest.fixture
+def fakes():
+    """Every FakeOmp made through it is killed at teardown."""
+    made: list[FakeOmp] = []
+    yield made
+    for fake in made:
+        fake.kill_all()
+
+
+@pytest.fixture
+async def make(tmp_path, fakes):
+    """make(scenario, **rpc options) -> (fake, rpc); the rpc is closed at teardown."""
+    rpcs: list[OmpRpcProcess] = []
+
+    def factory(scenario=None, **options):
+        fake = FakeOmp(tmp_path, scenario or {})
+        fakes.append(fake)
+        options.setdefault("timeout", 10)
+        options.setdefault("startup_timeout", 5)
+        options.setdefault("cancel_grace_timeout", 5)
+        rpc = OmpRpcProcess(
+            command=fake.command,
+            working_dir=str(tmp_path),
+            session_dir=options.pop("session_dir", str(tmp_path / "sessions")),
+            env_vars=fake.env,
+            **options,
+        )
+        rpcs.append(rpc)
+        return fake, rpc
+
+    yield factory
+    for rpc in rpcs:
+        await asyncio.wait_for(rpc.close(), 10)
+
+
+async def collect(iterator) -> list[str]:
+    return [chunk async for chunk in iterator]
+
+
+async def started(make, scenario=None, **options):
+    fake, rpc = make(scenario, **options)
+    await rpc.start()
+    return fake, rpc
+
+
+async def first_chunk(rpc, message="go"):
+    """Start a prompt and read its first chunk; return (generator, chunk)."""
+    stream = rpc.prompt(message)
+    chunk = await asyncio.wait_for(stream.__anext__(), 5)
+    return stream, chunk
+
+
+async def reading_task(rpc, message="go"):
+    """A task that reads a whole prompt, started once its first chunk arrived."""
+    stream, chunk = await first_chunk(rpc, message)
+
+    async def read():
+        rest = [c async for c in stream]
+        return [chunk, *rest]
+
+    task = asyncio.create_task(read())
+    await asyncio.sleep(0.05)  # the task now waits inside the generator
+    return stream, task
+
+
+async def expect_cancelled(task, timeout=10):
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout)
+
+
+def abort_count(fake) -> int:
+    return len(fake.received("abort"))
+
+
+# ──── Startup ────
+
+
+async def test_start_waits_for_ready_and_opens_session_with_an_absolute_dir(
+    make, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    fake, rpc = make(session_dir="relative-sessions")
+    await rpc.start()
+    assert rpc.is_running
+
+    opened = fake.received("open_session")
+    assert len(opened) == 1
+    assert opened[0]["sessionDir"] == str(tmp_path / "relative-sessions")
+    assert os.path.isabs(opened[0]["sessionDir"])
+    assert "provider" not in opened[0] and "modelId" not in opened[0]
+    assert fake.received("negotiate_protocol") == []
+    # The unsolicited frames after ready reach no one and break nothing.
+    assert [f["type"] for f in fake.sent()][:4] == [
+        "ready",
+        "extension_ui_request",
+        "advisor_cost_changed",
+        "available_commands_update",
+    ]
+    assert fake.received("extension_ui_response") == []
+
+
+async def test_a_first_frame_other_than_ready_fails_startup(make):
+    fake, rpc = make({"startup": {"first_frame": {"type": "agent_start"}}})
+    with pytest.raises(OmpStartupError, match="ready"):
+        await rpc.start()
+    assert await wait_dead(fake.pid)
+
+
+async def test_an_error_notice_before_ready_is_the_startup_error(make):
+    fake, rpc = make({"startup": {"notice": "Could not restore model fakeprov/gone"}})
+    with pytest.raises(OmpStartupError, match="Could not restore model fakeprov/gone"):
+        await rpc.start()
+    assert await wait_dead(fake.pid)
+
+
+async def test_exit_before_ready_raises_with_stderr_fast(make):
+    fake, rpc = make(
+        {"startup": {"exit": 1, "stderr": "No default model selected. Set one up."}},
+        startup_timeout=30,
+    )
+    began = time.monotonic()
+    with pytest.raises(OmpStartupError) as error:
+        await rpc.start()
+    assert time.monotonic() - began < 5
+    assert "No default model selected" in str(error.value)
+    assert "ready" in str(error.value)
+
+
+async def test_one_deadline_covers_the_whole_startup(make):
+    _, rpc = make(
+        {"startup": {"ready_delay": 0.7}, "open_session": {"delay": 0.7}},
+        startup_timeout=1.0,
+    )
+    began = time.monotonic()
+    with pytest.raises(OmpStartupError):
+        await rpc.start()
+    elapsed = time.monotonic() - began
+    assert elapsed < 1.4 + 1.0  # the deadline, plus the bounded stderr wait
+
+
+async def test_a_command_that_never_sends_ready_names_the_missing_frame(make):
+    fake, rpc = make({"startup": {"no_ready": True}}, startup_timeout=0.5)
+    with pytest.raises(OmpStartupError, match="ready"):
+        await rpc.start()
+    assert await wait_dead(fake.pid)
+
+
+async def test_open_session_carries_the_configured_model(make):
+    fake, rpc = make(model="fakeprov/fake-model")
+    await rpc.start()
+    opened = fake.received("open_session")[0]
+    assert opened["provider"] == "fakeprov"
+    assert opened["modelId"] == "fake-model"
+
+
+@pytest.mark.parametrize(
+    ("open_session", "message"),
+    [
+        ({"success": False, "error": "disk full"}, "disk full"),
+        ({"cancelled": True}, "cancel"),
+        (
+            {"success": False, "error": "Could not restore model fakeprov/gone"},
+            "Could not restore model fakeprov/gone.*model",
+        ),
+    ],
+)
+async def test_a_failed_open_session_fails_startup_and_leaves_no_process(
+    make, open_session, message
+):
+    fake, rpc = make({"open_session": open_session})
+    with pytest.raises(OmpStartupError, match=message):
+        await rpc.start()
+    assert await wait_dead(fake.pid)
+    assert not rpc.is_running
+
+
+async def test_the_restore_hint_names_the_model_setting(make):
+    _, rpc = make({"open_session": {"success": False, "error": "Could not restore model x/y"}})
+    with pytest.raises(OmpStartupError) as error:
+        await rpc.start()
+    assert "model" in str(error.value).split("Could not restore model x/y", 1)[1]
+
+
+async def test_an_unsettled_session_at_startup_is_aborted_and_its_events_dropped(make):
+    fake, rpc = make(
+        {
+            "get_state": [False, False, True],
+            "on_abort": [{"abort_reply": {}}],
+            "after_ready": [{"delta": "stale"}, {"frame": {"type": "agent_end"}}],
+        }
+    )
+    await rpc.start()
+    assert abort_count(fake) == 1
+    assert len(fake.received("get_state")) == 3
+    assert await collect(rpc.prompt("go")) == ["ok"]
+
+
+async def test_a_session_still_unsettled_at_the_startup_deadline_fails(make):
+    fake, rpc = make(
+        {"get_state": [False] * 200, "on_abort": [{"abort_reply": {}}]}, startup_timeout=1
+    )
+    with pytest.raises(OmpStartupError):
+        await rpc.start()
+    assert await wait_dead(fake.pid)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "waits_for"),
+    [
+        ({"startup": {"no_ready": True}}, None),
+        ({"open_session": {"delay": 30}}, "open_session"),
+        ({"get_state": [False] * 500, "on_abort": [{"abort_reply": {}}]}, "abort"),
+    ],
+    ids=["ready", "open_session", "settle"],
+)
+async def test_a_cancel_during_startup_leaves_no_process(make, scenario, waits_for):
+    fake, rpc = make(scenario, startup_timeout=30)
+    task = asyncio.create_task(rpc.start())
+    if waits_for:
+        await fake.wait_received(waits_for)
+    else:
+        await fake.wait_child("pid")  # the fake runs and will never send ready
+        await asyncio.sleep(0.2)
+    task.cancel()
+    await expect_cancelled(task)
+    assert await wait_dead(fake.pid)
+
+
+# ──── argv ────
+
+
+async def test_argv_puts_cli_args_first_and_the_managed_flags_last(make, tmp_path, monkeypatch):
+    spawned = {}
+    real = omp_module._spawn_cli
+
+    async def spy(*args, **kwargs):
+        spawned.update(kwargs)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(omp_module, "_spawn_cli", spy)
+    fake, rpc = make(
+        cli_args=["--thinking", "high"], model="fakeprov/fake-model", approval_mode="always-ask"
+    )
+    await rpc.start()
+    assert fake.argv == [
+        "--thinking",
+        "high",
+        "--mode",
+        "rpc",
+        "--session-dir",
+        str(tmp_path / "sessions"),
+        "--model",
+        "fakeprov/fake-model",
+        "--approval-mode",
+        "always-ask",
+    ]
+    assert spawned.get("sweep_descendants") is True
+
+
+async def test_allow_home_is_passed_only_when_working_in_home(make, tmp_path, monkeypatch):
+    fake, rpc = make()
+    await rpc.start()
+    assert "--allow-home" not in fake.argv
+    await rpc.close()
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    fake, rpc = make()
+    await rpc.start()
+    assert fake.argv[-1] == "--allow-home"
+
+
+def test_cli_args_must_not_be_a_string(tmp_path):
+    with pytest.raises(TypeError):
+        OmpRpcProcess(command=["omp"], cli_args="--x", working_dir=str(tmp_path), session_dir="s")
+
+
+# ──── Cleanup (real subprocesses) ────
+
+
+@pytest.mark.parametrize("how", ["close", "kill_now"])
+async def test_close_and_kill_now_sweep_a_detached_grandchild(tmp_path, how):
+    from asyncio.subprocess import PIPE, create_subprocess_exec
+
+    from a2a_adapter.base_adapter import _spawn_cli
+    from tests.process_helpers import DETACHED_GRANDCHILD_CODE, kill_pids, wait_for_pids
+
+    env = dict(os.environ, PIDFILE=str(tmp_path / "pids"))
+    proc = await _spawn_cli(
+        create_subprocess_exec,
+        sys.executable,
+        "-c",
+        DETACHED_GRANDCHILD_CODE,
+        stdin=PIPE,
+        stdout=PIPE,
+        stderr=PIPE,
+        env=env,
+        sweep_descendants=True,
+    )
+    try:
+        leader, grandchild = await wait_for_pids(tmp_path)
+        rpc = OmpRpcProcess(
+            command=["omp"], working_dir=str(tmp_path), session_dir=str(tmp_path / "s")
+        )
+        rpc._process = proc
+        if how == "close":
+            await asyncio.wait_for(rpc.close(), 10)
+        else:
+            rpc.kill_now()
+        assert await wait_dead(grandchild), f"the detached grandchild survived {how}()"
+        assert await wait_dead(leader)
+    finally:
+        kill_pids(tmp_path)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.wait(), 5)
+
+
+async def test_a_turn_timeout_kills_omp_and_its_detached_tools(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {"*": [{"reply": {}}, {"spawn_detached": "child"}, {"hang": True}]},
+            "on_abort": IGNORE_ABORT,
+        },
+        timeout=1,
+    )
+    with pytest.raises(OmpTurnTimeoutError):
+        await collect(rpc.prompt("go"))
+    child = await fake.wait_child("child")
+    assert kills == [fake.pid]
+    assert await wait_dead(child), "omp's detached tool survived the timeout kill"
+    assert await wait_dead(fake.pid)
+    assert not fake.sigtermed
+    assert not rpc.is_running
+
+
+async def test_an_abort_grace_kill_sweeps_detached_tools(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [{"reply": {}}, {"spawn_detached": "child"}, {"delta": "a"}, {"hang": True}]
+            },
+            "on_abort": IGNORE_ABORT,
+        },
+        cancel_grace_timeout=0.5,
+    )
+    _, task = await reading_task(rpc)
+    child = await fake.wait_child("child")
+    task.cancel()
+    await expect_cancelled(task)
+    assert kills == [fake.pid]
+    assert await wait_dead(child)
+    assert not fake.sigtermed
+    assert abort_count(fake) == 1
+
+
+# ──── Loss detection ────
+
+
+async def test_omp_exit_is_seen_while_a_detached_child_holds_its_pipes(make):
+    fake, rpc = await started(
+        make,
+        {"prompts": {"*": [{"reply": {}}, {"spawn_inherit": "child"}, {"exit": 1}]}},
+        timeout=30,
+    )
+    began = time.monotonic()
+    with pytest.raises(OmpProcessLostError) as error:
+        await collect(rpc.prompt("go"))
+    assert error.value.accepted is True
+    assert time.monotonic() - began < 5
+    child = await fake.wait_child("child")
+    assert is_alive(child), "test setup: the child holds the pipes"
+    # No sweep reaches it once omp is dead: the test kills it, and lets the
+    # pipes close while the loop runs.
+    os.kill(child, 9)
+    assert await wait_dead(child)
+    await asyncio.wait_for(rpc._process.wait(), 5)
+
+
+async def test_frames_written_before_exit_are_dispatched_first(make):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {
+                        "batch": [
+                            {"reply": {}},
+                            {"delta": "done"},
+                            {"result": {"status": "completed"}},
+                        ]
+                    },
+                    {"exit": 0},
+                ]
+            }
+        },
+    )
+    assert await collect(rpc.prompt("go")) == ["done"]
+
+
+@pytest.mark.parametrize("wait_for_detection", [True, False])
+async def test_an_idle_exit_fails_the_next_prompt_before_acceptance(make, wait_for_detection):
+    fake, rpc = await started(make)
+    os.kill(fake.pid, 9)
+    if wait_for_detection:
+        for _ in range(200):
+            if not rpc.is_running:
+                break
+            await asyncio.sleep(0.02)
+        assert not rpc.is_running
+    with pytest.raises(OmpProcessLostError) as error:
+        await collect(rpc.prompt("go"))
+    assert error.value.accepted is False
+    if wait_for_detection:
+        assert fake.received("prompt") == []
+
+
+async def test_a_second_prompt_while_one_is_active_is_refused(make):
+    fake, rpc = await started(make, {"prompts": {"*": WAIT_ABORT}})
+    stream, _ = await first_chunk(rpc)
+    with pytest.raises(OmpRpcError, match="active"):
+        await rpc.prompt("again").__anext__()
+    await stream.aclose()
+    assert len(fake.received("prompt")) == 1
+
+
+@pytest.mark.parametrize(("exit_after_reply", "accepted"), [(False, False), (True, True)])
+async def test_process_exit_before_or_after_admission(make, exit_after_reply, accepted):
+    script = [{"reply": {}}, {"exit": 1}] if exit_after_reply else [{"exit": 1}]
+    _, rpc = await started(make, {"prompts": {"*": script}})
+    with pytest.raises(OmpProcessLostError) as error:
+        await collect(rpc.prompt("go"))
+    assert error.value.accepted is accepted
+
+
+# ──── A turn does not need its reader ────
+
+
+async def test_aclose_after_the_first_delta_aborts_without_a_kill(make, kills):
+    fake, rpc = await started(make, {"prompts": {"slow": WAIT_ABORT}})
+    pid = fake.pid
+    stream, chunk = await first_chunk(rpc, "slow")
+    assert chunk == "a"
+    began = time.monotonic()
+    assert await asyncio.wait_for(stream.aclose(), 10) is None
+    assert time.monotonic() - began < 2
+    assert kills == []
+    assert is_alive(pid)
+    assert abort_count(fake) == 1
+    assert await collect(rpc.prompt("next")) == ["ok"]
+    assert fake.pid == pid
+
+
+async def test_a_cancelled_reader_aborts_without_a_kill(make, kills):
+    fake, rpc = await started(make, {"prompts": {"slow": WAIT_ABORT}})
+    pid = fake.pid
+    stream, _ = await first_chunk(rpc, "slow")
+    task = asyncio.create_task(stream.__anext__())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    await expect_cancelled(task)
+    assert kills == []
+    assert is_alive(pid)
+    assert abort_count(fake) == 1
+    assert await collect(rpc.prompt("next")) == ["ok"]
+
+
+async def test_a_turn_completes_while_its_consumer_is_not_reading(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"delta": "a"},
+                    {"sleep": 0.2},
+                    {"delta": "b"},
+                    {"result": {"status": "completed"}},
+                    {"settled": True},
+                ]
+            }
+        },
+        timeout=1,
+    )
+    stream, chunk = await first_chunk(rpc)
+    await asyncio.sleep(1.5)  # longer than the turn timeout
+    assert kills == []
+    assert [chunk, *[c async for c in stream]] == ["a", "b"]
+    assert rpc.is_running
+
+
+async def test_the_turn_deadline_fires_with_nobody_reading(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {"*": [{"reply": {}}, {"delta": "a"}, {"delta": "b"}, {"hang": True}]},
+            "on_abort": IGNORE_ABORT,
+        },
+        timeout=1,
+    )
+    stream, chunk = await first_chunk(rpc)
+    assert chunk == "a"
+    await asyncio.sleep(1.5)
+    assert kills == [fake.pid]
+    assert await stream.__anext__() == "b"
+    with pytest.raises(OmpTurnTimeoutError):
+        await stream.__anext__()
+
+
+# ──── One abort owner, both orders ────
+
+
+async def test_producer_first_then_abort_share_one_abort(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {"*": WAIT_ABORT},
+            "on_abort": [
+                {"sleep": 0.3},
+                {"abort_reply": {}},
+                {"result": {"status": "aborted"}},
+                {"settled": True},
+            ],
+        },
+    )
+    _, task = await reading_task(rpc)
+    task.cancel()
+    await fake.wait_received("abort")
+    await asyncio.wait_for(rpc.abort(), 10)
+    await expect_cancelled(task)
+    assert abort_count(fake) == 1
+    assert kills == []
+
+
+@pytest.mark.parametrize("how", ["cancel", "aclose"])
+async def test_abort_first_then_the_reader_goes_share_one_abort(make, kills, how):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {"*": WAIT_ABORT},
+            "on_abort": [
+                {"sleep": 0.3},
+                {"abort_reply": {}},
+                {"result": {"status": "aborted"}},
+                {"settled": True},
+            ],
+        },
+    )
+    stream, _ = await first_chunk(rpc)
+    aborting = asyncio.create_task(rpc.abort())
+    await fake.wait_received("abort")
+    if how == "cancel":
+        task = asyncio.create_task(stream.__anext__())
+        await asyncio.sleep(0.02)
+        task.cancel()
+        await expect_cancelled(task)
+    else:
+        assert await asyncio.wait_for(stream.aclose(), 10) is None
+    assert await asyncio.wait_for(aborting, 10) is None
+    assert abort_count(fake) == 1
+    assert kills == []
+
+
+async def test_a_second_caller_shares_the_first_callers_deadline(make, kills):
+    fake, rpc = await started(
+        make, {"prompts": {"*": WAIT_ABORT}, "on_abort": IGNORE_ABORT}, cancel_grace_timeout=1.0
+    )
+    _, task = await reading_task(rpc)
+    began = time.monotonic()
+    task.cancel()
+    await asyncio.sleep(0.5)
+    await asyncio.wait_for(rpc.abort(), 10)
+    ended = time.monotonic() - began
+    await expect_cancelled(task)
+    assert ended < 1.0 + 0.4, "the second caller got a deadline of its own"
+    assert kills == [fake.pid]
+    assert abort_count(fake) == 1
+
+
+# ──── The cleanup re-raises what came in ────
+
+_AFTER_ABORT = {
+    "aborted": [{"abort_reply": {}}, {"result": {"status": "aborted"}}, {"settled": True}],
+    "completed": [{"abort_reply": {}}, {"result": {"status": "completed"}}, {"settled": True}],
+    "error": [
+        {"abort_reply": {}},
+        {"result": {"status": "error", "error": {"message": "boom"}}},
+        {"settled": True},
+    ],
+    "exits": [{"exit": 1}],
+    "ignores": IGNORE_ABORT,
+}
+
+
+@pytest.mark.parametrize("after_abort", sorted(_AFTER_ABORT))
+@pytest.mark.parametrize("how", ["cancel", "aclose"])
+async def test_the_cleanup_reraises_the_cancel_or_close(make, after_abort, how):
+    _, rpc = await started(
+        make,
+        {"prompts": {"*": WAIT_ABORT}, "on_abort": _AFTER_ABORT[after_abort]},
+        cancel_grace_timeout=0.5,
+    )
+    stream, _ = await first_chunk(rpc)
+    if how == "cancel":
+        task = asyncio.create_task(stream.__anext__())
+        await asyncio.sleep(0.02)
+        task.cancel()
+        await expect_cancelled(task)
+    else:
+        assert await asyncio.wait_for(stream.aclose(), 10) is None
+
+
+async def test_a_second_cancellation_kills_at_once(make, kills):
+    fake, rpc = await started(
+        make, {"prompts": {"*": WAIT_ABORT}, "on_abort": IGNORE_ABORT}, cancel_grace_timeout=30
+    )
+    pid = fake.pid
+    _, task = await reading_task(rpc)
+    task.cancel()
+    await fake.wait_received("abort")
+    began = time.monotonic()
+    task.cancel()
+    await expect_cancelled(task, timeout=5)
+    assert time.monotonic() - began < 2
+    assert kills == [pid]
+    assert await wait_dead(pid)
+    assert rpc._active is None
+
+
+# ──── abort() never raises ────
+
+
+async def test_abort_returns_when_omp_exits_on_it(make):
+    _, rpc = await started(make, {"prompts": {"*": WAIT_ABORT}, "on_abort": [{"exit": 1}]})
+    stream, _ = await first_chunk(rpc)
+    assert await asyncio.wait_for(rpc.abort(), 10) is None
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(stream)
+
+
+async def test_a_failed_abort_write_kills_at_once(make, kills, monkeypatch):
+    fake, rpc = await started(
+        make, {"prompts": {"*": WAIT_ABORT}, "on_abort": IGNORE_ABORT}, cancel_grace_timeout=30
+    )
+    stream, _ = await first_chunk(rpc)
+
+    def broken(_data):
+        raise BrokenPipeError("stdin closed")
+
+    monkeypatch.setattr(rpc._process.stdin, "write", broken)
+    began = time.monotonic()
+    assert await asyncio.wait_for(rpc.abort(), 10) is None
+    assert time.monotonic() - began < 5
+    assert kills == [fake.pid]
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(stream)
+
+
+async def test_a_rejected_settle_check_counts_as_not_settled(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {"*": WAIT_ABORT},
+            "on_abort": [{"abort_reply": {}}, {"result": {"status": "aborted", "settled": False}}],
+            "get_state": [True] + ["fail"] * 200,
+        },
+        cancel_grace_timeout=1,
+    )
+    stream, _ = await first_chunk(rpc)
+    assert await asyncio.wait_for(rpc.abort(), 10) is None
+    assert kills == [fake.pid]
+    assert abort_count(fake) == 1
+    assert len(fake.received("get_state")) >= 2
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(stream)
+
+
+async def test_abort_with_no_active_turn_does_nothing(make):
+    fake, rpc = await started(make)
+    assert await rpc.abort() is None
+    assert await collect(rpc.prompt("go")) == ["ok"]
+    assert await rpc.abort() is None  # the turn is finished: no late abort
+    assert abort_count(fake) == 0
+
+
+async def test_a_cancelled_abort_caller_leaves_the_abort_running(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {"*": WAIT_ABORT},
+            "on_abort": [
+                {"sleep": 0.3},
+                {"abort_reply": {}},
+                {"result": {"status": "aborted"}},
+                {"settled": True},
+            ],
+        },
+    )
+    _, task = await reading_task(rpc)
+    caller = asyncio.create_task(rpc.abort())
+    await fake.wait_received("abort")
+    caller.cancel()
+    await expect_cancelled(caller)
+    with pytest.raises(OmpTurnAbortedError):
+        await asyncio.wait_for(task, 10)
+    assert kills == []
+    assert abort_count(fake) == 1
+
+
+# ──── A prompt that was never written ────
+
+
+@pytest.mark.parametrize("how", ["cancel", "abort"])
+async def test_a_prompt_blocked_on_the_write_lock_is_never_written(make, kills, how):
+    fake, rpc = await started(make)
+    await rpc._write_lock.acquire()
+    try:
+        stream = rpc.prompt("go")
+        task = asyncio.create_task(collect(stream))
+        await asyncio.sleep(0.1)
+        if how == "cancel":
+            task.cancel()
+            await expect_cancelled(task)
+        else:
+            await asyncio.wait_for(rpc.abort(), 5)
+    finally:
+        rpc._write_lock.release()
+    if how == "abort":
+        with pytest.raises(OmpTurnAbortedError):
+            await asyncio.wait_for(task, 5)
+    assert fake.received("prompt") == []
+    assert fake.received("abort") == []
+    assert kills == []
+    assert await collect(rpc.prompt("next")) == ["ok"]
+
+
+# ──── Requests ────
+
+
+async def test_a_request_with_no_time_left_times_out_at_once(make):
+    fake, rpc = await started(make)
+    before = len(fake.received())
+    with pytest.raises(OmpCommandTimeoutError):
+        await rpc.request({"type": "get_state"}, timeout=0)
+    assert len(fake.received()) == before
+
+
+async def test_a_missing_prompt_reply_ends_at_the_turn_deadline(make):
+    _, rpc = await started(
+        make, {"prompts": {"*": [{"hang": True}]}, "on_abort": IGNORE_ABORT}, timeout=1
+    )
+    with pytest.raises(OmpTurnTimeoutError):
+        await collect(rpc.prompt("go"))
+
+
+async def test_a_reply_after_its_request_timed_out_is_dropped(make):
+    fake, rpc = await started(make, {"get_state": [True, {"settled": True, "delay": 0.5}]})
+    with pytest.raises(OmpCommandTimeoutError):
+        await rpc.request({"type": "get_state"}, timeout=0.1)
+    assert await collect(rpc.prompt("go")) == ["ok"]
+    await fake.wait_sent("response", count=3)  # open_session, get_state, the late one ...
+    assert rpc.is_running
+
+
+# ──── The settle check after an abort ────
+
+
+async def test_the_settle_check_runs_as_soon_as_the_abort_and_result_are_in(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {"*": WAIT_ABORT},
+            "on_abort": [{"abort_reply": {}}, {"result": {"status": "aborted", "settled": False}}],
+        },
+        cancel_grace_timeout=10,
+    )
+    stream, _ = await first_chunk(rpc)
+    began = time.monotonic()
+    await asyncio.wait_for(rpc.abort(), 10)
+    assert time.monotonic() - began < 2
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(stream)
+    assert kills == []
+    assert abort_count(fake) == 1
+    assert len(fake.received("get_state")) == 2  # startup, then the settle check
+
+
+async def test_the_settle_check_asks_again_until_settled(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {"*": WAIT_ABORT},
+            "on_abort": [{"abort_reply": {}}, {"result": {"status": "aborted", "settled": False}}],
+            "get_state": [True, False, False, True],
+        },
+    )
+    stream, _ = await first_chunk(rpc)
+    await asyncio.wait_for(rpc.abort(), 10)
+    assert len(fake.received("get_state")) == 1 + 3
+    assert kills == []
+    assert abort_count(fake) == 1
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(stream)
+
+
+async def test_never_settled_after_abort_kills_once_at_the_grace_deadline(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {"*": WAIT_ABORT},
+            "on_abort": [{"abort_reply": {}}, {"result": {"status": "aborted", "settled": False}}],
+            "get_state": [True] + [False] * 200,
+        },
+        cancel_grace_timeout=1,
+    )
+    stream, _ = await first_chunk(rpc)
+    began = time.monotonic()
+    await asyncio.wait_for(rpc.abort(), 10)
+    assert 0.9 < time.monotonic() - began < 3
+    assert kills == [fake.pid]
+    assert abort_count(fake) == 1
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(stream)
+
+
+async def test_an_outstanding_settle_check_is_waited_for(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {"go": WAIT_ABORT},
+            "on_abort": [
+                {"abort_reply": {}},
+                {"result": {"status": "aborted", "settled": False}},
+                {"sleep": 0.1},
+                {"settled": True},
+            ],
+            "get_state": [True, {"settled": False, "delay": 0.5}],
+        },
+    )
+    stream, _ = await first_chunk(rpc)
+    await asyncio.wait_for(rpc.abort(), 10)
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(stream)
+    assert kills == []
+    assert await collect(rpc.prompt("next")) == ["ok"]
+    log = fake.log()
+    late_answer = max(
+        i
+        for i, e in enumerate(log)
+        if e["dir"] == "out" and e["frame"].get("command") == "get_state"
+    )
+    next_prompt = max(i for i, e in enumerate(log) if is_received("prompt")(e))
+    assert late_answer < next_prompt
+
+
+# ──── The abort's acknowledgement ────
+
+
+async def test_a_late_abort_reply_is_waited_for_before_the_next_prompt(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {"slow": WAIT_ABORT},
+            "on_abort": [
+                {"result": {"status": "aborted"}},
+                {"settled": True},
+                {"sleep": 0.2},
+                {"abort_reply": {}},
+            ],
+        },
+    )
+    stream, _ = await first_chunk(rpc, "slow")
+    task = asyncio.create_task(collect(stream))
+    await asyncio.wait_for(rpc.abort(), 10)
+    with pytest.raises(OmpTurnAbortedError):
+        await asyncio.wait_for(task, 10)
+    assert await collect(rpc.prompt("next")) == ["ok"]
+    abort_reply = fake.index(is_sent("response", command="abort"))
+    next_prompt = fake.index(is_received("prompt", message="next"))
+    assert 0 <= abort_reply < next_prompt
+    assert kills == []
+
+
+async def test_a_cancel_in_the_final_wait_is_a_first_cancel(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {"*": WAIT_ABORT},
+            "on_abort": [
+                {"result": {"status": "aborted"}},
+                {"settled": True},
+                {"sleep": 0.5},
+                {"abort_reply": {}},
+            ],
+        },
+    )
+    _, task = await reading_task(rpc)
+    aborting = asyncio.create_task(rpc.abort())
+    await fake.wait_sent("session_settled")
+    await asyncio.sleep(0.1)  # the reader saw the end and now waits for the abort
+    task.cancel()
+    await expect_cancelled(task)
+    await asyncio.wait_for(aborting, 10)
+    assert kills == []
+    assert abort_count(fake) == 1
+
+
+async def test_abort_while_the_write_lock_is_held_kills_at_the_grace_deadline(make, kills):
+    fake, rpc = await started(
+        make, {"prompts": {"*": WAIT_ABORT}}, timeout=30, cancel_grace_timeout=1
+    )
+    stream, _ = await first_chunk(rpc)
+    await rpc._write_lock.acquire()
+    try:
+        began = time.monotonic()
+        await asyncio.wait_for(rpc.abort(), 10)
+        assert time.monotonic() - began < 3
+    finally:
+        rpc._write_lock.release()
+    assert kills == [fake.pid]
+    assert fake.received("abort") == []
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(stream)
+
+
+# ──── Ordering ────
+
+
+async def test_command_output_counts_only_before_an_agent_invoked_reply(make):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {
+                        "batch": [
+                            {"frame": {"type": "command_output", "text": "before"}},
+                            {"reply": {"data": {"agentInvoked": True}}},
+                            {"frame": {"type": "command_output", "text": "after"}},
+                            {"delta": "x"},
+                            {"result": {"status": "completed"}},
+                            {"settled": True},
+                        ]
+                    }
+                ]
+            }
+        },
+    )
+    assert await collect(rpc.prompt("/skill:x")) == ["before", "x"]
+
+
+async def test_background_command_output_before_a_plain_reply_is_dropped(make):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"frame": {"type": "command_output", "text": "bg"}},
+                    {"reply": {}},
+                    {"delta": "x"},
+                    {"result": {"status": "completed"}},
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    assert await collect(rpc.prompt("go")) == ["x"]
+
+
+async def test_an_earlier_turns_session_settled_does_not_end_the_next(make):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "first": [{"reply": {}}, {"delta": "a"}, {"result": {"status": "completed"}}],
+                "second": [
+                    {"settled": True},
+                    {"reply": {}},
+                    {"settled": True},
+                    {"delta": "b"},
+                    {"result": {"status": "completed", "settled": False}},
+                    {"settled": True},
+                    {"delta": "c"},
+                    {"settled": True},
+                ],
+            }
+        },
+    )
+    assert await collect(rpc.prompt("first")) == ["a"]
+    assert await collect(rpc.prompt("second")) == ["b"]
+
+
+async def test_wake_up_deltas_outside_the_turn_are_not_yielded(make):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "first": [
+                    {"reply": {}},
+                    {"delta": "a"},
+                    {"result": {"status": "completed"}},
+                    {"settled": True},
+                    {"sleep": 0.1},
+                    {"delta": "idle"},
+                ],
+                "second": [
+                    {"delta": "early"},
+                    {"reply": {}},
+                    {"delta": "b"},
+                    {"result": {"status": "completed"}},
+                    {"settled": True},
+                ],
+            }
+        },
+    )
+    assert await collect(rpc.prompt("first")) == ["a"]
+    await asyncio.sleep(0.3)
+    assert await collect(rpc.prompt("second")) == ["b"]
+
+
+# ──── Turns ────
+
+
+async def test_deltas_stream_until_the_matching_prompt_result(make):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"delta": "a"},
+                    {"frame": {"type": "turn_end"}},
+                    {"result": {"id": "someone-else", "status": "completed"}},
+                    {"delta": "b"},
+                    {"frame": {"type": "turn_end"}},
+                    {"frame": {"type": "agent_end"}},
+                    {"result": {"status": "completed"}},
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    assert await collect(rpc.prompt("go")) == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ({"message": "400 fake bad request (x)", "retryable": False}, "400 fake bad request"),
+        ({"message": "spend limit hit", "code": "cost_cap"}, "cost cap.*spend limit hit"),
+    ],
+)
+async def test_an_error_result_raises_with_its_message(make, error, expected):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"result": {"status": "error", "error": error}},
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    with pytest.raises(OmpTurnError, match=expected):
+        await collect(rpc.prompt("go"))
+    assert rpc.is_running
+
+
+async def test_an_unknown_status_raises(make):
+    _, rpc = await started(
+        make, {"prompts": {"*": [{"reply": {}}, {"result": {"status": "weird"}}]}}
+    )
+    with pytest.raises(OmpTurnError, match="weird"):
+        await collect(rpc.prompt("go"))
+
+
+async def test_a_rejected_prompt_raises_a_command_error(make):
+    _, rpc = await started(
+        make, {"prompts": {"*": [{"reply": {"success": False, "error": "bad prompt"}}]}}
+    )
+    with pytest.raises(OmpCommandError, match="bad prompt"):
+        await collect(rpc.prompt("go"))
+    assert rpc.is_running
+
+
+async def test_an_error_result_not_invoking_the_agent_raises(make):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {
+                        "result": {
+                            "status": "error",
+                            "agentInvoked": False,
+                            "error": {"message": "no model"},
+                        }
+                    },
+                ]
+            }
+        },
+    )
+    with pytest.raises(OmpTurnError, match="no model"):
+        await collect(rpc.prompt("go"))
+
+
+async def test_an_abort_we_did_not_send_is_an_error(make):
+    fake, rpc = await started(
+        make,
+        {"prompts": {"*": [{"reply": {}}, {"result": {"status": "aborted"}}, {"settled": True}]}},
+    )
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(rpc.prompt("go"))
+    assert abort_count(fake) == 0
+
+
+# ──── Work after the result ────
+
+
+async def test_wake_up_runs_after_the_result_are_part_of_the_turn(make):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"delta": "a"},
+                    {"result": {"status": "completed", "settled": False}},
+                    {"sleep": 0.3},
+                    {"frame": {"type": "agent_start"}},
+                    {"delta": "b"},
+                    {"frame": {"type": "agent_end"}},
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    began = time.monotonic()
+    assert await collect(rpc.prompt("go")) == ["a", "b"]
+    assert time.monotonic() - began >= 0.3
+
+
+async def test_an_unsettled_aborted_result_raises_only_once_settled(make):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"result": {"status": "aborted", "settled": False}},
+                    {"sleep": 0.3},
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    began = time.monotonic()
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(rpc.prompt("go"))
+    assert time.monotonic() - began >= 0.3
+
+
+async def test_a_timeout_after_the_result_kills_omp(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"delta": "a"},
+                    {"result": {"status": "completed", "settled": False}},
+                    {"hang": True},
+                ]
+            },
+            "on_abort": IGNORE_ABORT,
+        },
+        timeout=1,
+    )
+    stream = rpc.prompt("go")
+    assert await stream.__anext__() == "a"
+    with pytest.raises(OmpTurnTimeoutError):
+        await stream.__anext__()
+    assert kills == [fake.pid]
+
+
+async def test_an_abort_after_the_result_asks_get_state_without_a_kill(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"delta": "a"},
+                    {"result": {"status": "completed", "settled": False}},
+                    {"until_abort": True},
+                ]
+            },
+            "on_abort": [{"abort_reply": {}}],
+        },
+        cancel_grace_timeout=10,
+    )
+    stream, _ = await first_chunk(rpc)
+    await fake.wait_sent("prompt_result")
+    await asyncio.sleep(0.05)
+    began = time.monotonic()
+    await asyncio.wait_for(rpc.abort(), 10)
+    assert time.monotonic() - began < 2
+    assert kills == []
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(stream)
+
+
+async def test_an_exit_after_the_result_is_lost_after_acceptance(make):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"result": {"status": "completed", "settled": False}},
+                    {"sleep": 0.1},
+                    {"exit": 1},
+                ]
+            }
+        },
+    )
+    with pytest.raises(OmpProcessLostError) as error:
+        await collect(rpc.prompt("go"))
+    assert error.value.accepted is True
+
+
+# ──── Cancel paths ────
+
+
+async def test_abort_before_admission(make, kills):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {"*": [{"until_abort": True}]},
+            "on_abort": [
+                {"reply": {}},
+                {"abort_reply": {}},
+                {"result": {"status": "aborted"}},
+                {"settled": True},
+            ],
+        },
+    )
+    task = asyncio.create_task(collect(rpc.prompt("go")))
+    await asyncio.sleep(0.2)
+    await asyncio.wait_for(rpc.abort(), 10)
+    with pytest.raises(OmpTurnAbortedError):
+        await asyncio.wait_for(task, 10)
+    assert kills == []
+
+
+async def test_turn_and_grace_deadlines_together_kill_once(make, kills):
+    fake, rpc = await started(
+        make,
+        {"prompts": {"*": WAIT_ABORT}, "on_abort": IGNORE_ABORT},
+        timeout=1,
+        cancel_grace_timeout=1,
+    )
+    stream, _ = await first_chunk(rpc)
+    await asyncio.wait_for(rpc.abort(), 10)
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(stream)
+    assert kills == [fake.pid]
+
+
+async def test_an_abort_during_a_local_command_does_not_kill(make, kills):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"frame": {"type": "command_output", "text": "info"}},
+                    {"sleep": 0.3},
+                    {"reply": {"data": {"agentInvoked": False}}},
+                ]
+            },
+            "on_abort": [{"abort_reply": {}}],
+        },
+    )
+    task = asyncio.create_task(collect(rpc.prompt("/session")))
+    await fake.wait_received("prompt")
+    await asyncio.wait_for(rpc.abort(), 10)
+    with pytest.raises(OmpTurnAbortedError):
+        await asyncio.wait_for(task, 10)
+    assert kills == []
+    assert rpc.is_running
+
+
+# ──── Slash commands ────
+
+
+async def test_a_local_command_returns_its_output_without_a_result(make):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"frame": {"type": "command_output", "text": "Session: fake"}},
+                    {"reply": {"data": {"agentInvoked": False}}},
+                ]
+            }
+        },
+    )
+    assert await asyncio.wait_for(collect(rpc.prompt("/session")), 5) == ["Session: fake"]
+
+
+async def test_an_agent_command_streams_until_its_result(make):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {"data": {"agentInvoked": True}}},
+                    {"delta": "x"},
+                    {"result": {"status": "completed"}},
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    assert await collect(rpc.prompt("/review")) == ["x"]
+
+
+# ──── Extension UI ────
+
+
+@pytest.mark.parametrize("method", ["select", "confirm", "input", "editor", "form", "ask"])
+async def test_blocking_extension_ui_requests_are_cancelled(make, method):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"frame": {"type": "extension_ui_request", "id": "ui-1", "method": method}},
+                    {"wait": {"type": "extension_ui_response", "id": "ui-1"}},
+                    {"delta": "denied"},
+                    {"result": {"status": "completed"}},
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    assert await collect(rpc.prompt("go")) == ["denied"]
+    assert fake.received("extension_ui_response") == [
+        {"type": "extension_ui_response", "id": "ui-1", "cancelled": True}
+    ]
+
+
+async def test_set_widget_gets_no_reply(make):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"frame": {"type": "extension_ui_request", "id": "w-1", "method": "setWidget"}},
+                    {"delta": "x"},
+                    {"result": {"status": "completed"}},
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    assert await collect(rpc.prompt("go")) == ["x"]
+    assert fake.received("extension_ui_response") == []
+
+
+async def test_extension_ui_during_the_exit_drain_does_not_stop_the_reader(make):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {
+                        "batch": [
+                            {"reply": {}},
+                            {
+                                "frame": {
+                                    "type": "extension_ui_request",
+                                    "id": "ui-9",
+                                    "method": "select",
+                                }
+                            },
+                            {"delta": "after"},
+                            {"result": {"status": "completed"}},
+                        ]
+                    },
+                    {"exit": 0},
+                ]
+            }
+        },
+    )
+    assert await collect(rpc.prompt("go")) == ["after"]
+
+
+async def test_a_failed_extension_ui_reply_write_is_ignored(make, monkeypatch):
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"frame": {"type": "extension_ui_request", "id": "ui-3", "method": "confirm"}},
+                    {"delta": "after"},
+                    {"result": {"status": "completed"}},
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    real = rpc._write_payload
+
+    async def failing(payload):
+        if payload.get("type") == "extension_ui_response":
+            raise OmpRpcError("omp RPC process is not running")
+        await real(payload)
+
+    monkeypatch.setattr(rpc, "_write_payload", failing)
+    assert await collect(rpc.prompt("go")) == ["after"]
+
+
+# ──── Errors ────
+
+
+def test_user_facing_errors():
+    from a2a_adapter.exceptions import UserFacingError
+
+    assert issubclass(OmpTurnTimeoutError, UserFacingError)
+    assert issubclass(OmpTurnError, UserFacingError)
+    assert issubclass(OmpTurnTimeoutError, OmpRpcError)
+    assert not issubclass(OmpProcessLostError, UserFacingError)

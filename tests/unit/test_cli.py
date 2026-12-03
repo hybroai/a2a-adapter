@@ -11,6 +11,7 @@ from a2a_adapter.integrations.antigravity import AntigravityAdapter
 from a2a_adapter.integrations.claude_code import ClaudeCodeAdapter
 from a2a_adapter.integrations.codex import CodexAdapter
 from a2a_adapter.integrations.deepseek_harness import DeepSeekHarnessAdapter
+from a2a_adapter.integrations.omp import OmpAdapter
 from a2a_adapter.integrations.openclaw import OpenClawAdapter
 from a2a_adapter.integrations.pi import PiAdapter
 from a2a_adapter.server import _agent_card_json, build_agent_card
@@ -152,6 +153,87 @@ def test_antigravity_cli_forwards_native_args(tmp_path):
     assert command[-1] == "--print=hello"
 
 
+def test_omp_cli_maps_options_and_forwards_native_args(tmp_path, monkeypatch):
+    monkeypatch.delenv("A2A_OMP_COMMAND", raising=False)
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(
+            [
+                "omp",
+                "--cwd",
+                str(tmp_path),
+                "--model",
+                "anthropic/example",
+                "--approval-mode",
+                "always-ask",
+                "--session-dir",
+                str(tmp_path / "s"),
+                "--timeout",
+                "90",
+                "--",
+                "--thinking",
+                "high",
+                "--config",
+                "overlay.yml",
+            ]
+        )
+
+    adapter = serve.call_args.args[0]
+    assert isinstance(adapter, OmpAdapter)
+    assert adapter.working_dir == str(tmp_path.resolve())
+    assert adapter.omp_command == ["omp"]
+    assert adapter.model == "anthropic/example"
+    assert adapter.approval_mode == "always-ask"
+    assert adapter.session_dir == str(tmp_path / "s")
+    assert adapter.timeout == 90
+    assert adapter.cli_args == ["--thinking", "high", "--config", "overlay.yml"]
+
+
+def test_omp_cli_defaults(tmp_path, monkeypatch):
+    monkeypatch.delenv("A2A_OMP_COMMAND", raising=False)
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["omp", "--cwd", str(tmp_path)])
+    adapter = serve.call_args.args[0]
+    assert adapter.model is None
+    assert adapter.approval_mode is None
+    assert adapter.cli_args == []
+
+
+def test_omp_cli_command_from_env_and_executable(tmp_path, monkeypatch):
+    monkeypatch.setenv("A2A_OMP_COMMAND", "bun /opt/omp/cli.ts")
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["omp", "--cwd", str(tmp_path)])
+    assert serve.call_args.args[0].omp_command == ["bun", "/opt/omp/cli.ts"]
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["omp", "--cwd", str(tmp_path), "--executable", "/opt/omp"])
+    assert serve.call_args.args[0].omp_command == ["/opt/omp"]
+
+
+def test_omp_cli_rejects_an_empty_command_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("A2A_OMP_COMMAND", " ")
+    with pytest.raises(SystemExit, match="2"):
+        main(["omp", "--cwd", str(tmp_path)])
+
+
+def test_omp_cli_rejects_an_unknown_approval_mode(tmp_path):
+    with pytest.raises(SystemExit, match="2"):
+        main(["omp", "--cwd", str(tmp_path), "--approval-mode", "never"])
+
+
+@pytest.mark.parametrize("subcommand", ["acp", "plugin", "update"])
+def test_omp_cli_rejects_a_leading_subcommand(tmp_path, subcommand, capsys):
+    with pytest.raises(SystemExit, match="2"):
+        main(["omp", "--cwd", str(tmp_path), "--", subcommand])
+    assert "subcommands are managed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("native_option", ["-print", "-color", "-pignored", "-cx"])
+def test_omp_cli_forwards_single_dash_words_that_start_with_managed_flags(tmp_path, native_option):
+    """omp matches flags exactly, like Pi."""
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["omp", "--cwd", str(tmp_path), "--", native_option])
+    assert serve.call_args.args[0].cli_args == [native_option]
+
+
 def test_openclaw_cli_maps_owned_options_and_forwards_native_args(tmp_path):
     with patch("a2a_adapter.cli.serve_agent") as serve:
         main(
@@ -200,6 +282,7 @@ def test_openclaw_cli_maps_owned_options_and_forwards_native_args(tmp_path):
         ["codex", "-help"],
         ["claude", "-help"],
         ["antigravity", "-help"],
+        ["omp", "-help"],
         ["openclaw", "-help"],
         ["dsh", "-help"],
     ],
@@ -235,6 +318,30 @@ def test_help_aliases_include_usage(argv, capsys):
         ("antigravity", "--continue"),
         ("antigravity", "-c"),
         ("antigravity", "--disable-slash-commands"),
+        ("omp", "--mode"),
+        ("omp", "--mode=rpc"),
+        ("omp", "-p"),
+        ("omp", "--print"),
+        ("omp", "-c"),
+        ("omp", "--continue"),
+        ("omp", "-r"),
+        ("omp", "--resume=abc"),
+        ("omp", "--session"),
+        ("omp", "--fork"),
+        ("omp", "--restore"),
+        ("omp", "--session-dir"),
+        ("omp", "--no-session"),
+        ("omp", "--goal"),
+        ("omp", "--export"),
+        ("omp", "--alias"),
+        ("omp", "--from-claude"),
+        ("omp", "--from-codex"),
+        ("omp", "--cwd"),
+        ("omp", "--model"),
+        ("omp", "--model=x"),
+        ("omp", "--approval-mode"),
+        ("omp", "--max-time"),
+        ("omp", "--auto-approve"),
         ("openclaw", "--message"),
         ("openclaw", "--message-file"),
         ("openclaw", "--message-file=prompt.md"),
@@ -379,6 +486,7 @@ def test_cli_uses_official_claude_command_name_only():
         ("codex", "Codex"),
         ("claude", "Claude Code"),
         ("antigravity", "Antigravity"),
+        ("omp", "omp"),
         ("openclaw", "OpenClaw"),
         ("dsh", "DeepSeek Harness"),
     ],
@@ -406,7 +514,9 @@ def test_cli_name_and_description_override_defaults(tmp_path):
     assert meta.description == "Reviews PRs"
 
 
-@pytest.mark.parametrize("agent", ["pi", "codex", "claude", "antigravity", "openclaw", "dsh"])
+@pytest.mark.parametrize(
+    "agent", ["pi", "codex", "claude", "antigravity", "omp", "openclaw", "dsh"]
+)
 def test_cli_defaults_to_one_skill_describing_the_agent(tmp_path, agent):
     with patch("a2a_adapter.cli.serve_agent") as serve:
         main([agent, "--cwd", str(tmp_path), "--name", "Reviewer", "--description", "Reviews"])
@@ -576,6 +686,12 @@ def test_cli_backend_for_pi_uses_the_pi_command(tmp_path, monkeypatch):
     monkeypatch.setenv("A2A_PI_COMMAND", "npx tsx /opt/pi/cli.ts")
     display = _display(["pi", "--cwd", str(tmp_path), "--", "--thinking", "high"])
     assert display.backend.command == "npx tsx /opt/pi/cli.ts --thinking high"
+
+
+def test_cli_backend_for_omp_uses_the_omp_command(tmp_path, monkeypatch):
+    monkeypatch.setenv("A2A_OMP_COMMAND", "bun /opt/omp/cli.ts")
+    display = _display(["omp", "--cwd", str(tmp_path), "--", "--thinking", "high"])
+    assert display.backend.command == "bun /opt/omp/cli.ts --thinking high"
 
 
 def test_cli_backend_for_dsh_names_the_binary_and_profile(tmp_path, monkeypatch):

@@ -1,6 +1,6 @@
 ---
 name: a2a-adapter
-description: Use when building A2A Protocol agents, converting AI agents from any framework (LangChain, LangGraph, CrewAI, n8n, Ollama, or custom) or local coding agents (Claude Code, Codex, Antigravity CLI, Pi, OpenClaw, Hermes, DeepSeek Harness) into A2A-compatible servers, or working with the a2a-adapter Python SDK
+description: Use when building A2A Protocol agents, converting AI agents from any framework (LangChain, LangGraph, CrewAI, n8n, Ollama, or custom) or local coding agents (Claude Code, Codex, Antigravity CLI, Pi, omp, OpenClaw, Hermes, DeepSeek Harness) into A2A-compatible servers, or working with the a2a-adapter Python SDK
 ---
 
 # a2a-adapter SDK
@@ -27,6 +27,7 @@ a2a-adapter claude --port 9010
 a2a-adapter codex --port 9011
 a2a-adapter antigravity --port 9014
 a2a-adapter pi --port 9012
+a2a-adapter omp --port 9015
 a2a-adapter dsh --port 9013    # needs [deepseek-harness] and DEEPSEEK_API_KEY
 a2a-adapter openclaw --port 9008
 ```
@@ -57,13 +58,14 @@ serve_agent(adapter, host="127.0.0.1", port=9000) # Start A2A server
 | Codex CLI | `CodexAdapter(working_dir=...)` |
 | Antigravity CLI (agy) | `AntigravityAdapter(working_dir=...)` |
 | Pi coding agent | `PiAdapter(working_dir=...)` |
+| omp (oh-my-pi) coding agent | `OmpAdapter(working_dir=...)` |
 | DeepSeek Harness (dsh) | `DeepSeekHarnessAdapter(working_dir=...)` |
 | DeepSeek Harness, one stateless task per request | `DeepSeekHarnessHeadlessAdapter(working_dir=...)` |
 | OpenClaw agent | `OpenClawAdapter(...)` |
 | Hermes Agent | `HermesAdapter(...)` |
 | Local Ollama model | `OllamaAdapter(model="llama3.2")` |
 | Any other framework | Subclass `BaseA2AAdapter`, implement `invoke()` |
-| Need streaming | Implement `stream()`, or use LangChain/LangGraph/Ollama/Claude Code/Pi/Hermes/DeepSeek Harness |
+| Need streaming | Implement `stream()`, or use LangChain/LangGraph/Ollama/Claude Code/Pi/omp/Hermes/DeepSeek Harness |
 | Need multimodal output | Return `list[Part]` from `invoke()` |
 | Production deploy | `to_a2a(adapter)` -> ASGI server |
 | Config-driven | `load_adapter({"adapter": "n8n", ...})` |

@@ -33,6 +33,7 @@ from a2a_adapter import (
     AntigravityAdapter,
     HermesAdapter,
     PiAdapter,
+    OmpAdapter,
     DeepSeekHarnessAdapter,
     DeepSeekHarnessHeadlessAdapter,
     CallableAdapter,
@@ -157,11 +158,11 @@ The prompt goes to OpenClaw on stdin (`openclaw agent --message-file`), so it ne
 
 ### Local coding-agent adapters
 
-Claude Code, Codex, Antigravity CLI, Pi and DeepSeek Harness can be exposed from Python or directly through the `a2a-adapter` CLI (see CLI below). Hermes is an in-process Python SDK integration. These agents run tools on the host for whoever can reach the server, so bind to `127.0.0.1` unless clients are trusted.
+Claude Code, Codex, Antigravity CLI, Pi, omp and DeepSeek Harness can be exposed from Python or directly through the `a2a-adapter` CLI (see CLI below). Hermes is an in-process Python SDK integration. These agents run tools on the host for whoever can reach the server, so bind to `127.0.0.1` unless clients are trusted.
 
 ```python
 from a2a_adapter import (
-    ClaudeCodeAdapter, CodexAdapter, AntigravityAdapter, PiAdapter, HermesAdapter,
+    ClaudeCodeAdapter, CodexAdapter, AntigravityAdapter, PiAdapter, OmpAdapter, HermesAdapter,
     DeepSeekHarnessAdapter, DeepSeekHarnessHeadlessAdapter,
 )
 
@@ -171,6 +172,8 @@ codex = CodexAdapter(working_dir="/path/to/project")        # codex_path, cli_ar
 agy = AntigravityAdapter(working_dir="/path/to/project")    # agy_path, cli_args, skip_permissions, env_vars
 pi = PiAdapter(working_dir="/path/to/project")              # pi_command, model, model_provider,
                                                             # session_id, session_dir, enforce_single_context
+omp = OmpAdapter(working_dir="/path/to/project")            # omp_command, cli_args, model, approval_mode,
+                                                            # session_dir, cancel_grace_timeout, enforce_single_context
 hermes = HermesAdapter(model=None, provider=None)           # enabled_toolsets, max_workers
 dsh = DeepSeekHarnessAdapter(working_dir="/path/to/project")
 dsh_headless = DeepSeekHarnessHeadlessAdapter(working_dir="/path/to/project")
@@ -179,6 +182,8 @@ dsh_headless = DeepSeekHarnessHeadlessAdapter(working_dir="/path/to/project")
 Claude Code, Codex and Antigravity save one agent session per A2A `contextId` under `$XDG_STATE_HOME/a2a-adapter/<agent>/<hash of working_dir>/` (default `~/.local/state/...`), so conversations resume after a server restart.
 
 Pi keeps a single session (`session_id`, default `a2a-pi-agent`, stored under `.../pi/<hash>/sessions`). By default the adapter binds to the first A2A `contextId` and fails tasks from any other context; pass `enforce_single_context=False` to let every context share that one Pi session.
+
+omp (oh-my-pi) works the same way: one `omp --mode rpc` process and one session (the newest in `.../omp/<hash>/sessions`), bound to the first `contextId`. omp runs tools without asking unless `approval_mode` is set, and then denies the tools that need approval (the client is not asked). Messages starting with `/` run as omp slash commands for any client, including session switches and plugin installs. omp's `providers.cacheWarming` (default `idle`) sends small paid requests between turns; disable it in omp's settings or with `cli_args=["--config", overlay]`. Work omp runs after its reply belongs to the task until omp settles. A cancel sends one `abort` and kills omp (SIGKILL, with its background jobs) only if it has not settled within `cancel_grace_timeout`.
 
 **DeepSeekHarnessAdapter** wraps `deepseek-harness-sdk` (install `a2a-adapter[deepseek-harness]`, set `DEEPSEEK_API_KEY`):
 
@@ -262,10 +267,10 @@ serve_agent(adapter, port=9005)
 ## CLI
 
 ```bash
-a2a-adapter <claude|codex|antigravity|pi|openclaw|dsh> [server options] [-- native agent options]
+a2a-adapter <claude|codex|antigravity|pi|omp|openclaw|dsh> [server options] [-- native agent options]
 ```
 
-Run it from the project directory the agent should work in. Options before `--` configure the A2A server; options after `--` go to the agent CLI (`dsh` accepts none). The adapter owns protocol and session flags such as Pi's `--mode rpc` and Codex's `--json`.
+Run it from the project directory the agent should work in. Options before `--` configure the A2A server; options after `--` go to the agent CLI (`dsh` accepts none). The adapter owns protocol and session flags such as Pi's and omp's `--mode rpc` and Codex's `--json`.
 
 | Server option | Default | Purpose |
 |---|---|---|
@@ -277,7 +282,7 @@ Run it from the project directory the agent should work in. Options before `--` 
 | `--description` | `<Agent> agent working in <folder>` | Agent Card description |
 | `--skill` | one skill from the card name and description | Agent Card skill as JSON (`id`, `name`, `description`, at least one `tags` entry, optional `examples`); repeatable |
 | `--timeout` | `600` | Per-request timeout in seconds |
-| `--executable` | `claude`, `codex`, `agy`, `pi`, `openclaw`; for `dsh`, the bundled runtime | Path to the agent executable |
+| `--executable` | `claude`, `codex`, `agy`, `pi`, `omp`, `openclaw`; for `dsh`, the bundled runtime | Path to the agent executable |
 | `--log-level` | `warning` | Level of Uvicorn's own log lines in the activity log |
 | `-q` / `--quiet` | off | Show only the startup card and errors |
 | `-v` / `--verbose` | off | Show full prompt and reply text under each activity row |
@@ -288,6 +293,7 @@ Run it from the project directory the agent should work in. Options before `--` 
 Agent-specific options:
 - **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`).
 - **`pi`:** `--session-id` (default `a2a-pi-agent`), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
+- **`omp`:** `--model`, `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`), `--session-dir`; `A2A_OMP_COMMAND` selects an omp source command. Session, mode and approval flags after `--` are rejected, as is a leading omp subcommand such as `acp`.
 - **`dsh`:** `--model`, `--provider`, `--profile`, `--dsh-home`, `--reasoning-effort`, `--max-tokens`, `--startup-timeout`.
 
 `a2a-adapter <agent> -help` prints agent-specific usage.
@@ -503,7 +509,7 @@ adapter = load_adapter({
 serve_agent(adapter)
 ```
 
-Valid adapter values: `"n8n"`, `"langchain"`, `"langgraph"`, `"crewai"`, `"openclaw"`, `"ollama"`, `"callable"`, `"claude-code"`, `"codex"`, `"antigravity"`, `"hermes"`, `"pi"`, `"deepseek-harness"`, `"deepseek-harness-headless"`, or any registered name. The other keys are passed to the adapter's constructor.
+Valid adapter values: `"n8n"`, `"langchain"`, `"langgraph"`, `"crewai"`, `"openclaw"`, `"ollama"`, `"callable"`, `"claude-code"`, `"codex"`, `"antigravity"`, `"hermes"`, `"pi"`, `"omp"`, `"deepseek-harness"`, `"deepseek-harness-headless"`, or any registered name. The other keys are passed to the adapter's constructor.
 
 ## Third-Party Adapter Registration
 
@@ -571,6 +577,7 @@ async with MyAdapter() as adapter:
 | `CodexAdapter` | No | Yes (kill) | No | Codex CLI |
 | `AntigravityAdapter` | Yes | Yes (kill) | No | Antigravity CLI (`agy`) |
 | `PiAdapter` | Yes | Yes | No | Pi CLI |
+| `OmpAdapter` | Yes | Yes | No | omp CLI |
 | `HermesAdapter` | Yes | Yes (interrupt) | No | Hermes on `PYTHONPATH` |
 | `DeepSeekHarnessAdapter` | Yes (per message) | Yes (closes runtime) | No | `deepseek-harness` extra |
 | `DeepSeekHarnessHeadlessAdapter` | No | Yes (kill) | No | `dsh` (from the `deepseek-harness` extra) |
@@ -642,6 +649,7 @@ HTTP POST / (JSON-RPC) -> DefaultRequestHandler
 | Codex CLI | `CodexAdapter(working_dir=...)` |
 | Antigravity CLI (agy) | `AntigravityAdapter(working_dir=...)` |
 | Pi coding agent | `PiAdapter(working_dir=...)` |
+| omp (oh-my-pi) coding agent | `OmpAdapter(working_dir=...)` |
 | DeepSeek Harness (dsh) | `DeepSeekHarnessAdapter(working_dir=...)` |
 | DeepSeek Harness, one stateless task per request | `DeepSeekHarnessHeadlessAdapter(working_dir=...)` |
 | OpenClaw agent | `OpenClawAdapter(...)` |

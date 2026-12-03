@@ -45,6 +45,7 @@ _BUILTIN_MAP: Dict[str, tuple[str, str]] = {
     "antigravity": ("a2a_adapter.integrations.antigravity", "AntigravityAdapter"),
     "hermes": ("a2a_adapter.integrations.hermes", "HermesAdapter"),
     "pi": ("a2a_adapter.integrations.pi", "PiAdapter"),
+    "omp": ("a2a_adapter.integrations.omp", "OmpAdapter"),
     "deepseek-harness": (
         "a2a_adapter.integrations.deepseek_harness",
         "DeepSeekHarnessAdapter",

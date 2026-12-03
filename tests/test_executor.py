@@ -12,7 +12,7 @@ from a2a.server.agent_execution import RequestContext
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.events.event_queue_v2 import EventQueueSource
-from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.request_handlers import DefaultRequestHandler, LegacyRequestHandler
 from a2a.server.tasks import InMemoryTaskStore
 from a2a.types import (
     CancelTaskRequest,
@@ -570,8 +570,13 @@ async def _run_and_cancel(
     ready=None,
     executor=None,
     store=None,
+    handler_class=DefaultRequestHandler,
 ):
     """Stream a message through DefaultRequestHandler, then cancel the task.
+
+    ``handler_class`` may be the SDK's LegacyRequestHandler, which calls the
+    executor's cancel() before it cancels the run (the default handler
+    cancels the run first).
 
     Returns ``(cancel result or exception, stream payloads, stream task,
     stored task)``. With ``wait_stream`` the stream is awaited first (for
@@ -579,7 +584,7 @@ async def _run_and_cancel(
     cancel, while a stuck run keeps the stream open.
     """
     executor = executor or AdapterAgentExecutor(adapter, observer)
-    handler = DefaultRequestHandler(
+    handler = handler_class(
         executor, store or InMemoryTaskStore(), build_agent_card(adapter, streaming=True)
     )
     call = ServerCallContext()
@@ -1462,3 +1467,110 @@ async def test_an_adapter_timeout_reaches_the_client_readable():
 async def test_an_http_library_timeout_stays_hidden():
     _, stored = await _send(_Raises(httpx.ReadTimeout(SECRET)))
     assert _status_text(stored.status) == _generic("Agent execution failed", stored.id)
+
+
+# ── omp: tasks/cancel through the real request handler ───────
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="the fake omp needs POSIX")
+class TestOmpCancelThroughHandler:
+    """Cancel an omp task while deltas flow, in both orders the SDK uses.
+
+    The default handler cancels the run, then calls cancel(); the legacy one
+    calls cancel() first. In the adapter-first case an adapter.cancel() is
+    already running when the handler's cancel arrives.
+
+    The legacy handler sends the canceled state only to the cancel call's
+    own (tapped) queue, then cancels the run while execute() still waits
+    for that cancel, so the message stream itself never ends (seen with any
+    adapter, not only omp). That case asserts on the cancel's result and the
+    stored task instead.
+    """
+
+    @pytest.mark.parametrize("settles", [True, False], ids=["settles", "ignores-abort"])
+    @pytest.mark.parametrize("order", ["producer-first", "adapter-first"])
+    async def test_cancel_while_deltas_flow(self, tmp_path, monkeypatch, order, settles):
+        from types import SimpleNamespace
+
+        import a2a_adapter.integrations.omp as omp_module
+        from a2a_adapter.integrations.omp import OmpAdapter
+
+        from .omp_fake import FakeOmp
+
+        kills: list[int] = []
+        real_kill = omp_module._kill_process_tree
+
+        def spy(process, *args, **kwargs):
+            kills.append(process.pid)
+            return real_kill(process, *args, **kwargs)
+
+        monkeypatch.setattr(omp_module, "_kill_process_tree", spy)
+        on_abort = (
+            [
+                {"sleep": 0.3},
+                {"abort_reply": {}},
+                {"result": {"status": "aborted"}},
+                {"settled": True},
+            ]
+            if settles
+            else []
+        )
+        fake = FakeOmp(
+            tmp_path,
+            {
+                "prompts": {
+                    "hi": [{"reply": {}}, {"delta": "a"}, {"delta": "b"}, {"until_abort": True}]
+                },
+                "on_abort": on_abort,
+            },
+        )
+        adapter = OmpAdapter(
+            working_dir=str(tmp_path),
+            omp_command=fake.command,
+            env_vars=fake.env,
+            session_dir=str(tmp_path / "sessions"),
+            cancel_grace_timeout=5 if settles else 0.5,
+        )
+        early: list[asyncio.Task] = []
+
+        async def ready():
+            await fake.wait_sent("message_update", count=2)
+            if order == "adapter-first":
+                context = SimpleNamespace(task_id=adapter._active_task_id)
+                early.append(asyncio.create_task(adapter.cancel(context=context)))
+                await fake.wait_received("abort")
+
+        legacy = order == "adapter-first"
+        stream = None
+        try:
+            result, payloads, stream, stored = await _run_and_cancel(
+                adapter,
+                ready=ready,
+                handler_class=LegacyRequestHandler if legacy else DefaultRequestHandler,
+                cancel_timeout=10,
+                wait_stream=not legacy,
+            )
+            if early:
+                await asyncio.wait_for(early[0], 10)
+            first_pid = fake.pid
+            assert result.status.state == CANCELED
+            assert stored.status.state == CANCELED
+            states = [d[:2] for d in map(_describe, payloads) if d[0] != "artifact"]
+            assert ("status", COMPLETED) not in states and ("status", FAILED) not in states
+            if not legacy:
+                assert _describe(payloads[-1])[:2] == ("status", CANCELED)
+                assert states.count(("status", CANCELED)) == 1
+            assert len(fake.received("abort")) == 1
+            if settles:
+                assert kills == []
+                assert process_helpers.is_alive(first_pid)
+            else:
+                assert kills == [first_pid]
+                assert await process_helpers.wait_dead(first_pid)
+            context_id = stored.context_id
+            assert await adapter.invoke("again", context_id=context_id) == "ok"
+            assert (fake.pid == first_pid) is settles
+        finally:
+            await process_helpers.cancel_and_wait(stream)
+            await adapter.close()
+            fake.kill_all()
