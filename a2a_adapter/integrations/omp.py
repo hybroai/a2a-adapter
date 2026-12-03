@@ -1036,8 +1036,9 @@ class OmpAdapter(BaseA2AAdapter):
       task until omp settles, bounded by ``timeout``.
     - A cancel sends one ``abort``. omp is killed (SIGKILL, with the
       background jobs it started) if it has not settled and answered within
-      ``cancel_grace_timeout``, and at once if the abort cannot be sent or on
-      a second cancellation; a turn timeout and close always kill it.
+      ``cancel_grace_timeout`` (an abort that cannot be written in that time
+      counts), and at once if writing the abort fails or on a second
+      cancellation; a turn timeout and close always kill it.
       Processes omp's daemon supervises are not killed; jobs are orphaned if
       omp exits on its own.
     - ``cli_args`` come before the adapter's own flags and must not repeat

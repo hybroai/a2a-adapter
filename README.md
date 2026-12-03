@@ -183,9 +183,9 @@ session, like Pi. Before serving it, know that:
   the task until omp settles, within `--timeout`.
 - A cancel sends one `abort`. omp is killed, with the background jobs it
   started, if it has not settled and answered within the cancel grace period
-  (10 seconds, `cancel_grace_timeout` in Python), and at once if the abort
-  cannot be sent or a second cancel arrives; a turn timeout and shutdown
-  always kill it.
+  (10 seconds, `cancel_grace_timeout` in Python; an abort that cannot be
+  written in that time counts), and at once if writing the abort fails or a
+  second cancel arrives; a turn timeout and shutdown always kill it.
   Processes run by omp's daemon (`omp ps`) are not stopped, and jobs are left
   running if omp exits on its own.
 - `--model` wins over the model a resumed session recorded. Set
