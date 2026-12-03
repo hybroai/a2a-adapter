@@ -21,6 +21,7 @@ import a2a_adapter.integrations.omp as omp_module
 from a2a_adapter.integrations.omp import (
     OmpCommandError,
     OmpCommandTimeoutError,
+    OmpCostCapError,
     OmpProtocolError,
     OmpProcessLostError,
     OmpRpcError,
@@ -1316,14 +1317,8 @@ async def test_deltas_stream_until_the_matching_prompt_result(make):
     assert await collect(rpc.prompt("go")) == ["a", "b"]
 
 
-@pytest.mark.parametrize(
-    ("error", "expected"),
-    [
-        ({"message": "400 fake bad request (x)", "retryable": False}, "400 fake bad request"),
-        ({"message": "spend limit hit", "code": "cost_cap"}, "cost cap.*spend limit hit"),
-    ],
-)
-async def test_an_error_result_raises_with_its_message(make, error, expected):
+async def test_an_error_result_raises_with_its_message(make):
+    error = {"message": "400 fake bad request (x)", "retryable": False}
     _, rpc = await started(
         make,
         {
@@ -1336,9 +1331,31 @@ async def test_an_error_result_raises_with_its_message(make, error, expected):
             }
         },
     )
-    with pytest.raises(OmpTurnError, match=expected):
+    with pytest.raises(OmpTurnError, match="400 fake bad request") as caught:
         await collect(rpc.prompt("go"))
+    assert not isinstance(caught.value, OmpCostCapError)
     assert rpc.is_running
+
+
+async def test_a_cost_cap_result_raises_a_fixed_client_message(make, caplog):
+    error = {"message": "spent $5 of $5 at https://proxy.internal/v1", "code": "cost_cap"}
+    _, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"result": {"status": "error", "error": error}},
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    with caplog.at_level("WARNING", logger=omp_module.logger.name):
+        with pytest.raises(OmpCostCapError) as caught:
+            await collect(rpc.prompt("go"))
+    assert str(caught.value) == "omp stopped at its cost cap"
+    assert "proxy.internal" in caplog.text  # the detail stays in the server log
 
 
 async def test_an_unknown_status_raises(make):
@@ -1707,6 +1724,9 @@ def test_user_facing_errors():
     from a2a_adapter.exceptions import UserFacingError
 
     assert issubclass(OmpTurnTimeoutError, UserFacingError)
-    assert issubclass(OmpTurnError, UserFacingError)
+    assert issubclass(OmpCostCapError, UserFacingError)
+    assert issubclass(OmpCostCapError, OmpTurnError)
     assert issubclass(OmpTurnTimeoutError, OmpRpcError)
+    # Its text comes from omp and the provider (URLs, upstream bodies).
+    assert not issubclass(OmpTurnError, UserFacingError)
     assert not issubclass(OmpProcessLostError, UserFacingError)

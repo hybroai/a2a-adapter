@@ -81,8 +81,16 @@ class OmpTurnAbortedError(OmpRpcError):
     """The omp turn was aborted."""
 
 
-class OmpTurnError(OmpRpcError, UserFacingError):
-    """omp ended the turn with an error (its message comes from the provider)."""
+class OmpTurnError(OmpRpcError):
+    """omp ended the turn with an error.
+
+    Not shown to clients: its text comes from omp and the provider and can
+    hold URLs or upstream error bodies.
+    """
+
+
+class OmpCostCapError(OmpTurnError, UserFacingError):
+    """omp stopped the turn at its cost cap (a fixed message; the detail is logged)."""
 
 
 class OmpTurnTimeoutError(OmpRpcError, UserFacingError):
@@ -188,7 +196,8 @@ def _result_outcome(result: dict[str, Any] | None) -> BaseException | None:
     message = str(error.get("message") or "").strip()
     if status == "error":
         if error.get("code") == "cost_cap":
-            return OmpTurnError(f"omp stopped at its cost cap: {message or 'limit reached'}")
+            logger.warning("omp stopped at its cost cap: %s", message or "limit reached")
+            return OmpCostCapError("omp stopped at its cost cap")
         return OmpTurnError(f"omp turn failed: {message}" if message else "omp turn failed")
     return OmpTurnError(f"omp ended the turn with an unknown status {status!r}")
 
