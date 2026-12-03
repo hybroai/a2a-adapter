@@ -35,7 +35,8 @@ current prompt), ``until_abort`` (end the script once an abort arrives),
 ``hang``, ``exit``, ``batch`` (the frames of the inner actions in one write),
 ``spawn_detached`` / ``spawn_inherit`` (a ``sleep 60`` in a session of its
 own, with its pid written to the named file; ``spawn_inherit`` keeps the
-fake's stdout and stderr), ``stderr``.
+fake's stdout and stderr), ``stderr``, ``raw`` (a line written as is,
+latin-1 encoded) and ``raw_size`` (a JSON string line of that many bytes).
 """
 
 from __future__ import annotations
@@ -193,6 +194,15 @@ class _Fake:
             elif "stderr" in action:
                 sys.stderr.write(action["stderr"])
                 sys.stderr.flush()
+            elif "raw" in action or "raw_size" in action:
+                if "raw" in action:
+                    data = action["raw"].encode("latin-1")  # "\u00ff" -> a non-UTF-8 byte
+                else:
+                    data = b'"' + b"x" * action["raw_size"] + b'"'
+                with self.lock:
+                    self._log("out", {"type": "raw", "size": len(data)})
+                    sys.stdout.buffer.write(data + b"\n")
+                    sys.stdout.buffer.flush()
             else:
                 self.emit(self._frames(action, prompt_id))
 

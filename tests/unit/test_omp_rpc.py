@@ -914,6 +914,60 @@ async def test_never_settled_after_abort_kills_once_at_the_grace_deadline(make, 
         await collect(stream)
 
 
+async def test_an_unanswered_settle_check_kills_even_after_omp_settled(make, kills, caplog):
+    """omp runs commands one at a time: a prompt sent now would wait behind it."""
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {"go": WAIT_ABORT},
+            "on_abort": [
+                {"abort_reply": {}},
+                {"result": {"status": "aborted", "settled": False}},
+                {"sleep": 0.3},
+                {"settled": True},
+            ],
+            "get_state": [True, {"settled": False, "delay": 30}],
+        },
+        cancel_grace_timeout=1,
+    )
+    stream, _ = await first_chunk(rpc)
+    began = time.monotonic()
+    with caplog.at_level("WARNING", logger=omp_module.__name__):
+        await asyncio.wait_for(rpc.abort(), 10)
+    assert 0.9 < time.monotonic() - began < 3
+    assert fake.sent("session_settled")  # the turn ended before the deadline
+    assert kills == [fake.pid]
+    assert "did not answer" in caplog.text
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(stream)
+    assert await wait_dead(fake.pid)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"raw": "{not json"},
+        {"raw": "[1, 2]"},
+        {"raw": "\u00ff"},
+        {"raw_size": omp_module._STDOUT_LIMIT + 1},
+    ],
+    ids=["malformed", "not-an-object", "not-utf8", "oversized"],
+)
+async def test_a_protocol_error_mid_turn_ends_the_turn_and_kills_omp(make, kills, bad):
+    fake, rpc = await started(
+        make,
+        {"prompts": {"go": [{"reply": {}}, {"delta": "ok"}, {"sleep": 0.2}, bad, {"hang": True}]}},
+    )
+    stream, chunk = await first_chunk(rpc)
+    assert chunk == "ok"
+    with pytest.raises(OmpProcessLostError) as caught:
+        await asyncio.wait_for(collect(stream), 10)
+    assert caught.value.accepted is True
+    assert kills == [fake.pid]
+    assert await wait_dead(fake.pid)
+    assert not rpc.is_running
+
+
 async def test_an_outstanding_settle_check_is_waited_for(make, kills):
     fake, rpc = await started(
         make,
