@@ -475,9 +475,9 @@ class OmpRpcProcess:
         """Run one prompt, yielding its text until omp ends the turn.
 
         Closing or cancelling the generator before the end aborts the turn
-        and waits for that abort (bounded by ``cancel_grace_timeout``) before
-        re-raising what came in; the turn's own outcome is raised only to a
-        reader that saw its end.
+        and waits for that abort (bounded by ``cancel_grace_timeout``, plus up
+        to 5 seconds to reap omp if it is killed) before re-raising what came
+        in; the turn's own outcome is raised only to a reader that saw its end.
         """
         if self._active is not None:
             raise OmpRpcError("omp already has an active turn")
@@ -1026,10 +1026,11 @@ class OmpAdapter(BaseA2AAdapter):
     - Work omp runs after a reply (background jobs, goals) is part of the
       task until omp settles, bounded by ``timeout``.
     - A cancel sends one ``abort``. omp is killed (SIGKILL, with the
-      background jobs it started) only if it has not settled and answered
-      within ``cancel_grace_timeout``, or at once on a second cancellation;
-      a turn timeout and close always kill it. Processes omp's daemon
-      supervises are not killed; jobs are orphaned if omp exits on its own.
+      background jobs it started) if it has not settled and answered within
+      ``cancel_grace_timeout``, and at once if the abort cannot be sent or on
+      a second cancellation; a turn timeout and close always kill it.
+      Processes omp's daemon supervises are not killed; jobs are orphaned if
+      omp exits on its own.
     - ``cli_args`` come before the adapter's own flags and must not repeat
       them (``--mode``, ``--session-dir``, ``--model``, ``--approval-mode``,
       session flags). Do not share ``session_dir`` between working directories.
