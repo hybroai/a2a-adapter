@@ -908,6 +908,9 @@ class OmpRpcProcess:
         ready = self._ready
         if ready is not None and not ready.done():
             ready.set_exception(error)
+            # _wait_ready may have stopped waiting (timeout, cancel): mark
+            # the exception retrieved so asyncio does not log it.
+            ready.exception()
         for future in self._pending.values():
             if not future.done():
                 future.set_exception(error)

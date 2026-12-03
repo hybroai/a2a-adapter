@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import os
 import sys
 import time
@@ -280,6 +281,40 @@ async def test_a_cancel_during_startup_leaves_no_process(make, scenario, waits_f
     task.cancel()
     await expect_cancelled(task)
     assert await wait_dead(fake.pid)
+
+
+@pytest.mark.parametrize("how", ["timeout", "cancel"])
+async def test_a_failed_startup_leaves_no_unretrieved_future_exception(tmp_path, fakes, how):
+    """A startup that ends before ready must not log 'exception was never retrieved'."""
+    loop = asyncio.get_running_loop()
+    reported: list[dict] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reported.append(context))
+    try:
+        fake = FakeOmp(tmp_path, {"startup": {"no_ready": True}})
+        fakes.append(fake)
+        rpc = OmpRpcProcess(
+            command=fake.command,
+            working_dir=str(tmp_path),
+            session_dir=str(tmp_path / "sessions"),
+            env_vars=fake.env,
+            startup_timeout=0.5 if how == "timeout" else 30,
+        )
+        task = asyncio.create_task(rpc.start())
+        if how == "cancel":
+            await fake.wait_child("pid")
+            await asyncio.sleep(0.2)
+            task.cancel()
+        with contextlib.suppress(OmpStartupError, asyncio.CancelledError):
+            await task
+        await rpc.close()
+        assert await wait_dead(fake.pid)
+        del rpc, task
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous)
+    assert [c.get("message") for c in reported] == []
 
 
 # ──── argv ────
