@@ -557,6 +557,33 @@ async def test_a_request_right_after_kill_children_now_starts_a_new_omp(omp, kil
 
 
 @posix_only
+async def test_close_during_an_active_turn_ends_it_and_reaps_omp(omp, kills):
+    """Server shutdown mid-turn: the turn ends as lost, omp and its jobs are killed."""
+    fake, adapter = omp(
+        {
+            "prompts": {
+                "slow": [{"reply": {}}, {"spawn_detached": "child"}, {"delta": "a"}, {"hang": True}]
+            }
+        }
+    )
+    _, task = await _first_then_rest(adapter, "slow", "t1")
+    pid = fake.pid
+    child = await fake.wait_child("child")
+    process = adapter._rpc._process
+    began = time.monotonic()
+    await asyncio.wait_for(adapter.close(), 15)
+    assert time.monotonic() - began < 10
+    with pytest.raises(OmpProcessLostError) as caught:
+        await asyncio.wait_for(task, 10)
+    assert caught.value.accepted is True
+    assert kills == [pid]
+    assert process.returncode is not None  # reaped
+    assert await wait_dead(child), "omp's detached job survived shutdown"
+    assert not fake.sigtermed
+    assert adapter._rpc is None
+
+
+@posix_only
 async def test_cancel_with_no_active_task_returns(omp):
     _, adapter = omp()
     began = time.monotonic()
