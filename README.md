@@ -181,7 +181,10 @@ session, like Pi. Before serving it, know that:
   non-empty session in the session directory).
 - Work omp keeps running after its reply (background jobs, goals) belongs to
   the task until omp settles, within `--timeout`.
-- Cancel, timeout and shutdown kill omp with the background jobs it started.
+- A cancel sends one `abort`. omp is killed, with the background jobs it
+  started, only if it has not settled and answered within the cancel grace
+  period (10 seconds, `cancel_grace_timeout` in Python); a turn timeout and
+  shutdown always kill it.
   Processes run by omp's daemon (`omp ps`) are not stopped, and jobs are left
   running if omp exits on its own.
 - `--model` wins over the model a resumed session recorded. Set
