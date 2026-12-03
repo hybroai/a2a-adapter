@@ -434,7 +434,7 @@ class OmpRpcProcess:
         """
         kind = command.get("type")
         if not self.is_running:
-            raise OmpRpcError("omp RPC process is not running") from self._failure
+            raise self._not_running_error() from self._failure
         limit = self.timeout if timeout is None else timeout
         if limit <= 0:
             raise OmpCommandTimeoutError(f"omp RPC command {kind!r} timed out")
@@ -468,15 +468,25 @@ class OmpRpcProcess:
             raise OmpCommandError(f"omp rejected {kind!r}: {error}")
         return response
 
+    def _not_running_error(self) -> OmpRpcError:
+        """Why omp cannot take a command, as specific as is known yet."""
+        if self._failure is not None:
+            return OmpRpcError(f"omp RPC process is not running: {self._failure}")
+        if self._killed:  # the exit watcher has not recorded the exit yet
+            return OmpRpcError("omp RPC process was killed")
+        if self._closing:  # the close task has not run yet
+            return OmpRpcError("omp RPC process is closing")
+        return OmpRpcError("omp RPC process is not running")
+
     async def _write_payload(self, payload: dict[str, Any]) -> None:
         process = self._process
         if process is None or process.stdin is None or not self.is_running:
-            raise OmpRpcError("omp RPC process is not running")
+            raise self._not_running_error() from self._failure
         encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode()
         try:
             async with self._write_lock:
                 if not self.is_running:  # lost while waiting for the lock
-                    raise OmpRpcError("omp RPC process is not running") from self._failure
+                    raise self._not_running_error() from self._failure
                 process.stdin.write(encoded)
                 await process.stdin.drain()
         except OSError as error:
@@ -495,9 +505,7 @@ class OmpRpcProcess:
         if self._active is not None:
             raise OmpRpcError("omp already has an active turn")
         if not self.is_running:
-            raise self._process_lost(
-                self._failure or OmpRpcError("omp is not running"), accepted=False
-            )
+            raise self._process_lost(self._failure or self._not_running_error(), accepted=False)
 
         loop = asyncio.get_running_loop()
         turn = _Turn(self._next_id())
@@ -538,7 +546,7 @@ class OmpRpcProcess:
                 if not self.is_running:
                     turn.finish(
                         self._process_lost(
-                            self._failure or OmpRpcError("omp is not running"), accepted=False
+                            self._failure or self._not_running_error(), accepted=False
                         )
                     )
                     return

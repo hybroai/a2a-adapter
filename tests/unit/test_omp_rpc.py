@@ -428,6 +428,23 @@ async def test_a_request_timing_out_after_omp_died_raises_the_real_cause(make):
     assert await wait_dead(fake.pid)
 
 
+@pytest.mark.parametrize("how", ["kill", "close"])
+async def test_a_request_right_after_a_kill_or_close_names_the_cause(make, how):
+    fake, rpc = await started(make)
+    if how == "kill":
+        rpc.kill_now()
+        expected = "killed"
+    else:
+        closing = asyncio.create_task(rpc.close())
+        await asyncio.sleep(0)  # close() has begun; its close task has not run yet
+        expected = "clos"
+    with pytest.raises(OmpRpcError, match=expected):
+        await rpc.request({"type": "get_state"}, timeout=10)
+    if how == "close":
+        await closing
+    assert await wait_dead(fake.pid)
+
+
 # ──── argv ────
 
 
