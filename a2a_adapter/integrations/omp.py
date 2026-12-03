@@ -863,7 +863,11 @@ class OmpRpcProcess:
         process = self._process
         assert process is not None and process.stderr is not None
         while True:
-            chunk = await process.stderr.read(8192)
+            try:
+                chunk = await process.stderr.read(8192)
+            except Exception as error:  # stderr is only kept for messages
+                logger.debug("omp stderr reader stopped: %s", error)
+                return
             if not chunk:
                 return
             self._stderr_tail.append(chunk)

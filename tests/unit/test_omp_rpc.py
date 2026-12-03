@@ -317,6 +317,15 @@ async def test_a_failed_startup_leaves_no_unretrieved_future_exception(tmp_path,
     assert [c.get("message") for c in reported] == []
 
 
+async def test_a_stderr_read_error_does_not_break_close(make):
+    fake, rpc = await started(make)
+    assert rpc._process is not None and rpc._process.stderr is not None
+    rpc._process.stderr.set_exception(OSError("stderr broke"))
+    await asyncio.sleep(0.05)
+    await asyncio.wait_for(rpc.close(), 10)  # does not raise
+    assert await wait_dead(fake.pid)
+
+
 # ──── argv ────
 
 
