@@ -533,6 +533,18 @@ async def test_a_second_task_runs_on_the_same_process(omp, kills):
 
 
 @posix_only
+async def test_kill_children_now_kills_a_started_omp(omp, kills):
+    fake, adapter = omp()
+    assert await _drain(adapter, "first", "t1") == ["ok"]
+    pid = fake.pid
+    adapter.kill_children_now()
+    assert kills == [pid]
+    assert await wait_dead(pid)
+    assert await _drain(adapter, "again", "t2") == ["ok"]  # relaunched
+    assert fake.pid != pid
+
+
+@posix_only
 async def test_cancel_with_no_active_task_returns(omp):
     _, adapter = omp()
     began = time.monotonic()
