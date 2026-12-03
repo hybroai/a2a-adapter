@@ -669,6 +669,11 @@ async def test_close_while_a_stale_process_closes_starts_no_new_one(tmp_path):
     assert fresh.start_calls == 0
 
 
+def test_cli_args_must_not_end_option_parsing(tmp_path):
+    with pytest.raises(ValueError, match="'--'"):
+        OmpAdapter(working_dir=str(tmp_path), cli_args=["--thinking", "high", "--"])
+
+
 @posix_only
 async def test_cancel_with_no_active_task_returns(omp):
     _, adapter = omp()

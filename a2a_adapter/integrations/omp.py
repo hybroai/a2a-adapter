@@ -1143,7 +1143,9 @@ class OmpAdapter(BaseA2AAdapter):
       omp exits on its own.
     - ``cli_args`` come before the adapter's own flags and must not repeat
       them (``--mode``, ``--session-dir``, ``--model``, ``--approval-mode``,
-      session flags). Do not share ``session_dir`` between working directories.
+      session flags) or contain ``--``. Give ``model`` as ``provider/id``
+      rather than ``--provider``: a resumed session's saved model wins over
+      it. Do not share ``session_dir`` between working directories.
     """
 
     def __init__(
@@ -1172,6 +1174,9 @@ class OmpAdapter(BaseA2AAdapter):
             raise TypeError("omp_command must be a sequence of arguments, not a string")
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
+        if "--" in (cli_args or []):
+            # The adapter's own flags follow cli_args: omp would read them as prompt text.
+            raise ValueError("cli_args must not contain '--'")
 
         self.working_dir = working_dir
         self.omp_command = list(omp_command or ["omp"])

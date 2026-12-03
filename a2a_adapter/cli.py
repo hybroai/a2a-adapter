@@ -75,6 +75,7 @@ _OMP_MANAGED_OPTIONS = {
     "--resume",
     "-r",
     "--session",
+    "--session-id",  # omp 19.4.2+
     "--fork",
     "--restore",
     "--session-dir",
@@ -86,6 +87,8 @@ _OMP_MANAGED_OPTIONS = {
     "--from-codex",
     "--cwd",
     "--model",
+    # A resumed session's saved model would override it: use --model provider/id.
+    "--provider",
     "--approval-mode",
     "--max-time",
     # Approve every tool call, silently overriding --approval-mode.
@@ -359,6 +362,10 @@ def _validate_agent_args(
     agent_args: Sequence[str],
 ) -> None:
     managed = _MANAGED_OPTIONS[agent]
+    if agent == "omp" and "--" in agent_args:
+        # a2a-adapter's own omp flags follow the native ones: omp would take
+        # them as prompt text.
+        parser.error("omp options after '--' cannot contain another '--'")
     for value in agent_args:
         option = _managed_option(value, managed, glued_short=agent in _GLUED_SHORT_OPTION_AGENTS)
         if option is not None:

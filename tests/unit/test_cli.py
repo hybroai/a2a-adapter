@@ -344,6 +344,13 @@ def test_help_aliases_include_usage(argv, capsys):
         ("omp", "--auto-approve"),
         ("omp", "--yolo"),
         ("omp", "--yolo=true"),
+        # The adapter's own flags follow the native ones: "--" would make them prompt text.
+        ("omp", "--"),
+        ("omp", "--session-id"),
+        ("omp", "--session-id=abc"),
+        # A resumed session's saved model would override it; use --model provider/id.
+        ("omp", "--provider"),
+        ("omp", "--provider=openai"),
         ("openclaw", "--message"),
         ("openclaw", "--message-file"),
         ("openclaw", "--message-file=prompt.md"),

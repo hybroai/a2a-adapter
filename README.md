@@ -193,7 +193,8 @@ session, like Pi. Before serving it, know that:
   second cancel arrives; a turn timeout and shutdown always kill it.
   Processes run by omp's daemon (`omp ps`) are not stopped, and jobs are left
   running if omp exits on its own.
-- `--model` wins over the model a resumed session recorded. Set
+- `--model` wins over the model a resumed session recorded (give it as
+  `provider/id`: `--provider` after `--` is rejected). Set
   `A2A_OMP_COMMAND` to run omp from a source command. Do not share a
   `--session-dir` between working directories.
 
@@ -262,7 +263,8 @@ The adapter owns protocol and session flags such as Pi's and omp's
 `--mode rpc`, Codex's `--json`, and Antigravity's `-p`/`--print`,
 `--output-format` and `--conversation`; those flags cannot be overridden after
 `--` (for omp, `--model`, `--approval-mode` and `--session-dir` are server
-options instead, and an omp subcommand such as `acp` is rejected).
+options instead, and an omp subcommand such as `acp` or a second `--` is
+rejected).
 
 Claude Code, Codex, Antigravity, Pi and omp keep their session state per user, outside the
 project: under `$XDG_STATE_HOME/a2a-adapter/<agent>/<hash of --cwd>/`, or
