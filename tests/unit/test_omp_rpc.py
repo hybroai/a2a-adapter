@@ -21,6 +21,7 @@ import a2a_adapter.integrations.omp as omp_module
 from a2a_adapter.integrations.omp import (
     OmpCommandError,
     OmpCommandTimeoutError,
+    OmpProtocolError,
     OmpProcessLostError,
     OmpRpcError,
     OmpRpcProcess,
@@ -385,6 +386,24 @@ async def test_a_request_cancelled_after_omp_died_logs_nothing(make):
     finally:
         loop.set_exception_handler(previous)
     assert [c.get("message") for c in reported] == []
+
+
+async def test_a_request_lost_while_waiting_for_the_lock_writes_nothing(make):
+    """omp still alive but already given up on: the queued command is not written."""
+    fake, rpc = await started(make)
+    before = len(fake.received("get_state"))
+    await rpc._write_lock.acquire()
+    request = asyncio.create_task(rpc.request({"type": "get_state"}, timeout=10))
+    await asyncio.sleep(0.05)
+    failure = OmpProtocolError("gave up on omp")
+    rpc._signal_failure(failure)  # no kill: writing would still succeed
+    rpc._write_lock.release()
+    with pytest.raises(OmpRpcError) as caught:
+        await asyncio.wait_for(request, 10)
+    assert caught.value is failure
+    await asyncio.sleep(0.3)
+    assert len(fake.received("get_state")) == before
+    assert is_alive(fake.pid)
 
 
 # ──── argv ────
