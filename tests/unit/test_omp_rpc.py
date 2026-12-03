@@ -406,6 +406,28 @@ async def test_a_request_lost_while_waiting_for_the_lock_writes_nothing(make):
     assert is_alive(fake.pid)
 
 
+async def test_a_request_timing_out_after_omp_died_raises_the_real_cause(make):
+    fake, rpc = await started(make)
+    await rpc._write_lock.acquire()
+    try:
+        request = asyncio.create_task(rpc.request({"type": "get_state"}, timeout=1.0))
+        await asyncio.sleep(0.05)
+        rpc.kill_now()
+        for _ in range(100):  # the exit watcher records the loss
+            if rpc._failure is not None:
+                break
+            await asyncio.sleep(0.05)
+        failure = rpc._failure
+        assert failure is not None
+        with pytest.raises(OmpRpcError) as caught:
+            await asyncio.wait_for(request, 10)  # the lock is never released in time
+        assert caught.value is failure
+        assert not isinstance(caught.value, OmpCommandTimeoutError)
+    finally:
+        rpc._write_lock.release()
+    assert await wait_dead(fake.pid)
+
+
 # ──── argv ────
 
 

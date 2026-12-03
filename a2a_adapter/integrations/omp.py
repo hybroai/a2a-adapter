@@ -452,6 +452,10 @@ class OmpRpcProcess:
                     # omp was lost while this waited to write: raise that cause.
                 response = await future
         except TimeoutError:
+            if future.done() and not future.cancelled():
+                lost = future.exception()
+                if lost is not None:  # omp was lost before the time ran out
+                    raise lost from None
             raise OmpCommandTimeoutError(f"omp RPC command {kind!r} timed out") from None
         finally:
             # A late reply then finds no future and is dropped.
