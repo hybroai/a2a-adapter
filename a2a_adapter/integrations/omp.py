@@ -1020,9 +1020,11 @@ class OmpAdapter(BaseA2AAdapter):
       reopens the newest non-empty session in ``session_dir``).
     - Work omp runs after a reply (background jobs, goals) is part of the
       task until omp settles, bounded by ``timeout``.
-    - omp is killed (SIGKILL, with the background jobs it started) on cancel
-      once ``cancel_grace_timeout`` passes, on timeout and on close. Processes
-      omp's daemon supervises are not; jobs are orphaned if omp exits on its own.
+    - A cancel sends one ``abort``. omp is killed (SIGKILL, with the
+      background jobs it started) only if it has not settled and answered
+      within ``cancel_grace_timeout``, or at once on a second cancellation;
+      a turn timeout and close always kill it. Processes omp's daemon
+      supervises are not killed; jobs are orphaned if omp exits on its own.
     - ``cli_args`` come before the adapter's own flags and must not repeat
       them (``--mode``, ``--session-dir``, ``--model``, ``--approval-mode``,
       session flags). Do not share ``session_dir`` between working directories.
