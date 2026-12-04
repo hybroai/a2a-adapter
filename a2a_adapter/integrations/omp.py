@@ -258,13 +258,19 @@ class OmpRpcProcess:
     ) -> None:
         if isinstance(command, str):
             raise TypeError("command must be a sequence of arguments, not a string")
-        if not command:
+        command_list = list(command)
+        if not command_list:
             raise ValueError("omp command must not be empty")
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
+        cli_args_list = list(cli_args or [])
+        if "--" in cli_args_list:
+            # Own flags (--mode rpc, --session-dir, ...) follow cli_args: omp
+            # would read them as prompt text.
+            raise ValueError("cli_args must not contain '--'")
 
-        self.command = list(command)
-        self.cli_args = list(cli_args or [])
+        self.command = command_list
+        self.cli_args = cli_args_list
         self.working_dir = working_dir
         self.session_dir = session_dir
         self.env_vars = dict(env_vars) if env_vars else {}
@@ -308,21 +314,15 @@ class OmpRpcProcess:
 
     # ──── Startup ────
 
-    async def start(self) -> None:
-        """Start omp, wait for ``ready`` and open the durable session.
-
-        Any failure, a cancel included, closes the process before it is
-        re-raised.
-        """
-        if self.is_running:
-            return
-        if self._process is not None:
-            raise OmpRpcError("An OmpRpcProcess instance cannot be restarted")
-        if not os.path.isdir(self.working_dir):
-            raise FileNotFoundError(f"Working directory does not exist: '{self.working_dir}'")
-
-        session_dir = os.path.abspath(self.session_dir)
-        os.makedirs(session_dir, exist_ok=True)
+    def _build_args(self, session_dir: str) -> list[str]:
+        if isinstance(self.command, str):
+            raise TypeError("command must be a sequence of arguments, not a string")
+        if not self.command:
+            raise ValueError("omp command must not be empty")
+        if isinstance(self.cli_args, str):
+            raise TypeError("cli_args must be a sequence of arguments, not a string")
+        if "--" in self.cli_args:
+            raise ValueError("cli_args must not contain '--'")
         args = [
             *self.command,
             *self.cli_args,
@@ -338,6 +338,24 @@ class OmpRpcProcess:
         if _is_home(self.working_dir):
             # Started in ~, omp would move to a temporary directory.
             args.append("--allow-home")
+        return args
+
+    async def start(self) -> None:
+        """Start omp, wait for ``ready`` and open the durable session.
+
+        Any failure, a cancel included, closes the process before it is
+        re-raised.
+        """
+        if self.is_running:
+            return
+        if self._process is not None:
+            raise OmpRpcError("An OmpRpcProcess instance cannot be restarted")
+        if not os.path.isdir(self.working_dir):
+            raise FileNotFoundError(f"Working directory does not exist: '{self.working_dir}'")
+
+        session_dir = os.path.abspath(self.session_dir)
+        args = self._build_args(session_dir)
+        os.makedirs(session_dir, exist_ok=True)
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.startup_timeout

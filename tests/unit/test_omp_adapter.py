@@ -17,6 +17,7 @@ from a2a_adapter.exceptions import CancelledByAdapterError
 from a2a_adapter.integrations.omp import (
     OmpAdapter,
     OmpProcessLostError,
+    OmpRpcProcess,
     OmpStartupError,
     OmpTurnAbortedError,
 )
@@ -672,6 +673,63 @@ async def test_close_while_a_stale_process_closes_starts_no_new_one(tmp_path):
 def test_cli_args_must_not_end_option_parsing(tmp_path):
     with pytest.raises(ValueError, match="'--'"):
         OmpAdapter(working_dir=str(tmp_path), cli_args=["--thinking", "high", "--"])
+
+
+def test_omp_rpc_process_rejects_option_terminator_and_preserves_iterables(tmp_path):
+    with pytest.raises(ValueError, match="'--'"):
+        OmpRpcProcess(
+            command=["omp"],
+            cli_args=["--thinking", "high", "--"],
+            working_dir=str(tmp_path),
+            session_dir=str(tmp_path / "sessions"),
+        )
+    with pytest.raises(ValueError, match="'--'"):
+        OmpRpcProcess(
+            command=["omp"],
+            cli_args=(arg for arg in ["--thinking", "high", "--"]),
+            working_dir=str(tmp_path),
+            session_dir=str(tmp_path / "sessions"),
+        )
+    rpc = OmpRpcProcess(
+        command=(part for part in ["omp"]),
+        cli_args=(arg for arg in ["--thinking", "high"]),
+        working_dir=str(tmp_path),
+        session_dir=str(tmp_path / "sessions"),
+        model="fakeprov/fake-model",
+        approval_mode="always-ask",
+    )
+    assert rpc.command == ["omp"]
+    assert rpc.cli_args == ["--thinking", "high"]
+    assert rpc._build_args(str(tmp_path / "sessions"))[:8] == [
+        "omp",
+        "--thinking",
+        "high",
+        "--mode",
+        "rpc",
+        "--session-dir",
+        str(tmp_path / "sessions"),
+        "--model",
+    ]
+
+
+async def test_omp_rpc_process_start_guards_command_construction(tmp_path, monkeypatch):
+    def fail_spawn(*args, **kwargs):
+        raise AssertionError("_spawn_cli must not be called when cli_args contains '--'")
+
+    monkeypatch.setattr(omp_module, "_spawn_cli", fail_spawn)
+    session_dir = tmp_path / "sessions"
+    rpc = OmpRpcProcess(
+        command=["omp"],
+        cli_args=["--thinking", "high"],
+        working_dir=str(tmp_path),
+        session_dir=str(session_dir),
+    )
+    rpc.cli_args.append("--")
+    with pytest.raises(ValueError, match="'--'"):
+        rpc._build_args(str(session_dir))
+    with pytest.raises(ValueError, match="'--'"):
+        await rpc.start()
+    assert not session_dir.exists()
 
 
 @posix_only
