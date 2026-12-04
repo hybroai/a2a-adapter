@@ -494,6 +494,34 @@ def test_cli_args_must_not_be_a_string(tmp_path):
         OmpRpcProcess(command=["omp"], cli_args="--x", working_dir=str(tmp_path), session_dir="s")
 
 
+def test_cli_args_must_not_end_option_parsing(tmp_path):
+    with pytest.raises(ValueError, match="'--'"):
+        OmpRpcProcess(
+            command=["omp"],
+            cli_args=["--thinking", "high", "--"],
+            working_dir=str(tmp_path),
+            session_dir="s",
+        )
+
+
+async def test_start_rejects_option_terminator_in_mutated_cli_args(tmp_path, monkeypatch):
+    def fail_spawn(*args, **kwargs):
+        raise AssertionError("_spawn_cli must not be called when cli_args contains '--'")
+
+    monkeypatch.setattr(omp_module, "_spawn_cli", fail_spawn)
+    session_dir = tmp_path / "sessions"
+    rpc = OmpRpcProcess(
+        command=["omp"],
+        cli_args=["--thinking", "high"],
+        working_dir=str(tmp_path),
+        session_dir=str(session_dir),
+    )
+    rpc.cli_args.append("--")
+    with pytest.raises(ValueError, match="'--'"):
+        await rpc.start()
+    assert not session_dir.exists()
+
+
 # ──── Cleanup (real subprocesses) ────
 
 

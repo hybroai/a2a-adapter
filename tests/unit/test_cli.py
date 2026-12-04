@@ -11,7 +11,7 @@ from a2a_adapter.integrations.antigravity import AntigravityAdapter
 from a2a_adapter.integrations.claude_code import ClaudeCodeAdapter
 from a2a_adapter.integrations.codex import CodexAdapter
 from a2a_adapter.integrations.deepseek_harness import DeepSeekHarnessAdapter
-from a2a_adapter.integrations.omp import OmpAdapter
+from a2a_adapter.integrations.omp import OmpAdapter, OmpRpcProcess
 from a2a_adapter.integrations.openclaw import OpenClawAdapter
 from a2a_adapter.integrations.pi import PiAdapter, PiRpcProcess
 from a2a_adapter.server import _agent_card_json, build_agent_card
@@ -842,6 +842,13 @@ def test_cli_adapters_reject_option_terminator_in_cli_args(tmp_path):
             cli_args=bad_args,
             working_dir=cwd,
             session_id="s1",
+            session_dir=cwd,
+        ),
+        lambda: OmpAdapter(working_dir=cwd, cli_args=bad_args),
+        lambda: OmpRpcProcess(
+            command=["omp"],
+            cli_args=bad_args,
+            working_dir=cwd,
             session_dir=cwd,
         ),
         lambda: CodexAdapter(working_dir=cwd, cli_args=bad_args),
