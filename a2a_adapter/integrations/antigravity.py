@@ -107,6 +107,8 @@ class AntigravityAdapter(BaseA2AAdapter):
     ) -> None:
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
+        if "--" in (cli_args or []):
+            raise ValueError("cli_args must not contain '--'")
         super().__init__(
             working_dir=working_dir,
             timeout=timeout,

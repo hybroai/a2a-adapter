@@ -99,6 +99,8 @@ class PiRpcProcess:
             raise ValueError("Pi command must not be empty")
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
+        if "--" in (cli_args or []):
+            raise ValueError("cli_args must not contain '--'")
 
         self.command = list(command)
         self.cli_args = list(cli_args or [])
@@ -560,6 +562,8 @@ class PiAdapter(BaseA2AAdapter):
             raise TypeError("pi_command must be a sequence of arguments, not a string")
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
+        if "--" in (cli_args or []):
+            raise ValueError("cli_args must not contain '--'")
         if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", session_id):
             raise ValueError(
                 "session_id must contain only alphanumeric characters, '-', '_', "

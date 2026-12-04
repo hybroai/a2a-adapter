@@ -13,7 +13,7 @@ from a2a_adapter.integrations.codex import CodexAdapter
 from a2a_adapter.integrations.deepseek_harness import DeepSeekHarnessAdapter
 from a2a_adapter.integrations.omp import OmpAdapter
 from a2a_adapter.integrations.openclaw import OpenClawAdapter
-from a2a_adapter.integrations.pi import PiAdapter
+from a2a_adapter.integrations.pi import PiAdapter, PiRpcProcess
 from a2a_adapter.server import _agent_card_json, build_agent_card
 from a2a_adapter.terminal import TerminalDisplay, Verbosity
 
@@ -344,8 +344,13 @@ def test_help_aliases_include_usage(argv, capsys):
         ("omp", "--auto-approve"),
         ("omp", "--yolo"),
         ("omp", "--yolo=true"),
-        # The adapter's own flags follow the native ones: "--" would make them prompt text.
+        # Every CLI adapter appends its own flags after cli_args: "--" would stop option parsing.
+        ("pi", "--"),
+        ("codex", "--"),
+        ("claude", "--"),
+        ("antigravity", "--"),
         ("omp", "--"),
+        ("openclaw", "--"),
         ("omp", "--session-id"),
         ("omp", "--session-id=abc"),
         # A resumed session's saved model would override it; use --model provider/id.
@@ -825,3 +830,24 @@ def test_cli_expose_error_details_is_left_out_by_default(tmp_path):
 def test_cli_expose_error_details_flag(tmp_path):
     kwargs = _serve_kwargs(["claude", "--cwd", str(tmp_path), "--expose-error-details"])
     assert kwargs["expose_error_details"] is True
+
+
+def test_cli_adapters_reject_option_terminator_in_cli_args(tmp_path):
+    bad_args = ["--model", "example", "--"]
+    cwd = str(tmp_path)
+    for build in (
+        lambda: PiAdapter(working_dir=cwd, cli_args=bad_args),
+        lambda: PiRpcProcess(
+            command=["pi"],
+            cli_args=bad_args,
+            working_dir=cwd,
+            session_id="s1",
+            session_dir=cwd,
+        ),
+        lambda: CodexAdapter(working_dir=cwd, cli_args=bad_args),
+        lambda: ClaudeCodeAdapter(working_dir=cwd, cli_args=bad_args),
+        lambda: AntigravityAdapter(working_dir=cwd, cli_args=bad_args),
+        lambda: OpenClawAdapter(working_directory=cwd, cli_args=bad_args),
+    ):
+        with pytest.raises(ValueError, match="'--'"):
+            build()

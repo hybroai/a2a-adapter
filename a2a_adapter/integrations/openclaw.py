@@ -335,6 +335,8 @@ class OpenClawAdapter(BaseA2AAdapter):
             )
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
+        if "--" in (cli_args or []):
+            raise ValueError("cli_args must not contain '--'")
 
         # OpenClaw keeps its own sessions keyed by --session-id, which is
         # derived from the context ID, so no adapter session store is needed.

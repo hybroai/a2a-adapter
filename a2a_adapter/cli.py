@@ -362,10 +362,12 @@ def _validate_agent_args(
     agent_args: Sequence[str],
 ) -> None:
     managed = _MANAGED_OPTIONS[agent]
-    if agent == "omp" and "--" in agent_args:
-        # a2a-adapter's own omp flags follow the native ones: omp would take
-        # them as prompt text.
-        parser.error("omp options after '--' cannot contain another '--'")
+    if agent == "dsh" and agent_args:
+        parser.error("dsh does not accept native options after '--'; use the dsh options instead")
+    if "--" in agent_args:
+        # Every CLI adapter appends its own protocol/security flags after
+        # cli_args, so a second '--' would stop option parsing before them.
+        parser.error(f"{agent} options after '--' cannot contain another '--'")
     for value in agent_args:
         option = _managed_option(value, managed, glued_short=agent in _GLUED_SHORT_OPTION_AGENTS)
         if option is not None:
@@ -378,8 +380,6 @@ def _validate_agent_args(
         # omp would run it as a subcommand (e.g. `acp`). Only the first: a
         # later bare value can belong to an option.
         parser.error("omp subcommands are managed by a2a-adapter")
-    if agent == "dsh" and agent_args:
-        parser.error("dsh does not accept native options after '--'; use the dsh options instead")
 
 
 def _working_directory(parser: argparse.ArgumentParser, value: str) -> str:
