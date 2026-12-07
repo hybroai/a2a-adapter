@@ -1252,10 +1252,10 @@ class TestDetachedDescendantKill:
     """Opt-in: also kill descendants that left the CLI's process group."""
 
     @staticmethod
-    async def _started(tmp_path):
+    async def _started(tmp_path, *, task=None):
         from tests.process_helpers import wait_for_pids
 
-        return (await wait_for_pids(tmp_path))[1]
+        return (await wait_for_pids(tmp_path, timeout=10, task=task))[1]
 
     async def test_control_group_kill_alone_misses_a_detached_grandchild(self, tmp_path):
         from tests.process_helpers import (
@@ -1270,13 +1270,14 @@ class TestDetachedDescendantKill:
         context = SimpleNamespace(task_id="t")
         task = asyncio.create_task(adapter.invoke("hi", context=context))
         try:
-            grandchild = await self._started(tmp_path)
+            grandchild = await self._started(tmp_path, task=task)
             await adapter.cancel(context=context)
             await cancel_and_wait(task)
             assert not await wait_dead(grandchild, timeout=1)
             assert is_alive(grandchild), "test setup: the group kill should not reach it"
         finally:
             kill_pids(tmp_path)
+            await cancel_and_wait(task)
 
     async def test_cancel_kills_detached_grandchild(self, tmp_path):
         from a2a_adapter.exceptions import CancelledByAdapterError
@@ -1286,7 +1287,7 @@ class TestDetachedDescendantKill:
         context = SimpleNamespace(task_id="t")
         task = asyncio.create_task(adapter.invoke("hi", context=context))
         try:
-            grandchild = await self._started(tmp_path)
+            grandchild = await self._started(tmp_path, task=task)
             await adapter.cancel(context=context)
             with pytest.raises(CancelledByAdapterError):
                 await asyncio.wait_for(task, 5)
@@ -1301,7 +1302,7 @@ class TestDetachedDescendantKill:
         adapter = DetachedCliAdapter(tmp_path, sweep=True)
         task = asyncio.create_task(adapter.invoke("hi", context=SimpleNamespace(task_id="t")))
         try:
-            grandchild = await self._started(tmp_path)
+            grandchild = await self._started(tmp_path, task=task)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, 5)
@@ -1316,7 +1317,7 @@ class TestDetachedDescendantKill:
         adapter = DetachedCliAdapter(tmp_path, sweep=True, timeout=1.5)
         task = asyncio.create_task(adapter.invoke("hi", context=SimpleNamespace(task_id="t")))
         try:
-            grandchild = await self._started(tmp_path)
+            grandchild = await self._started(tmp_path, task=task)
             with pytest.raises(AgentTimeoutError):
                 await asyncio.wait_for(task, 5)
             assert await wait_dead(grandchild), "detached grandchild survived the timeout"
@@ -1330,7 +1331,7 @@ class TestDetachedDescendantKill:
         adapter = DetachedCliAdapter(tmp_path, sweep=True)
         task = asyncio.create_task(adapter.invoke("hi", context=SimpleNamespace(task_id="t")))
         try:
-            grandchild = await self._started(tmp_path)
+            grandchild = await self._started(tmp_path, task=task)
             await asyncio.wait_for(adapter.close(), 5)
             assert await wait_dead(grandchild), "detached grandchild survived close()"
         finally:
@@ -1343,7 +1344,7 @@ class TestDetachedDescendantKill:
         adapter = DetachedCliAdapter(tmp_path, sweep=True)
         task = asyncio.create_task(adapter.invoke("hi", context=SimpleNamespace(task_id="t")))
         try:
-            grandchild = await self._started(tmp_path)
+            grandchild = await self._started(tmp_path, task=task)
             adapter.kill_children_now()  # the Ctrl+C hook: synchronous
             assert await wait_dead(grandchild), "detached grandchild survived Ctrl+C"
         finally:
@@ -1374,7 +1375,7 @@ class TestDetachedDescendantKill:
         context = SimpleNamespace(task_id="t")
         task = asyncio.create_task(adapter.invoke("hi", context=context))
         try:
-            await self._started(tmp_path)
+            await self._started(tmp_path, task=task)
             await adapter.cancel(context=context)
             await cancel_and_wait(task)
             assert is_alive(bystander.pid)
@@ -1382,6 +1383,7 @@ class TestDetachedDescendantKill:
             bystander.kill()
             bystander.wait()
             kill_pids(tmp_path)
+            await cancel_and_wait(task)
 
     async def test_kills_a_detached_member_of_a_leaderless_group(self, tmp_path):
         # Neither in the CLI's group nor leading one: only a kill by PID reaches it.
@@ -1392,13 +1394,14 @@ class TestDetachedDescendantKill:
         context = SimpleNamespace(task_id="t")
         task = asyncio.create_task(adapter.invoke("hi", context=context))
         try:
-            member = await self._started(tmp_path)
+            member = await self._started(tmp_path, task=task)
             assert os.getpgid(member) != member, "test setup: it must not lead its group"
             await adapter.cancel(context=context)
             await cancel_and_wait(task)
             assert await wait_dead(member), "a detached group member survived cancel()"
         finally:
             kill_all_pids(tmp_path)
+            await cancel_and_wait(task)
 
     async def test_a_cli_that_keeps_starting_tools_leaves_none_behind(self, tmp_path):
         # The group is stopped before `ps` runs, so nothing starts in between.
@@ -1415,7 +1418,7 @@ class TestDetachedDescendantKill:
         context = SimpleNamespace(task_id="t")
         task = asyncio.create_task(adapter.invoke("hi", context=context))
         try:
-            await self._started(tmp_path)
+            await self._started(tmp_path, task=task)
             await asyncio.sleep(0.2)
             await adapter.cancel(context=context)
             await cancel_and_wait(task)
@@ -1427,6 +1430,7 @@ class TestDetachedDescendantKill:
             assert [pid for pid in pids if is_alive(pid)] == []
         finally:
             kill_all_pids(tmp_path)
+            await cancel_and_wait(task)
 
     async def test_atexit_kills_detached_grandchild(self, tmp_path):
         from a2a_adapter import base_adapter
@@ -1435,7 +1439,7 @@ class TestDetachedDescendantKill:
         adapter = DetachedCliAdapter(tmp_path, sweep=True)
         task = asyncio.create_task(adapter.invoke("hi", context=SimpleNamespace(task_id="t")))
         try:
-            grandchild = await self._started(tmp_path)
+            grandchild = await self._started(tmp_path, task=task)
             base_adapter._kill_own_groups_at_exit()
             assert await wait_dead(grandchild), "detached grandchild survived the exit hook"
         finally:
