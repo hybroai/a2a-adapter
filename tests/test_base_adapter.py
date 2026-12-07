@@ -1255,7 +1255,7 @@ class TestDetachedDescendantKill:
     async def _started(tmp_path, *, task=None):
         from tests.process_helpers import wait_for_pids
 
-        return (await wait_for_pids(tmp_path, task=task))[1]
+        return (await wait_for_pids(tmp_path, timeout=10, task=task))[1]
 
     async def test_control_group_kill_alone_misses_a_detached_grandchild(self, tmp_path):
         from tests.process_helpers import (

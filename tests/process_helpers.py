@@ -67,7 +67,7 @@ def pidfile(tmp_path: Path) -> Path:
 
 
 async def wait_for_pids(
-    tmp_path: Path, timeout: float = 10, *, task: asyncio.Task | None = None
+    tmp_path: Path, timeout: float = 5, *, task: asyncio.Task | None = None
 ) -> tuple[int, int]:
     """Wait until the script wrote its PIDs; return (sh pid, grandchild pid)."""
     path = pidfile(tmp_path)
@@ -160,7 +160,7 @@ if "member" in mode:
     while not os.path.exists(path + ".member"):
         time.sleep(0.01)
     with open(path + ".member") as f:
-        publish(int(f.read()))
+        publish(int(f.read().split()[-1]))
 elif "loop" in mode:
     # Each tool writes its own PID, so one started just before the kill is seen.
     tool = ["sh", "-c", 'echo $$ >> "$0"; exec sleep 30', path + ".all"]
@@ -185,7 +185,7 @@ time.sleep(30)
         "                          process_group=leader.pid)\n"
         "leader.kill(); leader.wait()\n"
         "with open(sys.argv[1] + '.member.tmp', 'w') as f:\n"
-        "    f.write(str(member.pid))\n"
+        "    f.write(f'{os.getpid()} {member.pid}')\n"
         "os.replace(sys.argv[1] + '.member.tmp', sys.argv[1] + '.member')\n"
         "time.sleep(30)\n"
     ),
@@ -229,6 +229,10 @@ def all_loop_pids(tmp_path: Path) -> list[int]:
 def kill_all_pids(tmp_path: Path) -> None:
     """Cleanup for the "member" and "loop" modes too. Safe: the test spawned them."""
     kill_pids(tmp_path)
-    for pid in all_loop_pids(tmp_path):
+    extra_pids = all_loop_pids(tmp_path)
+    member_path = Path(f"{pidfile(tmp_path)}.member")
+    if member_path.exists():
+        extra_pids.extend(int(p) for p in member_path.read_text().split())
+    for pid in extra_pids:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(pid, signal.SIGKILL)
