@@ -66,7 +66,9 @@ def pidfile(tmp_path: Path) -> Path:
     return tmp_path / "pids"
 
 
-async def wait_for_pids(tmp_path: Path, timeout: float = 5) -> tuple[int, int]:
+async def wait_for_pids(
+    tmp_path: Path, timeout: float = 10, *, task: asyncio.Task | None = None
+) -> tuple[int, int]:
     """Wait until the script wrote its PIDs; return (sh pid, grandchild pid)."""
     path = pidfile(tmp_path)
     deadline = time.monotonic() + timeout
@@ -74,6 +76,10 @@ async def wait_for_pids(tmp_path: Path, timeout: float = 5) -> tuple[int, int]:
         if path.exists():
             sh_pid, grandchild_pid = path.read_text().split()
             return int(sh_pid), int(grandchild_pid)
+        if task is not None and task.done() and not path.exists():
+            exc = task.exception() if not task.cancelled() else asyncio.CancelledError()
+            detail = repr(exc) if exc is not None else f"returned {task.result()!r}"
+            raise AssertionError(f"the CLI exited before writing its PID file: {detail}") from exc
         await asyncio.sleep(0.02)
     raise AssertionError("the CLI never wrote its PID file")
 
@@ -147,10 +153,14 @@ def publish(pid):
     os.replace(path + ".tmp", path)
 
 if "member" in mode:
-    helper = subprocess.Popen([sys.executable, "-c", MEMBER, path], start_new_session=True)
+    helper = subprocess.Popen(
+        [sys.executable, "-c", MEMBER, path],
+        stdin=null, stdout=null, stderr=null, start_new_session=True,
+    )
     while not os.path.exists(path + ".member"):
         time.sleep(0.01)
-    publish(int(open(path + ".member").read()))
+    with open(path + ".member") as f:
+        publish(int(f.read()))
 elif "loop" in mode:
     # Each tool writes its own PID, so one started just before the kill is seen.
     tool = ["sh", "-c", 'echo $$ >> "$0"; exec sleep 30', path + ".all"]
@@ -174,7 +184,9 @@ time.sleep(30)
         "member = subprocess.Popen(cmd, stdin=null, stdout=null, stderr=null,\n"
         "                          process_group=leader.pid)\n"
         "leader.kill(); leader.wait()\n"
-        "open(sys.argv[1] + '.member', 'w').write(str(member.pid))\n"
+        "with open(sys.argv[1] + '.member.tmp', 'w') as f:\n"
+        "    f.write(str(member.pid))\n"
+        "os.replace(sys.argv[1] + '.member.tmp', sys.argv[1] + '.member')\n"
         "time.sleep(30)\n"
     ),
 )
