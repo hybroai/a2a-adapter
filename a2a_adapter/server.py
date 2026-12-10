@@ -23,6 +23,7 @@ import signal
 import sys
 import threading
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -44,6 +45,7 @@ from a2a.server.tasks.task_store import TaskStore
 from a2a.types import (
     AgentCapabilities,
     AgentCard,
+    AgentCardSignature,
     AgentExtension,
     AgentInterface,
     AgentProvider,
@@ -55,6 +57,7 @@ from a2a.types import (
     Task,
     TaskState,
 )
+from google.protobuf import json_format
 from a2a.utils.errors import InvalidParamsError
 from a2a.utils.constants import (
     AGENT_CARD_WELL_KNOWN_PATH,
@@ -403,9 +406,58 @@ def _legacy_card_url(agent_card: AgentCard) -> str | None:
     return None
 
 
+_SIGNATURE_KEYS = frozenset({"protected", "signature", "header"})
+
+
+def _build_card_signature(sig: Any) -> AgentCardSignature:
+    if isinstance(sig, AgentCardSignature):
+        if not sig.protected or not sig.signature:
+            raise ValueError(
+                "AgentCard signature requires non-empty 'protected' and 'signature' strings"
+            )
+        return sig
+    if not isinstance(sig, Mapping):
+        raise ValueError("Each AgentCard signature must be a dict or AgentCardSignature")
+    unknown = set(sig) - _SIGNATURE_KEYS
+    if unknown:
+        raise ValueError(f"Unknown AgentCard signature keys: {', '.join(sorted(unknown))}")
+    protected = sig.get("protected")
+    signature = sig.get("signature")
+    if not isinstance(protected, str) or not protected:
+        raise ValueError("AgentCard signature requires a non-empty string 'protected'")
+    if not isinstance(signature, str) or not signature:
+        raise ValueError("AgentCard signature requires a non-empty string 'signature'")
+    header = sig.get("header")
+    if header is not None and not isinstance(header, Mapping):
+        raise ValueError("AgentCard signature 'header' must be a dict")
+    return AgentCardSignature(
+        protected=protected,
+        signature=signature,
+        header=dict(header) if header is not None else None,
+    )
+
+
+def _build_card_signatures(signatures_data: Any) -> list[AgentCardSignature]:
+    if signatures_data is None:
+        return []
+    if isinstance(signatures_data, (str, bytes, Mapping)):
+        raise ValueError(
+            "signatures must be a sequence of signature dicts or AgentCardSignature objects"
+        )
+    try:
+        items = list(signatures_data)
+    except TypeError as exc:
+        raise ValueError(
+            "signatures must be a sequence of signature dicts or AgentCardSignature objects"
+        ) from exc
+    return [_build_card_signature(item) for item in items]
+
+
 def _agent_card_json(agent_card: AgentCard) -> dict[str, Any]:
     """Return a superset JSON card: A2A 1.0 + legacy top-level url."""
     data = agent_card_to_dict(agent_card)
+    if getattr(agent_card, "signatures", None) and "signatures" not in data:
+        data["signatures"] = [json_format.MessageToDict(sig) for sig in agent_card.signatures]
     # Legacy consumers in Hybro backend still require `skills` to exist even
     # when the A2A 1.0 proto omits empty repeated fields from JSON output.
     data.setdefault("skills", [])
@@ -497,9 +549,9 @@ def to_a2a(
             and only ``UserFacingError`` messages reach the client. Exception
             text can hold URLs, paths and tokens.
         **card_overrides: Override individual AgentCard fields
-            (name, description, url, version, streaming). ``streaming=False``
-            turns off streaming on the card even if the adapter can stream,
-            so the server rejects ``message/stream`` and
+            (name, description, url, version, streaming, signatures).
+            ``streaming=False`` turns off streaming on the card even if the
+            adapter can stream, so the server rejects ``message/stream`` and
             ``SendStreamingMessage``. ``message/send`` keeps working and the
             executor still uses the adapter's ``stream()``.
 
@@ -845,9 +897,10 @@ def build_agent_card(
         adapter: The adapter to generate a card for.
         **overrides: Override any auto-generated field.
             Supported keys: name, description, version, streaming, url,
-            provider, documentation_url, icon_url, ``bearer_auth``
-            (bool, default False) to declare a bearer-token security scheme,
-            and ``push_notifications`` (bool, default False).
+            provider, documentation_url, icon_url, signatures (a sequence of
+            RFC 7515 detached JWS dicts or ``AgentCardSignature`` instances),
+            ``bearer_auth`` (bool, default False) to declare a bearer-token
+            security scheme, and ``push_notifications`` (bool, default False).
             ``streaming=False`` turns off streaming on the card even if the
             adapter can stream, so the server rejects ``message/stream`` and
             ``SendStreamingMessage``; ``None`` or leaving it out auto-detects.
@@ -889,8 +942,15 @@ def build_agent_card(
             "security_requirements": [SecurityRequirement(schemes={"bearer": StringList()})],
         }
 
+    raw_signatures = overrides["signatures"] if "signatures" in overrides else meta.signatures
+    card_signatures = _build_card_signatures(raw_signatures)
+    extra_fields: dict[str, Any] = {}
+    if card_signatures:
+        extra_fields["signatures"] = card_signatures
+
     return AgentCard(
         **security,
+        **extra_fields,
         name=overrides.get("name", meta.name or type(adapter).__name__),
         description=overrides.get("description", meta.description or ""),
         version=overrides.get("version", meta.version),

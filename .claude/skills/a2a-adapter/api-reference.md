@@ -333,7 +333,7 @@ app = to_a2a(
     expose_error_details: bool = False,    # Send exception text to clients (local debugging)
     **card_overrides,                      # name=, description=, url=, version=, streaming=,
                                            # provider=, documentation_url=, icon_url=,
-                                           # bearer_auth= (declare the bearer scheme)
+                                           # signatures=, bearer_auth= (declare the bearer scheme)
 )
 # Deploy with any ASGI server:
 # gunicorn app:app -k uvicorn.workers.UvicornWorker
@@ -354,6 +354,7 @@ card = build_agent_card(
     adapter: BaseA2AAdapter,
     **overrides,     # name=, description=, url=, version=, streaming=,
                      # provider=, documentation_url=, icon_url=,
+                     # signatures= (list of RFC 7515 JWS dicts / AgentCardSignature),
                      # bearer_auth= (declare the bearer scheme),
                      # push_notifications= (default False)
 )
@@ -441,6 +442,7 @@ AdapterMetadata(
     documentation_url=None,           # URL to agent documentation
     icon_url=None,                    # URL to agent icon
     extensions=[],                    # A2A extension dicts (see below)
+    signatures=[],                    # Detached JWS signature dicts (see below)
 )
 ```
 
@@ -451,6 +453,15 @@ AdapterMetadata(
     "description": "Motion limits",              # optional
     "required": False,                           # optional, default False
     "params": {"max_step_m": 0.01},              # optional JSON object defined by the extension
+}
+```
+
+**Signature dict format** (published under `signatures` on the card):
+```python
+{
+    "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6ImtleS0xIn0",  # required base64url JWS header
+    "signature": "base64url-detached-jws-signature",         # required base64url JWS signature
+    "header": {"cty": "application/json"},                   # optional unprotected JWS header
 }
 ```
 

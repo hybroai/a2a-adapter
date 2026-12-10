@@ -167,7 +167,10 @@ Three public functions:
   (dicts with `uri`, `description`, `required`, `params`) become the card's
   `capabilities.extensions`, for
   [A2A extensions](https://a2a-protocol.org/latest/topics/extensions/) such as
-  data-only card fields.
+  data-only card fields. `AdapterMetadata.signatures` (or `signatures=` on
+  `build_agent_card` / `to_a2a`) attaches detached RFC 7515 JWS signatures
+  (`protected`, `signature`, optional `header`) under `signatures` on the served
+  card (`/.well-known/agent-card.json` and `/.well-known/agent.json`).
 
 `serve_agent()` binds `127.0.0.1` by default. `to_a2a(auth_token=...)` /
 `serve_agent(auth_token=...)` add a pure-ASGI bearer-token middleware,

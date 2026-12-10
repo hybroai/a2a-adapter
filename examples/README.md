@@ -129,6 +129,55 @@ curl -X POST http://localhost:9000 \
   }'
 ```
 
+## Signed Agent Cards (A2A v1.0 JWS) & CI Verification
+
+A2A v1.0 Agent Cards support detached JWS signatures (`RFC 7515`) computed over
+the `RFC 8785` JSON Canonicalization Scheme (`JCS`) representation of the served
+card object (with the `"signatures"` key omitted). Pass `signatures` to
+`build_agent_card()` or `to_a2a()`:
+
+```python
+from a2a_adapter import CallableAdapter, build_agent_card, serve_agent
+
+adapter = CallableAdapter(
+    func=lambda inputs: f"Echo: {inputs['message']}",
+    name="Signed Echo Agent",
+    description="Echoes messages over A2A 1.0",
+    provider={"organization": "Example Corp", "url": "https://agent.example.com"},
+    skills=[{"id": "echo", "name": "Echo", "description": "Echo text", "tags": ["echo"]}],
+)
+
+card = build_agent_card(
+    adapter,
+    url="https://agent.example.com/",
+    signatures=[
+        {
+            "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6ImFnZW50LWVkMjU1MTktMSJ9",
+            "signature": "<base64url-ed25519-signature-over-jcs-card>",
+        }
+    ],
+)
+serve_agent(adapter, agent_card=card, port=9000)
+```
+
+To verify `/.well-known/agent-card.json` (schema completeness, SSRF endpoint
+confinement, and `RFC 8785` detached JWS signatures against `/.well-known/jwks.json`)
+in GitHub Actions CI:
+
+```yaml
+- name: Export Agent Card
+  run: |
+    mkdir -p .well-known
+    curl -fsSL http://127.0.0.1:9000/.well-known/agent-card.json -o .well-known/agent-card.json
+
+- name: Verify A2A v1.0 Agent Card & JWS Signatures
+  uses: argonmesh/argonmesh-gate@v1
+  with:
+    target: .well-known/agent-card.json
+    jwks: .well-known/jwks.json
+    strict-v1: "true"
+```
+
 ## Common Issues
 
 | Issue | Fix |
