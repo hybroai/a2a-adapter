@@ -308,17 +308,6 @@ class TestToA2a:
             assert resp.status_code == 200
             assert resp.json()["signatures"] == expected
 
-    def test_agent_card_json_fallback_preserves_signatures(self, monkeypatch):
-        import a2a_adapter.server as server_module
-
-        card = build_agent_card(
-            StubAdapter(),
-            signatures=[{"protected": "eyJhbGciOiJFZERTQSJ9", "signature": "c2ln"}],
-        )
-        monkeypatch.setattr(server_module, "agent_card_to_dict", lambda _c: {"name": "StubAdapter"})
-        data = server_module._agent_card_json(card)
-        assert data["signatures"] == [{"protected": "eyJhbGciOiJFZERTQSJ9", "signature": "c2ln"}]
-
 
 class TestPushSenderContext:
     """a2a-sdk 1.0 requires the sender's context; 1.3 deprecates it and warns."""

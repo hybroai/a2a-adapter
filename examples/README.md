@@ -129,12 +129,18 @@ curl -X POST http://localhost:9000 \
   }'
 ```
 
-## Signed Agent Cards (A2A v1.0 JWS) & CI Verification
+## Signed Agent Cards (A2A v1.0 JWS)
 
 A2A v1.0 Agent Cards support detached JWS signatures (`RFC 7515`) computed over
-the `RFC 8785` JSON Canonicalization Scheme (`JCS`) representation of the served
-card object (with the `"signatures"` key omitted). Pass `signatures` to
-`build_agent_card()` or `to_a2a()`:
+the canonical A2A `AgentCard` (for example, using `a2a-sdk`'s
+`a2a.utils.signing.create_agent_card_signer` and `create_signature_verifier`,
+which canonicalize the `AgentCard` proto via `MessageToDict` with `signatures`
+and empty values omitted). Note that `a2a-adapter` appends legacy v0.3
+compatibility fields (`url`, `preferredTransport`, `protocolVersion`, and
+`skills: []`) when serving `/.well-known/agent-card.json`; `A2ACardResolver`
+strips those fields via `parse_agent_card()` before verifying signatures, so
+always sign the canonical `AgentCard` rather than the raw served JSON. Pass
+`signatures` to `build_agent_card()` or `to_a2a()`:
 
 ```python
 from a2a_adapter import CallableAdapter, build_agent_card, serve_agent
@@ -153,29 +159,11 @@ card = build_agent_card(
     signatures=[
         {
             "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6ImFnZW50LWVkMjU1MTktMSJ9",
-            "signature": "<base64url-ed25519-signature-over-jcs-card>",
+            "signature": "<base64url-signature-over-canonical-agent-card>",
         }
     ],
 )
 serve_agent(adapter, agent_card=card, port=9000)
-```
-
-To verify `/.well-known/agent-card.json` (schema completeness, SSRF endpoint
-confinement, and `RFC 8785` detached JWS signatures against `/.well-known/jwks.json`)
-in GitHub Actions CI:
-
-```yaml
-- name: Export Agent Card
-  run: |
-    mkdir -p .well-known
-    curl -fsSL http://127.0.0.1:9000/.well-known/agent-card.json -o .well-known/agent-card.json
-
-- name: Verify A2A v1.0 Agent Card & JWS Signatures
-  uses: argonmesh/argonmesh-gate@v1
-  with:
-    target: .well-known/agent-card.json
-    jwks: .well-known/jwks.json
-    strict-v1: "true"
 ```
 
 ## Common Issues

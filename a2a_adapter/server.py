@@ -57,7 +57,6 @@ from a2a.types import (
     Task,
     TaskState,
 )
-from google.protobuf import json_format
 from a2a.utils.errors import InvalidParamsError
 from a2a.utils.constants import (
     AGENT_CARD_WELL_KNOWN_PATH,
@@ -456,8 +455,6 @@ def _build_card_signatures(signatures_data: Any) -> list[AgentCardSignature]:
 def _agent_card_json(agent_card: AgentCard) -> dict[str, Any]:
     """Return a superset JSON card: A2A 1.0 + legacy top-level url."""
     data = agent_card_to_dict(agent_card)
-    if getattr(agent_card, "signatures", None) and "signatures" not in data:
-        data["signatures"] = [json_format.MessageToDict(sig) for sig in agent_card.signatures]
     # Legacy consumers in Hybro backend still require `skills` to exist even
     # when the A2A 1.0 proto omits empty repeated fields from JSON output.
     data.setdefault("skills", [])
