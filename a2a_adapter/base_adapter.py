@@ -405,6 +405,10 @@ class AdapterMetadata:
             (required), 'description', 'required' (default False) and
             'params' (a JSON object defined by the extension). They are
             published under ``capabilities.extensions`` on the card.
+        signatures: Detached JWS signatures (RFC 7515) for the agent card, as
+            dicts with 'protected' and 'signature' (required base64url strings)
+            and an optional 'header' dict (unprotected JWS header parameters).
+            They are published under ``signatures`` on the card.
     """
 
     name: str = ""
@@ -418,6 +422,7 @@ class AdapterMetadata:
     documentation_url: str | None = None
     icon_url: str | None = None
     extensions: list[dict] = field(default_factory=list)
+    signatures: list[dict] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,7 +5,14 @@ import httpx
 import pytest
 from a2a.server.context import ServerCallContext
 from a2a.server.tasks import InMemoryTaskStore
-from a2a.types import AgentCard, Task, TaskPushNotificationConfig, TaskState, TaskStatus
+from a2a.types import (
+    AgentCard,
+    AgentCardSignature,
+    Task,
+    TaskPushNotificationConfig,
+    TaskState,
+    TaskStatus,
+)
 from google.protobuf import json_format
 
 from a2a_adapter.base_adapter import AdapterMetadata, BaseA2AAdapter
@@ -34,6 +41,26 @@ class ExtensionAdapter(BaseA2AAdapter):
                     "description": "Motion limits",
                     "params": {"max_step_m": 0.01, "box": {"min": [0, -0.5, 0]}},
                 }
+            ]
+        )
+
+
+class SignedAdapter(BaseA2AAdapter):
+    async def invoke(self, user_input, context_id=None, **kwargs):
+        return "ok"
+
+    def get_metadata(self):
+        return AdapterMetadata(
+            signatures=[
+                {
+                    "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6ImtleS0xIn0",
+                    "signature": "c2lnbmF0dXJlLWJ5dGVzLTE",
+                },
+                {
+                    "protected": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtleS0yIn0",
+                    "signature": "c2lnbmF0dXJlLWJ5dGVzLTI",
+                    "header": {"cty": "application/json"},
+                },
             ]
         )
 
@@ -126,6 +153,50 @@ class TestBuildAgentCard:
     def test_no_extensions_by_default(self):
         assert list(build_agent_card(StubAdapter()).capabilities.extensions) == []
 
+    def test_no_signatures_by_default(self):
+        assert list(build_agent_card(StubAdapter()).signatures) == []
+
+    def test_metadata_signatures(self):
+        card = build_agent_card(SignedAdapter())
+        first, second = card.signatures
+        assert first.protected == "eyJhbGciOiJFZERTQSIsImtpZCI6ImtleS0xIn0"
+        assert first.signature == "c2lnbmF0dXJlLWJ5dGVzLTE"
+        assert not first.HasField("header")
+        assert second.protected == "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtleS0yIn0"
+        assert second.signature == "c2lnbmF0dXJlLWJ5dGVzLTI"
+        assert json_format.MessageToDict(second.header) == {"cty": "application/json"}
+
+    def test_signatures_override_and_sdk_instance(self):
+        sdk_sig = AgentCardSignature(
+            protected="eyJhbGciOiJFZERTQSIsImtpZCI6Im92ZXJyaWRlIn0",
+            signature="b3ZlcnJpZGUtc2ln",
+        )
+        card = build_agent_card(SignedAdapter(), signatures=[sdk_sig])
+        (only,) = card.signatures
+        assert only.protected == "eyJhbGciOiJFZERTQSIsImtpZCI6Im92ZXJyaWRlIn0"
+        assert only.signature == "b3ZlcnJpZGUtc2ln"
+        assert list(build_agent_card(SignedAdapter(), signatures=[]).signatures) == []
+        assert list(build_agent_card(SignedAdapter(), signatures=None).signatures) == []
+
+    @pytest.mark.parametrize(
+        "bad_signatures, match",
+        [
+            ({"protected": "p", "signature": "s"}, "sequence"),
+            ("eyJhbGciOiJFZERTQSJ9", "sequence"),
+            ([123], "dict or AgentCardSignature"),
+            ([{"signature": "s"}], "'protected'"),
+            ([{"protected": "", "signature": "s"}], "'protected'"),
+            ([{"protected": "p"}], "'signature'"),
+            ([{"protected": "p", "signature": ""}], "'signature'"),
+            ([{"protected": "p", "signature": "s", "header": "bad"}], "'header' must be a dict"),
+            ([{"protected": "p", "signature": "s", "extra": 1}], "Unknown AgentCard signature"),
+            ([AgentCardSignature(protected="", signature="s")], "non-empty"),
+        ],
+    )
+    def test_invalid_signatures_rejected(self, bad_signatures, match):
+        with pytest.raises(ValueError, match=match):
+            build_agent_card(StubAdapter(), signatures=bad_signatures)
+
 
 # ── to_a2a ───────────────────────────────────────────────────
 
@@ -182,6 +253,60 @@ class TestToA2a:
                 "params": {"max_step_m": 0.01, "box": {"min": [0, -0.5, 0]}},
             }
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/.well-known/agent-card.json", "/.well-known/agent.json"])
+    async def test_served_card_omits_signatures_when_unsigned(self, path):
+        app = to_a2a(StubAdapter())
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            resp = await client.get(path)
+
+        assert resp.status_code == 200
+        assert "signatures" not in resp.json()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/.well-known/agent-card.json", "/.well-known/agent.json"])
+    async def test_served_card_preserves_signatures_from_metadata_and_overrides(self, path):
+        override_sigs = [
+            {
+                "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6ImtleS1hIn0",
+                "signature": "ZGV0YWNoZWQtandzLXNpZy1h",
+            },
+            {
+                "protected": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtleS1iIn0",
+                "signature": "ZGV0YWNoZWQtandzLXNpZy1i",
+                "header": {"cty": "application/json"},
+            },
+        ]
+        for app, expected in (
+            (
+                to_a2a(SignedAdapter()),
+                [
+                    {
+                        "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6ImtleS0xIn0",
+                        "signature": "c2lnbmF0dXJlLWJ5dGVzLTE",
+                    },
+                    {
+                        "protected": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtleS0yIn0",
+                        "signature": "c2lnbmF0dXJlLWJ5dGVzLTI",
+                        "header": {"cty": "application/json"},
+                    },
+                ],
+            ),
+            (to_a2a(StubAdapter(), signatures=override_sigs), override_sigs),
+        ):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client:
+                resp = await client.get(path)
+
+            assert resp.status_code == 200
+            assert resp.json()["signatures"] == expected
 
 
 class TestPushSenderContext:

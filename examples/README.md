@@ -129,6 +129,43 @@ curl -X POST http://localhost:9000 \
   }'
 ```
 
+## Signed Agent Cards (A2A v1.0 JWS)
+
+A2A v1.0 Agent Cards support detached JWS signatures (`RFC 7515`) computed over
+the canonical A2A `AgentCard` (for example, using `a2a-sdk`'s
+`a2a.utils.signing.create_agent_card_signer` and `create_signature_verifier`,
+which canonicalize the `AgentCard` proto via `MessageToDict` with `signatures`
+and empty values omitted). Note that `a2a-adapter` appends legacy v0.3
+compatibility fields (`url`, `preferredTransport`, `protocolVersion`, and
+`skills: []`) when serving `/.well-known/agent-card.json`; `A2ACardResolver`
+strips those fields via `parse_agent_card()` before verifying signatures, so
+always sign the canonical `AgentCard` rather than the raw served JSON. Pass
+`signatures` to `build_agent_card()` or `to_a2a()`:
+
+```python
+from a2a_adapter import CallableAdapter, build_agent_card, serve_agent
+
+adapter = CallableAdapter(
+    func=lambda inputs: f"Echo: {inputs['message']}",
+    name="Signed Echo Agent",
+    description="Echoes messages over A2A 1.0",
+    provider={"organization": "Example Corp", "url": "https://agent.example.com"},
+    skills=[{"id": "echo", "name": "Echo", "description": "Echo text", "tags": ["echo"]}],
+)
+
+card = build_agent_card(
+    adapter,
+    url="https://agent.example.com/",
+    signatures=[
+        {
+            "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6ImFnZW50LWVkMjU1MTktMSJ9",
+            "signature": "<base64url-signature-over-canonical-agent-card>",
+        }
+    ],
+)
+serve_agent(adapter, agent_card=card, port=9000)
+```
+
 ## Common Issues
 
 | Issue | Fix |
