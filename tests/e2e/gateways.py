@@ -55,7 +55,11 @@ async def scenario_openclaw(ws: Workspace) -> None:
 
 async def scenario_dsh(ws: Workspace) -> None:
     # Only this server can import the fake package; exercise the real CLI preflight too.
-    env = {"PYTHONPATH": str(Path(__file__).parent / "fake_sdk"), "DEEPSEEK_API_KEY": ""}
+    env = {
+        "PYTHONPATH": str(Path(__file__).parent / "fake_sdk"),
+        "PYTHONSAFEPATH": "1",
+        "DEEPSEEK_API_KEY": "",
+    }
     args = cli_args("dsh", ws, "--dsh-home", str(ws.root / "sdk-home"))
     async with Server(ws, args, env) as server, client_for(server) as client:
         async with check("dsh: final response without notifications and isolated sessions"):

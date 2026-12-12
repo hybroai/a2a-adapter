@@ -189,10 +189,12 @@ class Server:
             **os.environ,
             "XDG_STATE_HOME": str(self.ws.state_home),
             "FAKE_AGENT_STATE": str(self.ws.fake_state),
-            # Import a2a_adapter from this checkout, never a stale or skipped
-            # install (Python 3.13 ignores .pth files macOS marks hidden).
-            "PYTHONPATH": os.pathsep.join(filter(None, [str(REPO), os.environ.get("PYTHONPATH")])),
             **self.extra_env,
+            # Keep the checkout and scenario fakes ahead of inherited packages,
+            # even when Python omits the working directory from sys.path.
+            "PYTHONPATH": os.pathsep.join(
+                filter(None, [str(REPO), self.extra_env.get("PYTHONPATH"), os.getenv("PYTHONPATH")])
+            ),
         }
         if "A2A_AUTH_TOKEN" not in self.extra_env:
             env.pop("A2A_AUTH_TOKEN", None)
