@@ -1209,6 +1209,66 @@ class TestStaleSessionRetry:
         assert adapter._sessions.get("ctx-stderr-s") == "valid-session"
 
     @pytest.mark.asyncio
+    async def test_stream_no_retry_after_tool_activity(self, adapter):
+        """A resumed stream that ran a tool then failed is not replayed as a fresh turn."""
+        adapter._sessions["ctx-tool"] = "valid-session"
+        calls = []
+
+        async def mock_create_subprocess(*args, **kwargs):
+            calls.append(args)
+            proc = AsyncMock()
+            proc.pid = len(calls)
+            proc.kill = MagicMock()
+            proc.wait = AsyncMock()
+            proc.stdin = _stdin_stub()
+            proc.stdout = AsyncLineIterator(
+                [
+                    _json_line(
+                        {
+                            "type": "assistant",
+                            "message": {
+                                "content": [
+                                    {
+                                        "type": "tool_use",
+                                        "name": "Bash",
+                                        "input": {"command": "rm x"},
+                                    }
+                                ]
+                            },
+                        }
+                    ),
+                    _json_line(
+                        {
+                            "type": "user",
+                            "message": {
+                                "content": [{"type": "tool_result", "content": "removed x"}]
+                            },
+                        }
+                    ),
+                ]
+            )
+            proc.stderr = AsyncChunkReader(b"")
+            proc.returncode = 1
+            return proc
+
+        with patch(
+            "a2a_adapter.base_adapter.create_subprocess_exec",
+            side_effect=mock_create_subprocess,
+        ):
+            with pytest.raises(RuntimeError, match="not retried"):
+                async for _ in adapter.stream(
+                    "do it",
+                    context_id="ctx-tool",
+                    context=_make_context("task-tool"),
+                ):
+                    pass
+
+        # The CLI ran once: no fresh --resume-less replay of a turn that did work.
+        assert len(calls) == 1
+        # The valid session is kept.
+        assert adapter._sessions.get("ctx-tool") == "valid-session"
+
+    @pytest.mark.asyncio
     async def test_stream_stale_session_retries(self, adapter):
         """stream() also retries on stale session (both stdout and stderr empty)."""
         adapter._sessions["ctx-ss"] = "old-session"
