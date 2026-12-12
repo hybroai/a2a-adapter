@@ -230,11 +230,22 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 else str(obj.get("error", "Unknown error"))
             )
             return StreamEvent(error=f"Claude Code error: {error_msg}")
-        if obj_type in ("assistant", "user"):
-            # An assistant event or a tool result means the turn has started
-            # and may already have run tools, even when it carries no text.
+        # Evidence the turn started (and may already have run tools), even
+        # when it carries no text to yield. This does not assume ordering:
+        # tool_progress (a heartbeat while a tool is in flight) and
+        # tool_use_summary (a summary of preceding tool uses) are each
+        # independent evidence on their own, so either is enough even if the
+        # assistant tool_use that caused it is not visible to this parser.
+        # A system/init event is startup-only and deliberately does not
+        # count, so a genuinely stale resumed session that got no further
+        # than init can still be retried fresh.
+        if obj_type in ("assistant", "tool_progress", "tool_use_summary"):
             run = _stream_run.get()
-            if run is not None and (obj_type == "assistant" or self._has_tool_result(obj)):
+            if run is not None:
+                run.started = True
+        elif obj_type == "user":
+            run = _stream_run.get()
+            if run is not None and self._has_tool_result(obj):
                 run.started = True
         if obj_type == "assistant":
             chunks = self._extract_text(obj)
