@@ -18,7 +18,7 @@ Run these from the repo root; they match `.github/workflows/ci.yml`.
 - Format check: `uv run black --check .` (line length 100).
 - Tests: `uv run pytest` (runs everything under `tests/`). CI runs the tests on Python 3.11, 3.12 and 3.13 and lint on 3.12.
 - Run a single file with `uv run pytest tests/unit/test_v02_n8n.py`.
-- Before committing a change to the runtime (`server.py`, `executor.py`, `base_adapter.py`, `adapter.py`, `cli.py` or a CLI-backed integration), run the verify skill: `uv run python .claude/skills/verify/verify.py` (see `.claude/skills/verify/SKILL.md`). It drives the real server through the Claude Code and Codex adapters only. A failure means fixing the code; change a check only when the behaviour is meant to change, in the same commit.
+- Before committing a change to the runtime, CLI or HTTP adapters, run `uv run python -m tests.e2e.runtime` (also available through `.claude/skills/verify/verify.py`). It drives real A2A servers against local fakes. A failure means fixing the code; change a check only when the behaviour is meant to change, in the same commit.
 - mypy is configured in `pyproject.toml` but CI does not run it; do not treat a mypy result as a CI gate.
 - `deepseek-harness` is not in `[all]`, so CI runs its tests without the SDK installed. Keep those tests passing without it.
 
@@ -36,10 +36,20 @@ Run these from the repo root; they match `.github/workflows/ci.yml`.
 
 - Unit tests (`tests/unit/`, plus `tests/test_*.py`) must not need a real agent CLI, model, API key or network. Mock HTTP with `httpx.MockTransport`, patch `asyncio.create_subprocess_exec`, or use a fake CLI started with `sys.executable` or `sh` (see `tests/process_helpers.py`). Shared stub adapters are in `tests/conftest.py`.
 - Integration tests (`tests/integration/`) run the real ASGI app in-process through `httpx.ASGITransport` with stub or in-process adapters (for example a real LangGraph graph with an in-memory checkpointer). They cover the full A2A request flow; they do not start a network server or a real agent CLI.
+- `tests/e2e/` runs offline on POSIX with core dependencies only. Keep external CLIs, SDKs and HTTP backends fake. Reuse `contracts.py` for public A2A behavior in both loopback and in-process tests.
 - `tests/e2e_live_test.py` drives the real `claude` and `codex` CLIs. It is not collected by pytest and is not part of CI.
 - `.claude/skills/verify-live/` runs the core A2A flows against one real installed agent. It is manual-only: run it only when a person asks for live testing.
 - Never use real provider API keys, paid models, live agent CLIs or external services unless the user asks for live testing.
 - A bug fix comes with a test that fails without the fix.
+
+## Community collaboration
+
+- **Issue first.** Look for an existing issue before proposing a new one. Agree on the problem, scope and acceptance criteria before implementation.
+- **Comment before coding.** Check who is already working on the issue and comment with the part you plan to take. Ask for permission before opening issues or posting on someone’s behalf.
+- **Keep PRs small.** Link the issue and make each change independently reviewable. Use `Refs #N` for partial work and `Closes #N` only when the PR completes the issue.
+- **Review with evidence.** Explain the trigger and impact, cite the relevant code, and reply to each review comment with the fix commit and test results or evidence for leaving the code unchanged.
+- **Leave confirmation to the reviewer.** After addressing feedback, leave the thread open for the reviewer to verify and resolve.
+- **Discuss decisions publicly by default.** Record technical tradeoffs in the issue or PR. Report undisclosed vulnerabilities privately and keep secrets and sensitive logs out of public discussions.
 
 ## Git and release
 

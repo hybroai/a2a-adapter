@@ -1,0 +1,156 @@
+"""Pi RPC and Antigravity process lifecycles through the real CLI and A2A server."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import uuid
+from pathlib import Path
+
+from tests.omp_fake import FAKE_SCRIPT, FakeOmp
+
+from .contracts import expect_card, expect_failure, expect_reply, expect_stream
+from .harness import (
+    Server,
+    Workspace,
+    cancel_mid_stream,
+    check,
+    cli_args,
+    client_for,
+    expect,
+    is_alive,
+    send,
+    status_text,
+    stream,
+)
+
+
+def rpc_executable(ws: Workspace, fake: FakeOmp) -> Path:
+    # Mark argv with this run's temp path so cleanup can distinguish reused PIDs.
+    ws.track_pids(fake.dir / "pids")
+    script = fake.dir / "rpc.py"
+    script.symlink_to(FAKE_SCRIPT)
+    return ws.wrapper(f"{fake.dir.parent.name}-rpc", [sys.executable, str(script)])
+
+
+def _fake_pi(ws: Workspace) -> FakeOmp:
+    # The JSONL commands and deltas are shared. Pi has no unsolicited ready frame
+    # and ends turns with agent_settled rather than omp's prompt_result.
+    settled = {"frame": {"type": "agent_settled"}}
+    aborted = {
+        "type": "message_update",
+        "assistantMessageEvent": {"type": "error", "reason": "aborted"},
+    }
+    return FakeOmp(
+        ws.root / "pi",
+        {
+            "startup": {"no_ready": True},
+            "prompts": {
+                "*": [{"reply": {}}, {"delta": "all "}, {"delta": "clear"}, settled],
+                # Two deltas so the executor can release the first before the abort.
+                "slow": [
+                    {"reply": {}},
+                    {"delta": "partial"},
+                    {"delta": "pending"},
+                    {"until_abort": True},
+                ],
+                "crash": [{"reply": {}}, {"exit": 3}],
+                # Never quiet for a full timeout, but the whole turn must time out.
+                "drip": [{"reply": {}}] + [{"delta": "tick"}, {"sleep": 0.2}] * 12 + [settled],
+            },
+            "on_abort": [{"abort_reply": {}}, {"frame": aborted}, settled],
+        },
+    )
+
+
+async def scenario_pi(ws: Workspace) -> None:
+    fake = _fake_pi(ws)
+    timeout = 1.5
+    args = cli_args(
+        "pi",
+        ws,
+        "--session-id",
+        "fake-session",  # The session returned by the fake's get_state.
+        "--session-dir",
+        str(ws.root / "pi-sessions"),
+        "--timeout",
+        str(timeout),
+        executable=rpc_executable(ws, fake),
+    )
+    context = uuid.uuid4().hex
+    async with Server(ws, args, fake.env) as server, client_for(server) as client:
+        async with check("pi: first turn starts RPC, streaming reuses it"):
+            await expect_card(client, streaming=True)
+            expect(not fake.pids, "Pi started before the first message")
+            await expect_reply(client, "first", "all clear", context_id=context)
+            await expect_stream(client, "second", "all clear", context_id=context)
+            argv = fake.argv
+            expect(argv[argv.index("--mode") + 1] == "rpc", f"not in RPC mode: {argv}")
+            commands = [frame["type"] for frame in fake.received()]
+            expect(commands == ["get_state", "prompt", "prompt"], f"RPC commands: {commands}")
+            expect(len(fake.pids) == 1, f"expected one Pi process: {fake.pids}")
+
+        async with check("pi: cancel aborts the turn; the same session answers cleanly"):
+            pid = fake.pid
+            await cancel_mid_stream(ws, client, "slow", context_id=context)
+            # The SDK interrupts the caller as well as calling adapter.cancel().
+            # Pi retires the interrupted process to discard session-scoped events.
+            expect(not await ws.wait_dead([pid]), f"Pi {pid} survived interruption")
+            expect(bool(fake.received("abort")), "Pi never received an abort")
+            await expect_reply(client, "after cancel", "all clear", context_id=context)
+            argv = fake.argv
+            expect(argv[argv.index("--session-id") + 1] == "fake-session", f"lost session: {argv}")
+
+        async with check("pi: crash after acceptance fails without replay; next turn restarts"):
+            starts = len(fake.pids)
+            await expect_failure(client, "crash", context_id=context)
+            await expect_reply(client, "after crash", "all clear", context_id=context)
+            prompts = [frame["message"] for frame in fake.received("prompt")]
+            expect(prompts.count("crash") == 1, f"unexpected crash attempts: {prompts}")
+            expect(len(fake.pids) == starts + 1, f"expected one restart: {fake.pids}")
+
+        async with check("pi: a busy turn times out and retires the process"):
+            pid = fake.pid
+            task = await send(client, "drip", context_id=context)
+            status = task["status"]
+            expect(status["state"] == "TASK_STATE_FAILED", f"state {status}")
+            error = f"Agent execution failed: Pi turn timed out after {timeout} seconds"
+            expect(status_text(status) == error, f"unexpected timeout: {status}")
+            expect(not await ws.wait_dead([pid]), f"Pi {pid} survived timeout")
+            await expect_reply(client, "after timeout", "all clear", context_id=context)
+
+        async with check("pi: shutdown stops the idle RPC process"):
+            expect(is_alive(fake.pid), "Pi exited before shutdown")
+            expect(await server.stop(), "server did not stop on SIGINT")
+            alive = await ws.wait_dead(fake.pids)
+            expect(not alive, f"Pi processes still alive after shutdown: {alive}")
+
+
+async def scenario_antigravity(ws: Workspace) -> None:
+    script = ws.root / "fake_agy.py"
+    script.symlink_to(Path(__file__).with_name("fake_agy.py"))
+    executable = ws.wrapper("fake-agy", [sys.executable, str(script)])
+    args = cli_args("antigravity", ws, executable=executable)
+    async with Server(ws, args) as server, client_for(server) as client:
+        async with check("antigravity: literal prompts, streamed resume and isolated contexts"):
+            await expect_card(client, streaming=True)
+            first = await expect_reply(client, "--help", "new: --help")
+            prompt = "/review two words\nnext line"
+            await expect_stream(client, prompt, f"resumed: {prompt}", context_id=first["contextId"])
+            await expect_reply(client, "other", "new: other")
+
+        async with check("antigravity: cancel kills agy and its detached tool"):
+            await cancel_mid_stream(ws, client, "agy-cancel", tag="agy-cancel")
+
+        async with check("antigravity: shutdown kills agy and its detached tool"):
+            streaming = asyncio.create_task(stream(client, "agy-shutdown", []))
+            try:
+                leader, tool = await ws.pids("agy-shutdown")
+                expect(os.getsid(tool) == tool, "tool did not start in its own session")
+                expect(await server.stop(), "server did not stop on SIGINT")
+                alive = await ws.wait_dead([leader, tool])
+                expect(not alive, f"agy processes still alive after shutdown: {alive}")
+            finally:
+                streaming.cancel()
+                await asyncio.gather(streaming, return_exceptions=True)
