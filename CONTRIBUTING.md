@@ -332,10 +332,16 @@ both of these under **Settings → Secrets and variables → Actions**:
 
 Enabling it sends Python patches under `a2a_adapter/` and `tests/` (including
 context and removed lines), the review policy, and whether `ARCHITECTURE.md`
-changed to OpenAI. Confirm that this is allowed for the repository. One
-request per eligible run, with `store: false` and at most 3,000 output tokens.
-No request for drafts, forks, bot-authored PRs, non-default target branches,
-more than 100 changed files, or a review input over 60,000 UTF-8 bytes.
+changed to OpenAI. Confirm that this is allowed for the repository. Drafts,
+forks, bot-authored PRs and non-default target branches are excluded.
+
+The reviewer paginates changed files and prior reviews. It prioritizes runtime
+code, then integrations, then tests. Large diffs use up to three requests of
+60,000 UTF-8 bytes of diff input each, with `store: false` and a shared limit
+of 3,000 output tokens. Input costs can increase for larger PRs. The workflow
+and any posted review flag partial coverage if GitHub omits a patch, the PR
+exceeds GitHub's 3,000-file limit, a single line cannot fit or the budget runs
+out. Review omitted changes locally.
 
 On open, new commits or ready-for-review, **Analyze** reads the diff through
 the GitHub API. **Comment** has PR write access but no model key. Both use
