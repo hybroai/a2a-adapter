@@ -9,6 +9,7 @@ command building and output parsing.
 import json
 import logging
 import os
+import uuid
 from collections.abc import Sequence
 from typing import Any
 
@@ -122,7 +123,7 @@ class CodexAdapter(BaseA2AAdapter):
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
         context = kwargs.get("context")
-        key = context_id or "_default"
+        key = context_id if context_id is not None else uuid.uuid4().hex
         task_id = context.task_id if context else key
         lock = self._get_context_lock(key)
         async with lock:

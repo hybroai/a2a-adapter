@@ -10,6 +10,7 @@ context and passed back with ``--conversation`` on the next message.
 import json
 import logging
 import os
+import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -140,7 +141,7 @@ class AntigravityAdapter(BaseA2AAdapter):
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
         context = kwargs.get("context")
-        key = context_id or "_default"
+        key = context_id if context_id is not None else uuid.uuid4().hex
         task_id = context.task_id if context else key
         async with self._get_context_lock(key):
             return await self._run_subprocess(key, task_id, user_input=user_input)
@@ -149,7 +150,7 @@ class AntigravityAdapter(BaseA2AAdapter):
         self, user_input: str, context_id: str | None = None, **kwargs: Any
     ) -> AsyncIterator[str]:
         context = kwargs.get("context")
-        key = context_id or "_default"
+        key = context_id if context_id is not None else uuid.uuid4().hex
         task_id = context.task_id if context else key
         async with self._get_context_lock(key):
             run = _StreamRun()

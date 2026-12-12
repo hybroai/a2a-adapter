@@ -1463,8 +1463,9 @@ class TestSessionPersistence:
 
     @pytest.mark.asyncio
     async def test_session_keys_are_context_ids(self, adapter, mock_proc):
-        """Sessions are keyed by context_id, or "_default" without one, so
-        the keys mean the same thing in every process."""
+        """Sessions are keyed by context_id; context_id=None starts a fresh
+        session without sharing a persistent _default key. Explicit
+        context_id="_default" still resumes its own history."""
         stdout = "\n".join(
             [
                 json.dumps(_assistant_event("ok")),
@@ -1478,7 +1479,10 @@ class TestSessionPersistence:
         ):
             await adapter.invoke("a", context_id="ctx-1", context=_make_context("t1"))
             await adapter.invoke("b", context=_make_context("t2"))
-        assert adapter._sessions == {"ctx-1": "sess-1", "_default": "sess-1"}
+        assert "ctx-1" in adapter._sessions
+        assert len(adapter._sessions) == 2
+        second_key = [k for k in adapter._sessions.keys() if k != "ctx-1"][0]
+        assert second_key != "_default"
 
     def test_save_and_load_roundtrip(self, tmp_path):
         store = str(tmp_path / "sessions.json")
