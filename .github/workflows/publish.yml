@@ -65,6 +65,9 @@ jobs:
       - name: Build package
         run: python -m build
       
+      - name: Smoke test installed wheel
+        run: bash .github/scripts/check_wheel.sh
+
       - name: Store distribution packages
         uses: actions/upload-artifact@v4
         with:
