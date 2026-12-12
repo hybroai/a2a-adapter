@@ -8,6 +8,22 @@ Conventional Commits. Earlier entries follow
 [Keep a Changelog](https://keepachangelog.com/). This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.9](https://github.com/hybroai/a2a-adapter/compare/v0.4.8...v0.4.9) (2026-12-12)
+
+
+### Features
+
+* **server:** support detached JWS signatures on AgentCard ([a60e242](https://github.com/hybroai/a2a-adapter/commit/a60e242743970c212b386fde0e0aff2427df4ddc))
+* **server:** support detached JWS signatures on AgentCard ([9a54807](https://github.com/hybroai/a2a-adapter/commit/9a54807e648424240ac283ecd0020dba291c7936))
+
+
+### Bug Fixes
+
+* **cli:** reject option-terminator '--' across all CLI-backed adapters ([2c27ebf](https://github.com/hybroai/a2a-adapter/commit/2c27ebfef58cc653e26674e6278658dd04242a61))
+* **cli:** reject option-terminator '--' across all CLI-backed adapters ([e2bf60b](https://github.com/hybroai/a2a-adapter/commit/e2bf60b9c5400de9d4df85e57b99c0d116f63e23))
+* **omp:** reject option-terminator '--' in OmpRpcProcess ([0889c7a](https://github.com/hybroai/a2a-adapter/commit/0889c7ae17c4304e94178ea2cf56456e0cfd0925))
+* **omp:** reject option-terminator '--' in OmpRpcProcess ([70204d8](https://github.com/hybroai/a2a-adapter/commit/70204d89d543f21051e86e020bf8a31ae3e27415))
+
 ## [0.4.8](https://github.com/hybroai/a2a-adapter/compare/v0.4.7...v0.4.8) (2026-12-03)
 
 
