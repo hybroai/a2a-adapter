@@ -42,6 +42,15 @@ Run these from the repo root; they match `.github/workflows/ci.yml`.
 - Never use real provider API keys, paid models, live agent CLIs or external services unless the user asks for live testing.
 - A bug fix comes with a test that fails without the fix.
 
+## Community collaboration
+
+- **Issue first.** Look for an existing issue before proposing a new one. Agree on the problem, scope and acceptance criteria before implementation.
+- **Comment before coding.** Check who is already working on the issue and comment with the part you plan to take. Ask for permission before opening issues or posting on someone’s behalf.
+- **Keep PRs small.** Link the issue and make each change independently reviewable. Use `Refs #N` for partial work and `Closes #N` only when the PR completes the issue.
+- **Review with evidence.** Explain the trigger and impact, cite the relevant code, and reply to each review comment with the fix commit and test results or evidence for leaving the code unchanged.
+- **Leave confirmation to the reviewer.** After addressing feedback, leave the thread open for the reviewer to verify and resolve.
+- **Discuss decisions publicly by default.** Record technical tradeoffs in the issue or PR. Report undisclosed vulnerabilities privately and keep secrets and sensitive logs out of public discussions.
+
 ## Git and release
 
 - Commit subjects follow Conventional Commits with a scope where one fits: `fix(executor): ...`, `feat(langgraph): ...`, `docs: ...`, `chore: ...`. release-please reads them to choose the version bump, so the type must be accurate.
