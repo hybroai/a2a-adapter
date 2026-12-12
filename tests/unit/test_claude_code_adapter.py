@@ -418,6 +418,103 @@ class TestParseInvokeOutput:
             adapter._parse_invoke_output(stdout, "ctx-1")
 
 
+# ──── Test: failed result events ────
+
+
+class TestResultErrors:
+    """A result event with is_error must fail both paths, message or not."""
+
+    @staticmethod
+    def _events(error_result: dict) -> list[dict]:
+        return [_assistant_event("Working on it"), error_result]
+
+    @pytest.mark.parametrize(
+        "error_result",
+        [
+            {"type": "result", "is_error": True, "result": "Max turns reached"},
+            {"type": "result", "is_error": True, "result": ""},
+            {"type": "result", "is_error": True},
+        ],
+        ids=["message", "empty-message", "no-message"],
+    )
+    def test_invoke_parse_raises_after_assistant_text(self, adapter, error_result):
+        stdout = "\n".join(json.dumps(e) for e in self._events(error_result))
+        with pytest.raises(RuntimeError, match="Claude Code error"):
+            adapter._parse_invoke_output(stdout, "ctx-1")
+
+    @pytest.mark.parametrize(
+        "error_result",
+        [
+            {"type": "result", "is_error": True, "result": "Max turns reached"},
+            {"type": "result", "is_error": True, "result": ""},
+            {"type": "result", "is_error": True},
+        ],
+        ids=["message", "empty-message", "no-message"],
+    )
+    @pytest.mark.asyncio
+    async def test_stream_raises_after_assistant_text(self, adapter, error_result):
+        mock_proc = AsyncMock()
+        mock_proc.returncode = 0
+        mock_proc.pid = 321
+        mock_proc.stdout = AsyncLineIterator([_json_line(e) for e in self._events(error_result)])
+        mock_proc.stderr = AsyncChunkReader(b"")
+        mock_proc.stdin = _stdin_stub()
+        mock_proc.kill = MagicMock()
+        mock_proc.wait = AsyncMock()
+
+        with patch(
+            "a2a_adapter.base_adapter.create_subprocess_exec",
+            return_value=mock_proc,
+        ):
+            with pytest.raises(RuntimeError, match="Claude Code error"):
+                async for _ in adapter.stream(
+                    "fail",
+                    context_id="ctx-r",
+                    context=_make_context("task-r"),
+                ):
+                    pass
+
+    @pytest.mark.asyncio
+    async def test_invoke_fails_on_zero_exit_error_result(self, adapter, mock_proc):
+        stdout = "\n".join(
+            json.dumps(e) for e in self._events({"type": "result", "is_error": True, "result": ""})
+        )
+        mock_proc.communicate = AsyncMock(return_value=(stdout.encode(), b""))
+        mock_proc.returncode = 0
+
+        with patch(
+            "a2a_adapter.base_adapter.create_subprocess_exec",
+            return_value=mock_proc,
+        ):
+            with pytest.raises(RuntimeError, match="Claude Code error"):
+                await adapter.invoke(
+                    "fail",
+                    context_id="ctx-z",
+                    context=_make_context("task-z"),
+                )
+
+    def test_successful_result_is_a_control(self, adapter):
+        stdout = "\n".join(
+            json.dumps(e)
+            for e in [
+                _assistant_event("Working on it"),
+                {"type": "result", "is_error": False, "result": "done", "session_id": "s1"},
+            ]
+        )
+        result = adapter._parse_invoke_output(stdout, "ctx-1")
+        assert result.text == "Working on it"
+        assert result.session_id == "s1"
+        event = adapter._handle_stream_line(
+            json.dumps({"type": "result", "is_error": False, "session_id": "s1"})
+        )
+        assert event.error is None
+        assert event.session_id == "s1"
+
+    def test_extract_error_uses_fallback_without_message(self, adapter):
+        line = json.dumps({"type": "result", "is_error": True})
+        assert adapter._extract_error(line)
+
+
 # ──── Test: invoke/stream response consistency ────
 
 

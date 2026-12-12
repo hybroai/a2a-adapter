@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
 # Claude Code 2.1.296). Lowercase; matched against stdout and stderr.
 _STALE_SESSION_PATTERNS = ("no conversation found with session id",)
 
+# Used when a result event says is_error but carries no message.
+_RESULT_ERROR_FALLBACK = "Claude Code reported an error result without a message"
+
 
 class ClaudeCodeAdapter(BaseA2AAdapter):
     """Adapter for Claude Code via the ``claude`` CLI.
@@ -176,6 +179,9 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 if text:
                     accumulated.append(text)
             if obj_type == "result":
+                error = self._result_error(obj)
+                if error is not None:
+                    raise RuntimeError(f"Claude Code error: {error}")
                 session_id = obj.get("session_id") or None
 
         if not accumulated:
@@ -203,8 +209,9 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 return StreamEvent(text="".join(chunks), new_message=True)
             return None
         if obj_type == "result":
-            if obj.get("is_error") and obj.get("result"):
-                return StreamEvent(error=f"Claude Code error: {obj['result']}")
+            error = self._result_error(obj)
+            if error is not None:
+                return StreamEvent(error=f"Claude Code error: {error}")
             return StreamEvent(session_id=obj.get("session_id") or None)
         return None
 
@@ -215,10 +222,19 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             except json.JSONDecodeError:
                 continue
             if isinstance(obj, dict) and obj.get("type") == "result":
-                if obj.get("is_error") and obj.get("result"):
-                    return str(obj["result"])
-                return None
+                return self._result_error(obj)
         return None
+
+    @staticmethod
+    def _result_error(obj: dict) -> str | None:
+        """Error message of a ``result`` event, or None when it succeeded.
+
+        ``is_error`` alone decides: the CLI may omit the message, and text
+        delivered before the result must not turn a failed turn into success.
+        """
+        if not obj.get("is_error"):
+            return None
+        return str(obj.get("result") or _RESULT_ERROR_FALLBACK)
 
     def _is_stale_session_error(self, stdout_text: str, stderr_text: str) -> bool:
         # Only the CLI's own error records and stderr: the rest of stdout is
