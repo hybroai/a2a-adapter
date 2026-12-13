@@ -16,7 +16,6 @@ from a2a_adapter.integrations.crewai import CrewAIAdapter
 from a2a_adapter.server import build_agent_card, to_a2a
 from a2a_adapter.loader import load_adapter
 
-
 # ──── Helpers: Mock Crews ────
 
 
@@ -702,10 +701,33 @@ def test_copy_of_a_crew_that_already_ran_keeps_its_placeholders(real_crewai):
     assert tasks[0].description == "Do earlier"
 
 
-def test_memory_field_names_match_the_real_crew(real_crewai):
+def test_crew_memory_is_not_copied(real_crewai):
+    """CrewAI 1.x unified memory into ``Crew.memory``; a copy would rebuild it."""
+    agent = real_crewai.agent()
+    crew = real_crewai.module.Crew(agents=[agent], tasks=[real_crewai.task(agent)], memory=True)
+    assert real_crewai.copy(crew) is None
+
+
+def test_agent_memory_is_not_copied(real_crewai):
+    """``Agent.memory`` is deep-copied (and its LLM serialised) by ``Crew.copy()``."""
+    agent = real_crewai.agent(memory=True)
+    crew = real_crewai.module.Crew(agents=[agent], tasks=[real_crewai.task(agent)])
+    assert real_crewai.copy(crew) is None
+
+
+def test_memory_field_names_cover_the_real_crew(real_crewai):
+    """Older CrewAI exposes per-store memory fields; keep checking whichever exist."""
     from a2a_adapter.integrations.crewai import _MEMORY_FIELDS
 
-    assert set(_MEMORY_FIELDS) <= set(real_crewai.module.Crew.model_fields)
+    memory_fields = set(real_crewai.module.Crew.model_fields) & {
+        "memory",
+        "short_term_memory",
+        "long_term_memory",
+        "entity_memory",
+        "external_memory",
+    }
+    assert memory_fields
+    assert memory_fields <= set(_MEMORY_FIELDS)
 
 
 def test_agent_field_names_match_the_real_agent(real_crewai):

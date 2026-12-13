@@ -35,7 +35,7 @@ a2a-adapter = "a2a_adapter.cli:main"
 
 [project.optional-dependencies]
 n8n = []
-crewai = ["crewai>=1.15.52"]
+crewai = ["crewai>=0.1.0"]
 langchain = ["langchain>=0.1.0", "langchain-core>=0.1.0"]
 langgraph = ["langgraph>=0.0.1"]
 ollama = []
@@ -44,7 +44,7 @@ deepseek-harness = ["deepseek-harness-sdk>=0.2.1rc2,<0.3"]
 # runtime is a prerelease that ships binary-only wheels for a few platforms.
 # Install it with [deepseek-harness].
 all = [
-    "crewai>=1.15.52",
+    "crewai>=0.1.0",
     "langchain>=0.1.0",
     "langchain-core>=0.1.0",
     "langgraph>=0.0.1",

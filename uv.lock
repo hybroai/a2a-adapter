@@ -53,8 +53,8 @@ langgraph = [
 requires-dist = [
     { name = "a2a-sdk", extras = ["http-server"], specifier = ">=1,<2" },
     { name = "black", marker = "extra == 'dev'", specifier = ">=23.0.0" },
-    { name = "crewai", marker = "extra == 'all'", specifier = ">=1.15.52" },
-    { name = "crewai", marker = "extra == 'crewai'", specifier = ">=1.15.52" },
+    { name = "crewai", marker = "extra == 'all'", specifier = ">=0.1.0" },
+    { name = "crewai", marker = "extra == 'crewai'", specifier = ">=0.1.0" },
     { name = "deepseek-harness-sdk", marker = "extra == 'deepseek-harness'", specifier = ">=0.2.1rc2,<0.3" },
     { name = "grpcio", specifier = ">=1.60.0" },
     { name = "httpcore", specifier = ">=1.0" },
