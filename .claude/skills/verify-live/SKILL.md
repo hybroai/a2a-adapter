@@ -1,6 +1,6 @@
 ---
 name: verify-live
-description: Manual only. Runs the core A2A flows (card, send, stream, cancel, timeout, errors, sessions) against one real installed agent CLI served by a2a-adapter, and reports where the real agent differs from what the adapter expects.
+description: Manual release check. Runs core A2A flows against one real installed CLI (claude, codex, antigravity, pi, omp, openclaw or dsh) and records versions and compatibility findings.
 argument-hint: <adapter> [port]
 disable-model-invocation: true
 ---
@@ -13,9 +13,10 @@ installed on this machine and checks the core A2A flows end to end.
 **This uses the owner's real agent account and can spend tokens.** It runs
 only when a person invokes it (`/verify-live <adapter>`), never on a model's
 own initiative, never in CI, and never as part of the default `verify` skill.
-A full run sends about seven small turns to the model (two of them are cut
-off on purpose). `error-flag` should be rejected before any model call;
-`error-model` may make one API request that the provider rejects.
+The driver refuses to run with `CI=true`, `1` or `yes`. A full run sends
+about seven small turns (two cut off on purpose). Error probes may also
+reach a provider if the CLI accepts an unknown option or falls back to a
+default model. This is not a sandbox: use a trusted account and host.
 
 ## Run
 
@@ -23,28 +24,34 @@ off on purpose). `error-flag` should be rejected before any model call;
 uv run python .claude/skills/verify-live/verify_live.py <adapter> [port]
 ```
 
-- `<adapter>`: `claude`, `codex`, `pi`, `openclaw` or `dsh`.
+- `<adapter>`: `claude`, `codex`, `antigravity` (binary `agy`), `pi`, `omp`, `openclaw` or `dsh`.
+- `--executable PATH`: test a specific installation instead of the one on `PATH`.
 - `[port]`: a fixed localhost port for every server the run starts (default: a free one).
-- `--model M`: ask for a model (default: the CLI's own default, reported as such).
+- `--model M`: request a model, except on OpenClaw. Put it **before** `--` so
+  `error-model` can replace it. Omit to use the CLI default.
 - `--only send,stream,...`: run a subset of `card, send, stream, cancel, timeout, error, session`.
 - `-- <native args>`: passed to the agent after `--` on every server.
 - `dsh` needs its SDK: `uv run --extra deepseek-harness python .claude/skills/verify-live/verify_live.py dsh`.
 
-Not supported: `hermes` (in-process gateway) and `ollama` (HTTP client); the
-`a2a-adapter` CLI has no subcommand for them.
+Only `a2a-adapter` subcommands can be checked. Hermes, Ollama and DeepSeek
+Harness Headless, for example, are library integrations.
 
 What the driver does: checks the CLI is on `PATH` and records its
 `--version`; makes a throwaway workspace (a fresh `git init`) under the system
 temp dir; refuses a `[port]` that something already listens on; starts
 `python -m a2a_adapter.cli <adapter>` on `127.0.0.1` with a unique card name
 (startup and the `card` check confirm it is the server that answers) and with
-`A2A_AUTH_TOKEN`, `A2A_CLAUDE_SKIP_PERMISSIONS` and `A2A_CODEX_BYPASS_APPROVALS`
-removed from its environment; runs the checks; stops every server with
+`A2A_AUTH_TOKEN`, `A2A_CLAUDE_SKIP_PERMISSIONS`, `A2A_CODEX_BYPASS_APPROVALS`,
+`A2A_ANTIGRAVITY_SKIP_PERMISSIONS` and `DSH_PERMISSION_MODE` removed from
+its environment; runs the checks; stops every server with
 SIGTERM, then SIGINT (the server's Ctrl+C path, which kills its CLIs: SIGTERM
 waits for in-flight requests with no limit), then SIGKILL, 10 s apart, also on
 Ctrl+C; kills any process a check left
 behind; and deletes the workspace and the adapter's session store, keeping
-only the server logs (`--keep` keeps everything).
+only the server logs and release report (`--keep` keeps everything).
+`XDG_STATE_HOME` points inside the run. The agents can still read their own
+settings and credentials, and may retain native conversation history outside
+the workspace. The driver never deletes that history.
 
 ## Checks
 
@@ -61,11 +68,11 @@ only the server logs (`--keep` keeps everything).
 | `error-model` | `TASK_STATE_FAILED` with a message within 45 s, not a timeout | `--model verify-live-no-such-model`, server `--timeout 60` |
 | `shutdown` | stopping each server stops every process it started | process tree before and after |
 
-The leftover check finds the agent's `sleep` by its unique duration in every
-process's command line, so it catches a tool process that moved into its own
-session or was reparented to init, not only the CLI's process group. For
-one-shot CLIs (claude, codex, openclaw) it also requires that no new child
-of the server survives the cancel or timeout.
+The leftover check looks for the actual `sleep` executable and unique
+duration across all process groups, including detached and reparented tools.
+A prompt in `agy --print=...` does not count. For one-shot CLIs (claude,
+codex, antigravity, openclaw) it also requires that no new child of the
+server survives the cancel or timeout.
 
 ### Per adapter
 
@@ -73,9 +80,33 @@ of the server survives the cancel or timeout.
 |---|---|
 | `claude` | streams; driver adds `--allowedTools=Bash(sleep:*)` so `claude -p` may run the `sleep` (nothing else is allowed) |
 | `codex` | `streaming=false`: `stream` passes when the server rejects it with `-32004`; `cancel` uses `SendMessage` with `returnImmediately` |
-| `pi` | streams; one Pi session per server (`PiAdapter` binds to its first context), so every check uses one context; driver sets `--session-id`/`--session-dir` inside the run; Pi's RPC process stays up between turns, so only the `sleep` marker is checked after cancel and timeout |
+| `antigravity` | streams; uses `agy` with native `--model`; a separate conversation per context. Headless auto mode can run shell commands and edit files without asking. Restrictive modes may prevent the sleep probe. |
+| `pi` | streams; a single context per server, with `--session-id` and a private `--session-dir`. The RPC process can survive cancel, so only the `sleep` marker is checked. |
+| `omp` | streams; persistent RPC and a single context like Pi, but only `--session-dir`. `--model provider/id` is a server option. Tools run without prompting by default. To avoid paid background requests, disable `providers.cacheWarming` in omp settings or pass `-- --config /absolute/path/to/overlay.yml` with that setting disabled. |
 | `openclaw` | `streaming=false` as for codex; `error-model` skipped (no confirmed model flag); driver passes `--session-id`, because the default is random per server and a restart would start a new session |
-| `dsh` | streams; native args are rejected, so `error-flag` is skipped and `--model` is an `a2a-adapter dsh` option; with `$DSH_HOME` set, the owner's dsh home is used and the run's sessions stay there, otherwise a throwaway per-workspace home is used and deleted; runtime stays up, so only the marker is checked |
+| `dsh` | streams; native args are rejected, so `error-flag` is skipped and `--model` is a server option. A fresh `DSH_HOME` replaces any inherited one; use `DEEPSEEK_API_KEY` rather than relying on config in that home. The runtime is persistent, so only the marker is checked. |
+
+Pi and omp reuse the main session directory for the restart check only.
+Timeout and error probes get their own directories so a remembered model or
+a canceled tool cannot change the next probe.
+
+## Before a release
+
+1. On the release candidate, ask the owner which installed CLIs to test and
+   obtain explicit permission to spend tokens. Run **one named target per
+   invocation**. `--only card` can diagnose startup but does not test a turn.
+2. For each authorized target, run all checks without `--only`. Save the
+   printed `logs/report.json` with the candidate revision. It records UTC
+   time, CLI, Python, adapter and SDK versions, requested model, check results,
+   gaps and exit status. Treat untested targets as unverified.
+3. Look for `release: PASS`, not just exit 0. A supported check failing is
+   `FAIL`. A subset, unknown version, interruption, setup failure during
+   checks or timeout before the tool appeared can leave the run `INCOMPLETE`.
+   Follow `gaps`, resolve the issue and rerun. An unsupported check is a
+   documented `SKIP`, not a compatibility failure. If preflight stops before
+   a run starts, there is no report.
+4. Review evidence before sharing: redaction is best effort. Keep raw server
+   logs private; they can contain provider data, arguments and paths.
 
 ## Reading the report
 
@@ -108,8 +139,8 @@ SKIP  error-model      no confirmed model flag for openclaw; not guessed
 
 ## Ratchet rule
 
-Every difference a live run finds becomes a new mode or fixture in the default
-`verify` skill's fake agent (`.claude/skills/verify/`) or a unit test, **written
+Every difference a live run finds becomes a new offline mode or fixture in
+`tests/e2e/` (for example `tests/e2e/fake_agent.py`) or a unit test, **written
 before the fix** and seen failing, so the stubbed check catches it next time
 without a real agent. Then fix the adapter. A live finding is not done until
 that stubbed check exists. Record the CLI version from the report next to the
