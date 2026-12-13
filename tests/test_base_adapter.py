@@ -304,6 +304,19 @@ class TestSessionStoreCap:
         adapter._touch_session("missing")
         assert adapter._sessions == {}
 
+    def test_context_free_key_neither_stores_nor_touches(self, tmp_path, monkeypatch):
+        """context_key=None is transient: remembering, touching or forgetting
+        it adds no entry, evicts nothing at the cap, and writes no file."""
+        adapter = self._capped(tmp_path, monkeypatch)
+        adapter._remember_session("a", "1")
+        adapter._remember_session("b", "2")
+        on_disk = (tmp_path / "sessions.json").read_text()
+        adapter._remember_session(None, "transient")
+        adapter._touch_session(None)
+        adapter._forget_stale_session(None)
+        assert adapter._sessions == {"a": "1", "b": "2"}
+        assert (tmp_path / "sessions.json").read_text() == on_disk
+
     def test_an_oversized_store_keeps_the_newest_on_load(self, tmp_path, monkeypatch, caplog):
         (tmp_path / "sessions.json").write_text(json.dumps({"a": "1", "b": "2", "c": "3"}))
         with caplog.at_level(logging.INFO, logger="a2a_adapter.base_adapter"):

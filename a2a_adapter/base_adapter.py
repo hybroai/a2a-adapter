@@ -726,13 +726,20 @@ class BaseA2AAdapter(ABC):
 
     async def _run_subprocess(
         self,
-        context_key: str,
+        context_key: str | None,
         task_id: str,
         *,
         user_input: str,
         allow_retry: bool = True,
     ) -> str:
-        """Template: spawn CLI subprocess with full lifecycle management."""
+        """Template: spawn CLI subprocess with full lifecycle management.
+
+        ``context_key=None`` is a context-free (one-off) run: no saved
+        session is looked up for it and the session it returns is not
+        stored, so it cannot evict a named conversation at the session
+        cap. The caller keeps any transient identity (for the per-context
+        lock and the task-id fallback) separate from this key.
+        """
         # 1. Cancel check
         if task_id in self._cancelled_tasks:
             self._cancelled_tasks.discard(task_id)
@@ -841,27 +848,39 @@ class BaseA2AAdapter(ABC):
 
         return result.text
 
-    async def _retry_without_resume(self, context_key: str, task_id: str, user_input: str) -> str:
+    async def _retry_without_resume(
+        self, context_key: str | None, task_id: str, user_input: str
+    ) -> str:
         self._forget_stale_session(context_key)
         return await self._run_subprocess(
             context_key, task_id, user_input=user_input, allow_retry=False
         )
 
-    def _forget_stale_session(self, context_key: str) -> None:
-        """Drop the stored session for ``context_key`` (memory and disk)."""
+    def _forget_stale_session(self, context_key: str | None) -> None:
+        """Drop the stored session for ``context_key`` (memory and disk).
+
+        A context-free run (``None``) stored nothing, so there is nothing
+        to forget and the store file is left untouched.
+        """
+        if context_key is None:
+            return
         logger.warning("Stale session for context %s, retrying once without resume", context_key)
         self._sessions.pop(context_key, None)
         self._save_sessions()
 
     async def _run_subprocess_streaming(
         self,
-        context_key: str,
+        context_key: str | None,
         task_id: str,
         *,
         user_input: str,
         allow_retry: bool = True,
     ) -> AsyncIterator[str]:
-        """Template: stream CLI subprocess output line by line."""
+        """Template: stream CLI subprocess output line by line.
+
+        ``context_key=None`` is context-free, as in :meth:`_run_subprocess`:
+        no saved session is resumed and the returned session is not stored.
+        """
         # 1. Cancel check
         if task_id in self._cancelled_tasks:
             self._cancelled_tasks.discard(task_id)
@@ -1097,14 +1116,23 @@ class BaseA2AAdapter(ABC):
         """Build subprocess environment: os.environ (minus server secrets) + self.env_vars."""
         return _child_env(self.env_vars)
 
-    def _touch_session(self, context_key: str) -> None:
+    def _touch_session(self, context_key: str | None) -> None:
         """Mark a saved session as the most recently used."""
+        if context_key is None:
+            return
         session_id = self._sessions.pop(context_key, None)
         if session_id is not None:
             self._sessions[context_key] = session_id
 
-    def _remember_session(self, context_key: str, session_id: str) -> None:
-        """Save a session as the newest one, dropping the oldest over the cap."""
+    def _remember_session(self, context_key: str | None, session_id: str) -> None:
+        """Save a session as the newest one, dropping the oldest over the cap.
+
+        ``context_key=None`` (a context-free run) stores nothing: no
+        in-memory entry, no disk write, and no eviction of a named
+        conversation.
+        """
+        if context_key is None:
+            return
         self._sessions.pop(context_key, None)
         self._sessions[context_key] = session_id
         while len(self._sessions) > self._MAX_SESSIONS:
@@ -1186,11 +1214,17 @@ class BaseA2AAdapter(ABC):
 
     # ──── Hooks (subclasses override) ────
 
-    def _build_command(self, message: str, context_key: str) -> CommandResult:
-        """Build CLI command. CLI adapters MUST override."""
+    def _build_command(self, message: str, context_key: str | None) -> CommandResult:
+        """Build CLI command. CLI adapters MUST override.
+
+        ``context_key`` is the caller's context_id, or ``None`` for a
+        context-free run, which must not resume any saved session (a
+        ``self._sessions.get(context_key)`` lookup already yields ``None``
+        then).
+        """
         raise NotImplementedError("CLI adapters must implement _build_command")
 
-    def _parse_invoke_output(self, stdout_text: str, context_key: str) -> ParseResult:
+    def _parse_invoke_output(self, stdout_text: str, context_key: str | None) -> ParseResult:
         """Parse subprocess stdout. CLI adapters MUST override."""
         raise NotImplementedError("CLI adapters must implement _parse_invoke_output")
 

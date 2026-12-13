@@ -123,11 +123,14 @@ class CodexAdapter(BaseA2AAdapter):
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
         context = kwargs.get("context")
-        key = context_id if context_id is not None else uuid.uuid4().hex
-        task_id = context.task_id if context else key
-        lock = self._get_context_lock(key)
-        async with lock:
-            return await self._run_subprocess(key, task_id, user_input=user_input)
+        # As in ClaudeCodeAdapter: the transient key serves only the lock
+        # and the task-id fallback; context_id=None resumes nothing and
+        # stores nothing, while an explicit context_id (even "_default")
+        # does both.
+        transient_key = context_id if context_id is not None else uuid.uuid4().hex
+        task_id = context.task_id if context else transient_key
+        async with self._get_context_lock(transient_key):
+            return await self._run_subprocess(context_id, task_id, user_input=user_input)
 
     def supports_streaming(self) -> bool:
         return False
@@ -145,7 +148,7 @@ class CodexAdapter(BaseA2AAdapter):
 
     # ──── Hooks ────
 
-    def _build_command(self, message: str, context_key: str) -> CommandResult:
+    def _build_command(self, message: str, context_key: str | None) -> CommandResult:
         cmd = [self.codex_path, "exec", *self.cli_args]
         thread_id = self._sessions.get(context_key)
         if thread_id:
@@ -161,7 +164,7 @@ class CodexAdapter(BaseA2AAdapter):
         cmd.append("-")
         return CommandResult(args=cmd, used_resume=bool(thread_id), stdin=message)
 
-    def _parse_invoke_output(self, stdout_text: str, context_key: str) -> ParseResult:
+    def _parse_invoke_output(self, stdout_text: str, context_key: str | None) -> ParseResult:
         thread_id: str | None = None
         text_parts: list[str] = []
 

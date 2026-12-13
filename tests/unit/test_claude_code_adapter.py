@@ -1461,28 +1461,127 @@ class TestSessionPersistence:
         cmd = second._build_command("again", "ctx-1")
         assert cmd.args[cmd.args.index("--resume") + 1] == "sess-persisted"
 
+    @staticmethod
+    def _seed_store(tmp_path):
+        seeded = {"ctx-1": "sess-named", "_default": "sess-legacy"}
+        store = tmp_path / "sessions.json"
+        store.write_text(json.dumps(seeded))
+        return store, seeded
+
     @pytest.mark.asyncio
-    async def test_session_keys_are_context_ids(self, adapter, mock_proc):
-        """Sessions are keyed by context_id; context_id=None starts a fresh
-        session without sharing a persistent _default key. Explicit
-        context_id="_default" still resumes its own history."""
-        stdout = "\n".join(
-            [
-                json.dumps(_assistant_event("ok")),
-                json.dumps(_result_event("metadata", "sess-1")),
+    async def test_context_free_invoke_neither_resumes_nor_persists(
+        self, tmp_path, mock_proc, monkeypatch
+    ):
+        """Two context-free invokes (and one after a restart) pass no
+        --resume, write nothing to the store, and cannot evict the named
+        sessions even at a cap of 2. Explicit named and "_default"
+        contexts still resume their stored sessions."""
+        monkeypatch.setattr(ClaudeCodeAdapter, "_MAX_SESSIONS", 2)
+        store, seeded = self._seed_store(tmp_path)
+
+        def stdout_for(session_id):
+            return (
+                json.dumps(_assistant_event("ok"))
+                + "\n"
+                + json.dumps(_result_event("metadata", session_id))
+            ).encode()
+
+        mock_proc.communicate = AsyncMock(
+            side_effect=[
+                (stdout_for("sess-transient-1"), b""),
+                (stdout_for("sess-transient-2"), b""),
+                (stdout_for("sess-transient-3"), b""),
+                (stdout_for("sess-named"), b""),
+                (stdout_for("sess-legacy"), b""),
             ]
         )
-        mock_proc.communicate = AsyncMock(return_value=(stdout.encode(), b""))
-        with patch(
-            "a2a_adapter.base_adapter.create_subprocess_exec",
-            return_value=mock_proc,
-        ):
-            await adapter.invoke("a", context_id="ctx-1", context=_make_context("t1"))
+        spawn_target = "a2a_adapter.base_adapter.create_subprocess_exec"
+        adapter = ClaudeCodeAdapter(working_dir=str(tmp_path), session_store_path=str(store))
+        with patch(spawn_target, return_value=mock_proc) as spawn:
+            await adapter.invoke("a", context=_make_context("t1"))
             await adapter.invoke("b", context=_make_context("t2"))
-        assert "ctx-1" in adapter._sessions
-        assert len(adapter._sessions) == 2
-        second_key = [k for k in adapter._sessions.keys() if k != "ctx-1"][0]
-        assert second_key != "_default"
+            first_args = [call.args for call in spawn.call_args_list]
+            assert all("--resume" not in args for args in first_args)
+            assert adapter._sessions == seeded
+            assert json.loads(store.read_text()) == seeded
+
+            restarted = ClaudeCodeAdapter(working_dir=str(tmp_path), session_store_path=str(store))
+            assert restarted._sessions == seeded
+            await restarted.invoke("c", context=_make_context("t3"))
+            assert "--resume" not in spawn.call_args_list[2].args
+            assert restarted._sessions == seeded
+            assert json.loads(store.read_text()) == seeded
+
+            await restarted.invoke("again", context_id="ctx-1", context=_make_context("t4"))
+            await restarted.invoke("again", context_id="_default", context=_make_context("t5"))
+        named_args = spawn.call_args_list[3].args
+        assert named_args[named_args.index("--resume") + 1] == "sess-named"
+        default_args = spawn.call_args_list[4].args
+        assert default_args[default_args.index("--resume") + 1] == "sess-legacy"
+        assert restarted._sessions == seeded
+        assert json.loads(store.read_text()) == seeded
+
+    @pytest.mark.asyncio
+    async def test_context_free_stream_neither_resumes_nor_persists(self, tmp_path, monkeypatch):
+        """Streaming follows the same rule: context-free streams never
+        pass --resume and never persist, across a restart; named and
+        explicit "_default" streams still resume."""
+        monkeypatch.setattr(ClaudeCodeAdapter, "_MAX_SESSIONS", 2)
+        store, seeded = self._seed_store(tmp_path)
+
+        def stream_proc(session_id):
+            proc = AsyncMock()
+            proc.returncode = 0
+            proc.pid = 777
+            proc.stdout = AsyncLineIterator(
+                [
+                    _json_line(_assistant_event("ok")),
+                    _json_line(_result_event("metadata", session_id)),
+                ]
+            )
+            proc.stderr = AsyncChunkReader(b"")
+            proc.stdin = _stdin_stub()
+            proc.kill = MagicMock()
+            proc.wait = AsyncMock()
+            return proc
+
+        procs = [
+            stream_proc("sess-transient-1"),
+            stream_proc("sess-transient-2"),
+            stream_proc("sess-transient-3"),
+            stream_proc("sess-named"),
+            stream_proc("sess-legacy"),
+        ]
+        spawn_target = "a2a_adapter.base_adapter.create_subprocess_exec"
+        adapter = ClaudeCodeAdapter(working_dir=str(tmp_path), session_store_path=str(store))
+
+        async def collect(target, **kwargs):
+            return "".join([chunk async for chunk in target.stream("x", **kwargs)])
+
+        with patch(spawn_target, side_effect=procs) as spawn:
+            assert await collect(adapter, context=_make_context("t1")) == "ok"
+            assert await collect(adapter, context=_make_context("t2")) == "ok"
+            assert all("--resume" not in call.args for call in spawn.call_args_list)
+            assert adapter._sessions == seeded
+            assert json.loads(store.read_text()) == seeded
+
+            restarted = ClaudeCodeAdapter(working_dir=str(tmp_path), session_store_path=str(store))
+            assert restarted._sessions == seeded
+            assert await collect(restarted, context=_make_context("t3")) == "ok"
+            assert "--resume" not in spawn.call_args_list[2].args
+            assert restarted._sessions == seeded
+            assert json.loads(store.read_text()) == seeded
+
+            assert await collect(restarted, context_id="ctx-1", context=_make_context("t4")) == "ok"
+            assert (
+                await collect(restarted, context_id="_default", context=_make_context("t5")) == "ok"
+            )
+        named_args = spawn.call_args_list[3].args
+        assert named_args[named_args.index("--resume") + 1] == "sess-named"
+        default_args = spawn.call_args_list[4].args
+        assert default_args[default_args.index("--resume") + 1] == "sess-legacy"
+        assert restarted._sessions == seeded
+        assert json.loads(store.read_text()) == seeded
 
     def test_save_and_load_roundtrip(self, tmp_path):
         store = str(tmp_path / "sessions.json")

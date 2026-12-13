@@ -101,21 +101,26 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs) -> str:
         context = kwargs.get("context")
-        key = context_id if context_id is not None else uuid.uuid4().hex
-        task_id = context.task_id if context else key
-        lock = self._get_context_lock(key)
-        async with lock:
-            return await self._run_subprocess(key, task_id, user_input=user_input)
+        # A context-free call gets a transient identity for its lock and
+        # task-id fallback only; context_id=None itself is passed on, so
+        # the runtime neither resumes a saved session nor stores the one
+        # this run returns. An explicit context_id (even "_default")
+        # resumes and stores as before.
+        transient_key = context_id if context_id is not None else uuid.uuid4().hex
+        task_id = context.task_id if context else transient_key
+        async with self._get_context_lock(transient_key):
+            return await self._run_subprocess(context_id, task_id, user_input=user_input)
 
     async def stream(
         self, user_input: str, context_id: str | None = None, **kwargs
     ) -> AsyncIterator[str]:
         context = kwargs.get("context")
-        key = context_id if context_id is not None else uuid.uuid4().hex
-        task_id = context.task_id if context else key
-        lock = self._get_context_lock(key)
-        async with lock:
-            async for chunk in self._run_subprocess_streaming(key, task_id, user_input=user_input):
+        transient_key = context_id if context_id is not None else uuid.uuid4().hex
+        task_id = context.task_id if context else transient_key
+        async with self._get_context_lock(transient_key):
+            async for chunk in self._run_subprocess_streaming(
+                context_id, task_id, user_input=user_input
+            ):
                 yield chunk
 
     def get_metadata(self) -> AdapterMetadata:
@@ -131,7 +136,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
 
     # ──── Hooks ────
 
-    def _build_command(self, message: str, context_key: str) -> CommandResult:
+    def _build_command(self, message: str, context_key: str | None) -> CommandResult:
         cmd = [
             self.claude_path,
             *self.cli_args,
@@ -151,7 +156,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             cmd.extend(["--resume", session_id])
         return CommandResult(args=cmd, used_resume=bool(session_id), stdin=message)
 
-    def _parse_invoke_output(self, stdout_text: str, context_key: str) -> ParseResult:
+    def _parse_invoke_output(self, stdout_text: str, context_key: str | None) -> ParseResult:
         accumulated: list[str] = []
         session_id: str | None = None
 

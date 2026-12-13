@@ -134,6 +134,22 @@ fresh instead of resuming; the CLI's own transcript is untouched. Stores
 written by earlier versions have no usage order: an oversized one keeps the
 conversations first seen most recently.
 
+A call without a `context_id` (`context_id=None`, as in direct Python use
+`adapter.invoke(text)`) is one-off: the subprocess runtime is given
+`context_key=None`, so it resumes no saved session and stores none of the
+session the run returns — no store entry, no disk write, and no eviction of a
+named conversation at the cap. The adapter derives only a transient identity
+(for the per-context lock and the task-id fallback) from a fresh UUID; that
+identity is not the session key. Claude Code, Codex and Antigravity apply
+this in both `invoke` and `stream` (Codex has no `stream`); Antigravity's
+empty-output save goes through the same guarded `_remember_session(None, …)`,
+which is a no-op. Stores written before this change may contain a `_default`
+entry saved by context-free calls: it is loaded unchanged and is now honored
+only when a caller explicitly passes `context_id="_default"`, which resumes
+and updates that entry as any named context. Context-free calls simply ignore
+it; there is no migration or deletion, so history relied on through the old
+shared `_default` key stays reachable by passing `"_default"` explicitly.
+
 A resumed run whose session no longer exists is retried once without resume
 and the stored session is dropped. By default that is detected only when the
 run failed with no output at all; an adapter can override

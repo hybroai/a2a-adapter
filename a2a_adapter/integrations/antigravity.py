@@ -141,22 +141,28 @@ class AntigravityAdapter(BaseA2AAdapter):
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
         context = kwargs.get("context")
-        key = context_id if context_id is not None else uuid.uuid4().hex
-        task_id = context.task_id if context else key
-        async with self._get_context_lock(key):
-            return await self._run_subprocess(key, task_id, user_input=user_input)
+        # As in ClaudeCodeAdapter: the transient key serves only the lock
+        # and the task-id fallback; context_id=None resumes nothing and
+        # stores nothing (including the empty-output save in
+        # _parse_invoke_output, which goes through the guarded
+        # _remember_session), while an explicit context_id (even
+        # "_default") does both.
+        transient_key = context_id if context_id is not None else uuid.uuid4().hex
+        task_id = context.task_id if context else transient_key
+        async with self._get_context_lock(transient_key):
+            return await self._run_subprocess(context_id, task_id, user_input=user_input)
 
     async def stream(
         self, user_input: str, context_id: str | None = None, **kwargs: Any
     ) -> AsyncIterator[str]:
         context = kwargs.get("context")
-        key = context_id if context_id is not None else uuid.uuid4().hex
-        task_id = context.task_id if context else key
-        async with self._get_context_lock(key):
+        transient_key = context_id if context_id is not None else uuid.uuid4().hex
+        task_id = context.task_id if context else transient_key
+        async with self._get_context_lock(transient_key):
             run = _StreamRun()
             inner = cast(
                 AsyncGenerator[str, None],
-                self._run_subprocess_streaming(key, task_id, user_input=user_input),
+                self._run_subprocess_streaming(context_id, task_id, user_input=user_input),
             )
             try:
                 while True:
@@ -191,7 +197,7 @@ class AntigravityAdapter(BaseA2AAdapter):
 
     # ──── Hooks ────
 
-    def _build_command(self, message: str, context_key: str) -> CommandResult:
+    def _build_command(self, message: str, context_key: str | None) -> CommandResult:
         if len(message.encode("utf-8")) > _MAX_PROMPT_BYTES:
             raise ValueError(
                 f"Prompt too large for the Antigravity CLI: agy takes it as one command-line "
@@ -221,7 +227,7 @@ class AntigravityAdapter(BaseA2AAdapter):
             run.resumed_id = conversation_id
         return CommandResult(args=cmd, used_resume=bool(conversation_id))
 
-    def _parse_invoke_output(self, stdout_text: str, context_key: str) -> ParseResult:
+    def _parse_invoke_output(self, stdout_text: str, context_key: str | None) -> ParseResult:
         deltas: list[str] = []
         conversation_id: str | None = None
         result: dict[str, Any] | None = None
@@ -247,7 +253,9 @@ class AntigravityAdapter(BaseA2AAdapter):
         text = "".join(deltas) or str(result.get("response") or "")
         if not text.strip():
             # The turn ran (and may have changed files), so the next message
-            # resumes it; stream() stores it from the result line too.
+            # resumes it; stream() stores it from the result line too. For a
+            # context-free run context_key is None and _remember_session
+            # stores nothing.
             if conversation_id:
                 self._remember_session(context_key, conversation_id)
             raise RuntimeError("Antigravity returned no output")
@@ -292,7 +300,7 @@ class AntigravityAdapter(BaseA2AAdapter):
             return StreamEvent(text=text)
         return None
 
-    def _forget_stale_session(self, context_key: str) -> None:
+    def _forget_stale_session(self, context_key: str | None) -> None:
         # The base retries a resumed streamed run that failed without agent
         # text or stderr. If agy printed anything, the turn started and may
         # already have run tools (in auto mode, without asking): running it
