@@ -141,7 +141,9 @@ run failed with no output at all; an adapter can override
 own message (Claude Code and Codex do). A streaming run is never retried after
 output reached the client, and a Claude Code invoke is never retried once its
 transcript shows work started (assistant text or tool activity), even when a
-zero-exit `is_error` result carries the stale-session message.
+zero-exit `is_error` result carries the stale-session message. Both paths
+share one event-level predicate (`_event_shows_started_work`) for what
+counts as work started, so invoke and stream cannot drift apart.
 
 ### AdapterAgentExecutor (`executor.py`)
 

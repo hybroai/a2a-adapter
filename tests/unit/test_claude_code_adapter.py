@@ -113,59 +113,6 @@ def _error_event(message: str = "something broke") -> dict:
     }
 
 
-def _tool_use_event() -> dict:
-    return {
-        "type": "assistant",
-        "message": {
-            "content": [
-                {
-                    "type": "tool_use",
-                    "name": "Bash",
-                    "input": {"command": "rm x"},
-                }
-            ]
-        },
-    }
-
-
-def _tool_result_event() -> dict:
-    return {
-        "type": "user",
-        "message": {
-            "content": [{"type": "tool_result", "content": "removed x"}],
-        },
-    }
-
-
-def _tool_progress_event() -> dict:
-    return {
-        "type": "tool_progress",
-        "tool_use_id": "toolu_1-heartbeat-0",
-        "tool_name": "Bash",
-        "parent_tool_use_id": "toolu_1",
-        "elapsed_time_seconds": 30,
-        "heartbeat": True,
-        "session_id": "sess-abc",
-    }
-
-
-def _tool_use_summary_event() -> dict:
-    return {
-        "type": "tool_use_summary",
-        "summary": "ran Bash",
-        "preceding_tool_use_ids": ["toolu_1"],
-        "session_id": "sess-abc",
-    }
-
-
-def _system_init_event() -> dict:
-    return {
-        "type": "system",
-        "subtype": "init",
-        "session_id": "sess-abc",
-    }
-
-
 class AsyncLineIterator:
     """Simulates proc.stdout as an async readline()-capable stream."""
 

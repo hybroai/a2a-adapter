@@ -236,22 +236,13 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 else str(obj.get("error", "Unknown error"))
             )
             return StreamEvent(error=f"Claude Code error: {error_msg}")
-        # Evidence the turn started (and may already have run tools), even
-        # when it carries no text to yield. This does not assume ordering:
-        # tool_progress (a heartbeat while a tool is in flight) and
-        # tool_use_summary (a summary of preceding tool uses) are each
-        # independent evidence on their own, so either is enough even if the
-        # assistant tool_use that caused it is not visible to this parser.
-        # A system/init event is startup-only and deliberately does not
-        # count, so a genuinely stale resumed session that got no further
-        # than init can still be retried fresh.
-        if obj_type in ("assistant", "tool_progress", "tool_use_summary"):
+        # Evidence the turn started, even when it carries no text to yield.
+        # Uses the same predicate as the invoke stale-session check so both
+        # paths agree on what counts as work started (see
+        # _event_shows_started_work).
+        if self._event_shows_started_work(obj):
             run = _stream_run.get()
             if run is not None:
-                run.started = True
-        elif obj_type == "user":
-            run = _stream_run.get()
-            if run is not None and self._has_tool_result(obj):
                 run.started = True
         if obj_type == "assistant":
             chunks = self._extract_text(obj)
@@ -301,13 +292,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
 
     @classmethod
     def _transcript_shows_started_work(cls, stdout_text: str) -> bool:
-        """Whether stream-json output shows the turn got past startup.
-
-        Assistant events (text or tool_use), tool heartbeats/summaries and
-        tool results each prove the turn started and may have run tools. A
-        system/init event is startup-only and deliberately does not count,
-        so a genuinely stale resumed session can still be retried fresh.
-        """
+        """Whether stream-json output shows the turn got past startup."""
         for line in stdout_text.splitlines():
             try:
                 obj = json.loads(line)
@@ -315,12 +300,32 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 continue
             if not isinstance(obj, dict):
                 continue
-            obj_type = obj.get("type")
-            if obj_type in ("assistant", "tool_progress", "tool_use_summary"):
-                return True
-            if obj_type == "user" and cls._has_tool_result(obj):
+            if cls._event_shows_started_work(obj):
                 return True
         return False
+
+    @classmethod
+    def _event_shows_started_work(cls, obj: dict) -> bool:
+        """Whether one stream-json event proves the turn started work.
+
+        Assistant events (text or tool_use), tool heartbeats/summaries and
+        tool results each prove the turn started and may have run tools.
+        This does not assume ordering: tool_progress (a heartbeat while a
+        tool is in flight) and tool_use_summary (a summary of preceding
+        tool uses) are each independent evidence on their own, so either
+        is enough even if the assistant tool_use that caused it is not
+        visible. A system/init event is startup-only and deliberately
+        does not count, so a genuinely stale resumed session that got no
+        further than init can still be retried fresh.
+
+        Shared by stream() (via _handle_stream_line) and the invoke
+        stale-session check (via _transcript_shows_started_work) so the
+        two paths cannot drift apart on what blocks a retry.
+        """
+        obj_type = obj.get("type")
+        if obj_type in ("assistant", "tool_progress", "tool_use_summary"):
+            return True
+        return obj_type == "user" and cls._has_tool_result(obj)
 
     @staticmethod
     def _has_tool_result(obj: dict) -> bool:
@@ -374,19 +379,6 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         )
 
     # ──── Private ────
-
-    @staticmethod
-    def _has_tool_result(obj: dict) -> bool:
-        """Whether a user event carries a tool_result block (a tool ran)."""
-        message = obj.get("message", {})
-        if not isinstance(message, dict):
-            return False
-        content = message.get("content", [])
-        if not isinstance(content, list):
-            return False
-        return any(
-            isinstance(block, dict) and block.get("type") == "tool_result" for block in content
-        )
 
     @staticmethod
     def _extract_text(obj: dict) -> list[str]:
