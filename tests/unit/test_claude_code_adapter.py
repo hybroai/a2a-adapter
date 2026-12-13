@@ -53,6 +53,59 @@ def _result_event(result_text: str, session_id: str = "sess-abc") -> dict:
     }
 
 
+def _tool_use_event() -> dict:
+    return {
+        "type": "assistant",
+        "message": {
+            "content": [
+                {
+                    "type": "tool_use",
+                    "name": "Bash",
+                    "input": {"command": "rm x"},
+                }
+            ]
+        },
+    }
+
+
+def _tool_result_event() -> dict:
+    return {
+        "type": "user",
+        "message": {
+            "content": [{"type": "tool_result", "content": "removed x"}],
+        },
+    }
+
+
+def _tool_progress_event() -> dict:
+    return {
+        "type": "tool_progress",
+        "tool_use_id": "toolu_1-heartbeat-0",
+        "tool_name": "Bash",
+        "parent_tool_use_id": "toolu_1",
+        "elapsed_time_seconds": 30,
+        "heartbeat": True,
+        "session_id": "sess-abc",
+    }
+
+
+def _tool_use_summary_event() -> dict:
+    return {
+        "type": "tool_use_summary",
+        "summary": "ran Bash",
+        "preceding_tool_use_ids": ["toolu_1"],
+        "session_id": "sess-abc",
+    }
+
+
+def _system_init_event() -> dict:
+    return {
+        "type": "system",
+        "subtype": "init",
+        "session_id": "sess-abc",
+    }
+
+
 def _error_event(message: str = "something broke") -> dict:
     return {
         "type": "error",
@@ -1207,6 +1260,191 @@ class TestStaleSessionRetry:
 
         # Session should NOT have been cleared
         assert adapter._sessions.get("ctx-stderr-s") == "valid-session"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "events",
+        [
+            [_tool_use_event()],
+            [_tool_result_event()],
+            [_tool_use_event(), _tool_result_event()],
+            [_tool_progress_event()],
+            [_tool_use_summary_event()],
+        ],
+        ids=[
+            "tool_use_alone",
+            "tool_result_alone",
+            "tool_use_and_result",
+            "tool_progress_alone",
+            "tool_use_summary_alone",
+        ],
+    )
+    async def test_stream_no_retry_after_tool_activity(self, adapter, events):
+        """Each form of tool activity alone blocks a fresh replay of the turn.
+
+        Parameterized so each evidence kind is exercised on its own: the
+        tool_result case fails if _has_tool_result stops working, the
+        tool_progress/tool_use_summary cases fail if those types are not
+        treated as started even with no earlier assistant event.
+        """
+        adapter._sessions["ctx-tool"] = "valid-session"
+        calls = []
+
+        async def mock_create_subprocess(*args, **kwargs):
+            calls.append(args)
+            proc = AsyncMock()
+            proc.pid = len(calls)
+            proc.kill = MagicMock()
+            proc.wait = AsyncMock()
+            proc.stdin = _stdin_stub()
+            proc.stdout = AsyncLineIterator([_json_line(event) for event in events])
+            proc.stderr = AsyncChunkReader(b"")
+            proc.returncode = 1
+            return proc
+
+        with patch(
+            "a2a_adapter.base_adapter.create_subprocess_exec",
+            side_effect=mock_create_subprocess,
+        ):
+            with pytest.raises(RuntimeError, match="not retried"):
+                async for _ in adapter.stream(
+                    "do it",
+                    context_id="ctx-tool",
+                    context=_make_context("task-tool"),
+                ):
+                    pass
+
+        # The CLI ran once: no fresh --resume-less replay of a turn that did work.
+        assert len(calls) == 1
+        # The valid session is kept.
+        assert adapter._sessions.get("ctx-tool") == "valid-session"
+
+    @pytest.mark.asyncio
+    async def test_stream_system_init_alone_still_retries_stale_session(self, adapter):
+        """A startup-only system/init line does not block genuine stale recovery."""
+        adapter._sessions["ctx-init"] = "old-session"
+        calls = []
+
+        async def mock_create_subprocess(*args, **kwargs):
+            calls.append(args)
+            proc = AsyncMock()
+            proc.pid = len(calls)
+            proc.kill = MagicMock()
+            proc.wait = AsyncMock()
+            proc.stdin = _stdin_stub()
+            if len(calls) == 1:
+                # Resumed run got no further than the startup-only init line.
+                proc.stdout = AsyncLineIterator([_json_line(_system_init_event())])
+                proc.returncode = 1
+            else:
+                proc.stdout = AsyncLineIterator(
+                    [
+                        _json_line(_assistant_event("init retry ok")),
+                        _json_line(_result_event("metadata", "new-sess-init")),
+                    ]
+                )
+                proc.returncode = 0
+            proc.stderr = AsyncChunkReader(b"")
+            return proc
+
+        with patch(
+            "a2a_adapter.base_adapter.create_subprocess_exec",
+            side_effect=mock_create_subprocess,
+        ):
+            chunks = []
+            async for chunk in adapter.stream(
+                "retry stream",
+                context_id="ctx-init",
+                context=_make_context("task-init"),
+            ):
+                chunks.append(chunk)
+
+        assert "init retry ok" in chunks
+        assert len(calls) == 2
+        assert adapter._sessions.get("ctx-init") == "new-sess-init"
+
+    @pytest.mark.asyncio
+    async def test_stream_tool_activity_isolated_between_concurrent_contexts(self, adapter):
+        """Concurrent streams keep per-run started state separate.
+
+        The tool-activity context must fail without a replay while the
+        genuinely stale context (empty stdout/stderr) retries and succeeds.
+        Shared instance state would flip at least one of these outcomes.
+        """
+        adapter._sessions["ctx-tool-conc"] = "valid-session-tool"
+        adapter._sessions["ctx-stale-conc"] = "old-session-stale"
+        calls = []
+
+        class YieldingLineIterator(AsyncLineIterator):
+            async def readline(self) -> bytes:
+                await asyncio.sleep(0)
+                return await super().readline()
+
+        def resumed_id(args):
+            return args[args.index("--resume") + 1] if "--resume" in args else None
+
+        async def mock_create_subprocess(*args, **kwargs):
+            calls.append(args)
+            proc = AsyncMock()
+            proc.pid = len(calls)
+            proc.kill = MagicMock()
+            proc.wait = AsyncMock()
+            proc.stdin = _stdin_stub()
+            proc.stderr = AsyncChunkReader(b"")
+            resumed = resumed_id(args)
+            if resumed == "valid-session-tool":
+                proc.stdout = YieldingLineIterator(
+                    [_json_line(_tool_use_event()), _json_line(_tool_result_event())]
+                )
+                proc.returncode = 1
+            elif resumed == "old-session-stale":
+                proc.stdout = YieldingLineIterator([])
+                proc.returncode = 1
+            elif resumed is None:
+                proc.stdout = YieldingLineIterator(
+                    [
+                        _json_line(_assistant_event("stale retry ok")),
+                        _json_line(_result_event("metadata", "new-sess-conc")),
+                    ]
+                )
+                proc.returncode = 0
+            else:  # pragma: no cover - unexpected resume id in test dispatch
+                raise AssertionError(f"unexpected --resume spawn: {args}")
+            return proc
+
+        async def collect(prompt, context_id, task_id):
+            chunks = []
+            try:
+                async for chunk in adapter.stream(
+                    prompt,
+                    context_id=context_id,
+                    context=_make_context(task_id),
+                ):
+                    chunks.append(chunk)
+            except RuntimeError as exc:
+                return ("error", str(exc), chunks)
+            return ("ok", None, chunks)
+
+        with patch(
+            "a2a_adapter.base_adapter.create_subprocess_exec",
+            side_effect=mock_create_subprocess,
+        ):
+            tool_result, stale_result = await asyncio.gather(
+                collect("tool prompt", "ctx-tool-conc", "task-tool-conc"),
+                collect("stale prompt", "ctx-stale-conc", "task-stale-conc"),
+            )
+
+        # Tool context: failed turn, kept session, exactly one spawn.
+        assert tool_result[0] == "error"
+        assert "not retried" in tool_result[1]
+        assert adapter._sessions.get("ctx-tool-conc") == "valid-session-tool"
+        assert [resumed_id(args) for args in calls].count("valid-session-tool") == 1
+        # Stale context: retried fresh and succeeded with the new session.
+        assert stale_result[0] == "ok"
+        assert "stale retry ok" in stale_result[2]
+        assert adapter._sessions.get("ctx-stale-conc") == "new-sess-conc"
+        assert [resumed_id(args) for args in calls].count("old-session-stale") == 1
+        assert [resumed_id(args) for args in calls].count(None) == 1
 
     @pytest.mark.asyncio
     async def test_stream_stale_session_retries(self, adapter):
