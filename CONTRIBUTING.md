@@ -317,6 +317,40 @@ Related to #456
 - [ ] Tests added/updated
 ```
 
+#### Optional AI review
+
+For local review, use `/review` with a PR number or base ref, or follow
+[the review skill](.claude/skills/review/SKILL.md) in your editor. Review
+forks locally. Keep the numbered rules and their severities in `AGENTS.md`.
+
+The separate **AI Review** workflow is off until a maintainer configures
+both of these under **Settings → Secrets and variables → Actions**:
+
+- Secret `AI_REVIEW_OPENAI_API_KEY`: a dedicated, budget-limited OpenAI project key.
+- Variable `AI_REVIEW_MODEL`: an OpenAI model supporting the Responses API
+  with strict JSON Schema output. Remove the variable to disable automatic review.
+
+Enabling it sends Python patches under `a2a_adapter/` and `tests/` (including
+context and removed lines), the review policy, and whether `ARCHITECTURE.md`
+changed to OpenAI. Confirm that this is allowed for the repository. Drafts,
+forks, bot-authored PRs and non-default target branches are excluded.
+
+The reviewer paginates changed files and prior reviews. It prioritizes runtime
+code, then integrations, then tests. Large diffs use up to three requests of
+60,000 UTF-8 bytes of diff input each, with `store: false` and a shared limit
+of 3,000 output tokens. Input costs can increase for larger PRs. The workflow
+and any posted review flag partial coverage if GitHub omits a patch, the PR
+exceeds GitHub's 3,000-file limit, a single line cannot fit or the budget runs
+out. Review omitted changes locally.
+
+On open, new commits or ready-for-review, **Analyze** reads the diff through
+the GitHub API. **Comment** has PR write access but no model key. Both use
+only base-commit code; do not check out the PR head in this workflow. The
+comment job checks the revision and evidence before posting up to five inline
+suggestions. No qualifying finding means no new review. Reviews never approve,
+block or merge a PR. Keep this workflow out of required checks. It is separate
+from package publishing.
+
 #### PR Guidelines
 
 - ✅ **Keep changes focused** - One feature/fix per PR
@@ -355,8 +389,12 @@ pip install -e ".[all,dev]"
 ### 4. Run Tests
 
 ```bash
-# Run all tests
+# Unit and in-process integration tests
 pytest
+
+# Offline E2E on POSIX (no agent installation, model or API key)
+python -m tests.e2e.runtime
+python -m tests.e2e.runtime -k pi
 
 # Run with coverage
 pytest --cov=a2a_adapter --cov-report=html
@@ -367,6 +405,15 @@ pytest tests/unit/test_v02_core.py
 # Run with verbose output
 pytest -v
 ```
+
+Use `tests/e2e/contracts.py` to check public A2A behavior, not internal calls.
+For a CLI or HTTP integration, add a scenario to `tests/e2e/runtime.py` that
+runs against a local fake. For an in-process adapter, exercise the same
+contracts in `tests/integration/test_adapter_contracts.py`.
+
+Before a release, a maintainer can explicitly opt into the
+[manual compatibility checks](.claude/skills/verify-live/SKILL.md) for the
+affected upstream CLIs. They use real accounts and are never required in CI.
 
 ### 5. Code Formatting
 
@@ -410,7 +457,8 @@ a2a-adapter/
 ├── tests/                  # Test suite
 │   ├── unit/              # Unit tests
 │   │   └── test_cli.py    # CLI parsing and adapter construction
-│   └── integration/       # Integration tests
+│   ├── integration/       # In-process A2A tests
+│   └── e2e/               # Offline loopback servers and shared contracts
 ├── pyproject.toml         # Package configuration
 ├── README.md              # User documentation
 ├── ARCHITECTURE.md        # Technical documentation

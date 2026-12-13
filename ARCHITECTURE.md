@@ -321,7 +321,13 @@ a2a_adapter/
 - **Unit tests** (`tests/unit/test_*.py`) — existing v0.1 tests (still passing for backwards compat)
 - **CLI tests** (`tests/unit/test_cli.py`) — parsing, help, adapter construction,
   native argument placement, and managed-option rejection
-- **Integration tests** (`tests/integration/`) — full A2A request/response cycle
+- **Integration tests** (`tests/integration/`) — in-process ASGI requests, including
+  shared adapter contracts for Callable, LangChain, LangGraph, CrewAI and Hermes.
+- **Offline E2E** (`python -m tests.e2e.runtime`) — real loopback A2A servers
+  against fake CLIs, a local DeepSeek SDK double and local HTTP backends.
+  `tests/e2e/contracts.py` checks the same public A2A responses over both transports.
+- **Live compatibility** (`.claude/skills/verify-live/`) — manual checks against
+  installed CLIs, never part of pytest or CI.
 
 ## Migration Path
 

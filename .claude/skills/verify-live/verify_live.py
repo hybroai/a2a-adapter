@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import importlib.metadata
+import importlib.util
 import json
 import os
 import re
@@ -29,7 +31,8 @@ import tempfile
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -46,6 +49,8 @@ _SCRUBBED_ENV = (
     "A2A_AUTH_TOKEN",
     "A2A_CLAUDE_SKIP_PERMISSIONS",
     "A2A_CODEX_BYPASS_APPROVALS",
+    "A2A_ANTIGRAVITY_SKIP_PERMISSIONS",
+    "DSH_PERMISSION_MODE",
 )
 
 
@@ -63,14 +68,12 @@ class Profile:
     model_option: str | None = None
     # Native args that let the agent run the `sleep` used by cancel and timeout.
     tool_args: tuple[str, ...] = ()
-    # PiAdapter binds the server to the first context_id it sees.
+    # Pi and omp bind the server to the first context_id they see.
     single_context: bool = False
-    # Keeps one runtime process alive between turns (Pi RPC, dsh runtime).
+    # Keeps one runtime process alive between turns (Pi/omp RPC, dsh runtime).
     persistent: bool = False
     # cli.py rejects native args after "--" for dsh.
     native_args: bool = True
-    # default_state_dir() agent name of the adapter's session store.
-    state_agent: str | None = None
 
 
 PROFILES: dict[str, Profile] = {
@@ -80,10 +83,13 @@ PROFILES: dict[str, Profile] = {
         streaming=True,
         model_flag="--model",
         tool_args=("--allowedTools=Bash(sleep:*)",),
-        state_agent="claude-code",
     ),
-    "codex": Profile("codex", streaming=False, model_flag="--model", state_agent="codex"),
+    "codex": Profile("codex", streaming=False, model_flag="--model"),
+    "antigravity": Profile("agy", streaming=True, model_flag="--model"),
     "pi": Profile("pi", streaming=True, model_flag="--model", single_context=True, persistent=True),
+    "omp": Profile(
+        "omp", streaming=True, model_option="--model", single_context=True, persistent=True
+    ),
     "openclaw": Profile("openclaw", streaming=False),
     "dsh": Profile(
         "dsh",
@@ -91,7 +97,6 @@ PROFILES: dict[str, Profile] = {
         model_option="--model",
         persistent=True,
         native_args=False,
-        state_agent="deepseek-harness",
     ),
 }
 
@@ -214,16 +219,15 @@ def descendants(root: int, table: list[Proc] | None = None) -> list[Proc]:
 
 
 def marker_procs(marker: str) -> list[Proc]:
-    """Every process whose command line holds ``marker``, wherever it lives.
+    """Every actual sleep process with this duration, wherever it lives.
 
     Group- and parent-independent on purpose: a tool process that moved into
     its own session, or was reparented to init, is still found.
     """
-    me = os.getpid()
-    # "sleep <marker>" as whole words, so no unrelated argv that merely
-    # contains the digits is ever reported or killed.
-    pattern = re.compile(rf"(?:^|[\s'\"/])sleep\s+{re.escape(marker)}(?=$|[\s'\";])")
-    return [p for p in ps_table() if pattern.search(p.command) and p.pid != me]
+    # agy carries the prompt (including "sleep <marker>") in --print=...
+    # Matching inside argv would cancel before the tool even started.
+    pattern = re.compile(rf"(?:\S*/)?sleep\s+{re.escape(marker)}")
+    return [p for p in ps_table() if pattern.fullmatch(p.command.strip())]
 
 
 def kill_pids(pids: list[int]) -> None:
@@ -280,6 +284,7 @@ class Run:
         self.teardown_leftovers: list[str] = []
         self.results: list[Result] = []
         self.could_not_run = False
+        self.gaps: list[str] = []
 
     def context(self, name: str) -> str:
         if self.profile.single_context:
@@ -291,14 +296,26 @@ class Run:
         self.markers.append(marker)
         return marker
 
-    def server_args(self) -> list[str]:
-        """Options that keep sessions inside this run and stable across restarts."""
-        if self.adapter == "pi":
-            return ["--session-id", self.shared_context, "--session-dir", str(self.dir / "pi")]
+    def env(self) -> dict[str, str]:
+        """Keep the adapter's state and dsh sessions out of the owner's home."""
+        env = os.environ.copy()
+        for name in _SCRUBBED_ENV:
+            env.pop(name, None)
+        env["XDG_STATE_HOME"] = str(self.dir / "state")
+        if self.adapter == "dsh":
+            env["DSH_HOME"] = str(self.dir / "dsh")
+        return env
+
+    def server_args(self, label: str) -> list[str]:
+        """Only a restart should reopen a previous Pi/omp RPC session."""
+        if self.profile.single_context:
+            session = "main" if label == "restart" else label
+            options = ["--session-dir", str(self.dir / self.adapter / session)]
+            if self.adapter == "pi":
+                options += ["--session-id", self.shared_context]
+            return options
         if self.adapter == "openclaw":
             return ["--session-id", self.shared_context]
-        # dsh keeps its default home: with $DSH_HOME set, the owner's home (config
-        # and the run's sessions stay there); else a throwaway per-workspace dir.
         return []
 
     def model_args(self, model: str | None) -> tuple[list[str], list[str]]:
@@ -328,7 +345,7 @@ class Run:
             self,
             label,
             timeout=timeout or self.args.agent_timeout,
-            options=[*self.server_args(), *server_opts],
+            options=[*self.server_args(label), *server_opts],
             native=native_args,
         )
 
@@ -343,13 +360,6 @@ class Run:
                 self.could_not_run = True
         if self.args.keep:
             return
-        if self.profile.state_agent:
-            from a2a_adapter.base_adapter import default_state_dir
-
-            shutil.rmtree(
-                default_state_dir(self.profile.state_agent, str(self.workspace)),
-                ignore_errors=True,
-            )
         for child in self.dir.iterdir():
             if child != self.logs:
                 shutil.rmtree(child, ignore_errors=True)
@@ -405,12 +415,10 @@ class Server:
         if not port_is_free(self.port):
             # Never send live traffic to a server this run did not start.
             raise ServerError(f"port {self.port} is already in use; pick another or omit it")
-        env = os.environ.copy()
-        for name in _SCRUBBED_ENV:
-            env.pop(name, None)
+        env = self.run.env()
         env["PYTHONUNBUFFERED"] = "1"
         with self.log_path.open("w") as log:
-            log.write(f"$ {' '.join(self.command)}\n")
+            log.write(f"verify-live {self.run.adapter}: {self.label}\n")
         log = self.log_path.open("a")
         self.proc = subprocess.Popen(
             self.command,
@@ -794,13 +802,15 @@ async def check_cancel(run: Run, server: Server) -> Result:
     stream_end = None
     if stream_task is not None:
         try:
-            await asyncio.wait_for(stream_task, 30)
+            _, stream_error = await asyncio.wait_for(stream_task, 30)
         except (asyncio.TimeoutError, httpx.HTTPError) as exc:
             stream_end = f"stream did not close: {type(exc).__name__}"
         else:
             # Exactly one terminal status, as the last event, and it is CANCELED.
             terminal = [i for i, e in enumerate(events) if event_state(e) in TERMINAL]
-            if not terminal:
+            if stream_error:
+                stream_end = f"with JSON-RPC error {redact(str(stream_error))}"
+            elif not terminal:
                 stream_end = "without a terminal status"
             elif terminal != [len(events) - 1]:
                 stream_end = f"with terminal events at {terminal} of {len(events)}"
@@ -813,7 +823,11 @@ async def check_cancel(run: Run, server: Server) -> Result:
     evidence = f"cancel→{cancel_state}; GetTask→{got}" + (
         f"; stream ended {stream_end}" if stream_end else ""
     )
-    if got != "TASK_STATE_CANCELED" or (stream_end and stream_end != "TASK_STATE_CANCELED"):
+    if (
+        cancel_state != "TASK_STATE_CANCELED"
+        or got != "TASK_STATE_CANCELED"
+        or (stream_end and stream_end != "TASK_STATE_CANCELED")
+    ):
         return failed("cancel", "TASK_STATE_CANCELED", evidence, server.log_tail())
     if left:
         return failed(
@@ -859,7 +873,9 @@ async def check_timeout(run: Run) -> Result:
             f"{len(left)} left alive (killed by the driver)",
             redact("; ".join(p.describe() for p in left), 400),
         )
-    note = "" if ran else " (sleep had not started: cut off before the tool call)"
+    if not ran:
+        run.gaps.append("timeout tool cleanup unverified; increase --short-timeout")
+    note = "" if ran else " (sleep not seen; rerun with a larger --short-timeout)"
     return passed("timeout", f"failed after {took:.1f}s with a timeout message{note}")
 
 
@@ -936,7 +952,7 @@ async def check_session_live(run: Run, server: Server, word: str) -> Result:
     if first[0] != "TASK_STATE_COMPLETED" or is_empty(first[1]):
         return failed("session", "first turn completes with a reply", first[0], redact(first[1]))
     second = await session_turn(server, run, SESSION_QUESTION)
-    if word not in second[1].lower():
+    if second[0] != "TASK_STATE_COMPLETED" or word not in second[1].lower():
         return failed(
             "session", f"second turn recalls {word!r}", f"{second[0]}: {redact(second[1], 80)!r}"
         )
@@ -946,7 +962,7 @@ async def check_session_live(run: Run, server: Server, word: str) -> Result:
 async def check_session_restart(run: Run, word: str) -> Result:
     async with run.server("restart") as server:
         state, text = await session_turn(server, run, SESSION_QUESTION)
-    if word not in text.lower():
+    if state != "TASK_STATE_COMPLETED" or word not in text.lower():
         return failed(
             "session-restart",
             f"after restart the context still recalls {word!r}",
@@ -958,39 +974,87 @@ async def check_session_restart(run: Run, word: str) -> Result:
 # ──── Main ────
 
 
-def cli_version(executable: str, run_dir: Path | None = None) -> str:
-    env = os.environ.copy()
-    if run_dir is not None and not env.get("DSH_HOME", "").strip():
-        # The dsh runtime refuses to run without an explicit DSH_HOME.
-        env["DSH_HOME"] = str(run_dir / "dsh-version-home")
+def cli_version(run: Run) -> str:
     try:
         out = subprocess.run(
-            [executable, "--version"], capture_output=True, text=True, timeout=20, env=env
+            [run.executable, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=20,
+            cwd=run.workspace,
+            env=run.env(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"(unknown: {type(exc).__name__})"
-    lines = [line for line in (out.stdout + out.stderr).splitlines() if line.strip()]
-    return redact(lines[0], 80) if lines else "(no output)"
+    if out.returncode:
+        return f"(unknown: --version exited {out.returncode})"
+    for line in (out.stdout + "\n" + out.stderr).splitlines():
+        if re.search(r"\d+\.\d+", line):
+            return redact(line, 100)
+    return "(unknown: no version in --version output)"
 
 
 def table_cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ") or "-"
 
 
-def report(run: Run, version: str, results: list[Result]) -> int:
-    model = run.args.model or "CLI default (not reported over A2A)"
+def report(run: Run, version: str, results: list[Result], *, interrupted: bool = False) -> int:
+    model = redact(run.args.model) if run.args.model else "CLI default (not reported over A2A)"
+    versions = {"cli": version, "python": sys.version.split()[0]}
+    packages = ["a2a-adapter", "a2a-sdk"]
+    if run.adapter == "dsh":
+        packages.append("deepseek-harness-sdk")
+    for package in packages:
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            versions[package] = "(unknown: no package metadata)"
+
+    # Report failure evidence without copying raw command lines or the environment.
+    results = [
+        Result(**{k: redact(v, 400) for k, v in asdict(result).items()}) for result in results
+    ]
+    failures = [r for r in results if r.status == "FAIL"]
+    gaps = run.gaps.copy()
+    if any(v.startswith("(unknown:") for v in versions.values()):
+        gaps.append("record missing versions before release")
+    if interrupted:
+        gaps.append("interrupted")
+        status, release = 130, "INCOMPLETE"
+    elif run.could_not_run:
+        gaps.append("could not complete verification")
+        status, release = 2, "INCOMPLETE"
+    elif failures:
+        status, release = 1, "FAIL"
+    else:
+        status, release = 0, "INCOMPLETE" if gaps else "PASS"
+    path = run.logs / "report.json"
+    summary = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "adapter": run.adapter,
+        "versions": versions,
+        "model": model,
+        "release": release,
+        "gaps": gaps,
+        "exit_code": status,
+        "results": [asdict(r) for r in results],
+    }
+    path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"\nverify-live {run.adapter}")
     print(f"  cli      {run.executable}")
-    print(f"  version  {version}")
+    print("  versions " + ", ".join(f"{k}: {v}" for k, v in versions.items()))
     print(f"  model    {model}")
-    print(f"  logs     {run.logs}\n")
+    print(f"  logs     {run.logs}")
+    print(f"  report   {path}")
+    print(f"  release  {release}" + (f": {'; '.join(gaps)}" if gaps else "") + "\n")
     width = max(len(r.check) for r in results)
     for r in results:
         print(f"{r.status:<4}  {r.check:<{width}}  {r.detail}")
-    failures = [r for r in results if r.status == "FAIL"]
     print("\nFindings")
     if not failures:
-        print("  none: the real agent behaved as the adapter expects in every check that ran.")
+        print("  no failures in the checks that ran.")
     else:
         print("| flow | expected | observed | evidence |")
         print("|---|---|---|---|")
@@ -1003,13 +1067,13 @@ def report(run: Run, version: str, results: list[Result]) -> int:
             "\nRatchet: turn each row into a fake-agent mode or unit test that fails"
             " first, then fix (see SKILL.md)."
         )
-    if run.could_not_run:
-        return 2
-    return 1 if failures else 0
+    return status
 
 
 async def run_checks(run: Run, selected: set[str]) -> list[Result]:
     results = run.results  # kept on the run, so an interrupted run still reports
+    if set(CHECKS) - selected - {"card"}:
+        run.gaps.append("partial run; repeat without --only")
     word = f"lantern{secrets.randbelow(9000) + 1000}"
 
     async def guarded(name: str, check: Awaitable[Result | list[Result]]) -> None:
@@ -1103,6 +1167,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if os.environ.get("CI", "").lower() in {"true", "1", "yes"}:
+        print("verify-live: manual only; refusing to run in CI")
+        return 2
     if args.adapter in UNSUPPORTED:
         print(f"verify-live: {args.adapter} is not supported: {UNSUPPORTED[args.adapter]}")
         return 2
@@ -1113,33 +1180,40 @@ def main(argv: list[str] | None = None) -> int:
     if args.native and not profile.native_args:
         print(f"verify-live: {args.adapter} takes no native args after '--'")
         return 2
+    if args.model and not (profile.model_option or profile.model_flag):
+        print(f"verify-live: no confirmed --model option for {args.adapter}")
+        return 2
+    if any(arg.split("=", 1)[0] == "--model" for arg in args.native):
+        print("verify-live: supply --model before '--' so the error-model check can override it")
+        return 2
     selected = set(CHECKS)
-    if args.only:
+    if args.only is not None:
         selected = {name.strip() for name in args.only.split(",") if name.strip()}
+        if not selected:
+            print("verify-live: --only needs at least one check")
+            return 2
         unknown = selected - set(CHECKS)
         if unknown:
             print(f"verify-live: unknown checks {sorted(unknown)}; use {', '.join(CHECKS)}")
             return 2
+    if args.adapter == "dsh" and importlib.util.find_spec("deepseek_harness") is None:
+        print("verify-live: dsh needs the SDK: uv run --extra deepseek-harness ...")
+        return 2
     executable = shutil.which(args.executable or profile.binary)
     if executable is None:
         print(f"verify-live: SKIP all: {args.executable or profile.binary} is not installed")
         return 2
-    if args.adapter == "dsh":
-        import importlib.util
-
-        if importlib.util.find_spec("deepseek_harness") is None:
-            print("verify-live: dsh needs the SDK: uv run --extra deepseek-harness ...")
-            return 2
 
     # Ctrl+C, a hangup or a kill all unwind through the same teardown, even
     # when this process was started with SIGINT ignored.
     signal.signal(signal.SIGINT, signal.default_int_handler)
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, _interrupt)
-    run = Run(args, profile, executable)
-    version = cli_version(executable, run.dir if args.adapter == "dsh" else None)
-    print(f"verify-live {args.adapter}: {executable} ({version}); logs in {run.logs}")
+    run = Run(args, profile, os.path.abspath(executable))
+    version = "(unknown: interrupted)"
     try:
+        version = cli_version(run)
+        print(f"verify-live {args.adapter}: {run.executable} ({version}); logs in {run.logs}")
         results = asyncio.run(run_checks(run, selected))
     except KeyboardInterrupt:
         print("verify-live: interrupted; stopping servers")
@@ -1159,8 +1233,7 @@ def main(argv: list[str] | None = None) -> int:
         with contextlib.suppress(Exception):
             run.cleanup()
     results = [*results, shutdown_result(run)]
-    status = report(run, version, results)
-    return 130 if interrupted else status
+    return report(run, version, results, interrupted=interrupted)
 
 
 def _interrupt(signum: int, frame: object) -> None:

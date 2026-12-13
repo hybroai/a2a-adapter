@@ -19,10 +19,12 @@ Related to #(issue number)
 
 ## 🧪 Testing
 
-- [ ] Added tests for new functionality
-- [ ] All existing tests pass (`pytest`)
-- [ ] Tested manually with examples
-- [ ] Tested with different Python versions (if applicable)
+- [ ] Added tests for new behavior or a regression test for a bug fix
+- [ ] Ran `uv run pytest`
+- [ ] For runtime, CLI or HTTP adapter changes, ran `uv run python -m tests.e2e.runtime`
+      (POSIX, local fakes, no API keys)
+
+List any skipped checks and why, or describe additional manual testing:
 
 ## ✅ Checklist
 
@@ -31,8 +33,7 @@ Related to #(issue number)
 - [ ] I have commented my code, particularly in hard-to-understand areas
 - [ ] I have updated the documentation accordingly
 - [ ] My changes generate no new warnings
-- [ ] I have added tests that prove my fix is effective or that my feature works
-- [ ] New and existing unit tests pass locally with my changes
+- [ ] For runtime behavior changes, updated `ARCHITECTURE.md`
 - [ ] Any dependent changes have been merged and published
 
 ## 📸 Screenshots (if applicable)
