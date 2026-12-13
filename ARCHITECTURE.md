@@ -139,7 +139,9 @@ and the stored session is dropped. By default that is detected only when the
 run failed with no output at all; an adapter can override
 `_is_stale_session_error(stdout_text, stderr_text)` to recognise its CLI's
 own message (Claude Code and Codex do). A streaming run is never retried after
-output reached the client.
+output reached the client, and a Claude Code invoke is never retried once its
+transcript shows work started (assistant text or tool activity), even when a
+zero-exit `is_error` result carries the stale-session message.
 
 ### AdapterAgentExecutor (`executor.py`)
 

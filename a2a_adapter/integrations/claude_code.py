@@ -237,11 +237,53 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         return str(obj.get("result") or _RESULT_ERROR_FALLBACK)
 
     def _is_stale_session_error(self, stdout_text: str, stderr_text: str) -> bool:
+        # A transcript that shows work already started is never a stale
+        # session: retrying would run the turn (and any tools it ran) again.
+        # This covers invoke(), which (unlike streaming) has no yielded-output
+        # guard at the retry site in the base runtime.
+        if self._transcript_shows_started_work(stdout_text):
+            return False
         # Only the CLI's own error records and stderr: the rest of stdout is
         # the transcript, where model text or tool output may quote the phrase.
         errors = [*self._error_records(stdout_text), stderr_text]
         output = "\n".join(errors).lower()
         return any(pattern in output for pattern in _STALE_SESSION_PATTERNS)
+
+    @classmethod
+    def _transcript_shows_started_work(cls, stdout_text: str) -> bool:
+        """Whether stream-json output shows the turn got past startup.
+
+        Assistant events (text or tool_use), tool heartbeats/summaries and
+        tool results each prove the turn started and may have run tools. A
+        system/init event is startup-only and deliberately does not count,
+        so a genuinely stale resumed session can still be retried fresh.
+        """
+        for line in stdout_text.splitlines():
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            obj_type = obj.get("type")
+            if obj_type in ("assistant", "tool_progress", "tool_use_summary"):
+                return True
+            if obj_type == "user" and cls._has_tool_result(obj):
+                return True
+        return False
+
+    @staticmethod
+    def _has_tool_result(obj: dict) -> bool:
+        """Whether a user event carries a tool_result block (a tool ran)."""
+        message = obj.get("message", {})
+        if not isinstance(message, dict):
+            return False
+        content = message.get("content", [])
+        if not isinstance(content, list):
+            return False
+        return any(
+            isinstance(block, dict) and block.get("type") == "tool_result" for block in content
+        )
 
     @staticmethod
     def _error_records(stdout_text: str) -> list[str]:

@@ -60,6 +60,59 @@ def _error_event(message: str = "something broke") -> dict:
     }
 
 
+def _tool_use_event() -> dict:
+    return {
+        "type": "assistant",
+        "message": {
+            "content": [
+                {
+                    "type": "tool_use",
+                    "name": "Bash",
+                    "input": {"command": "rm x"},
+                }
+            ]
+        },
+    }
+
+
+def _tool_result_event() -> dict:
+    return {
+        "type": "user",
+        "message": {
+            "content": [{"type": "tool_result", "content": "removed x"}],
+        },
+    }
+
+
+def _tool_progress_event() -> dict:
+    return {
+        "type": "tool_progress",
+        "tool_use_id": "toolu_1-heartbeat-0",
+        "tool_name": "Bash",
+        "parent_tool_use_id": "toolu_1",
+        "elapsed_time_seconds": 30,
+        "heartbeat": True,
+        "session_id": "sess-abc",
+    }
+
+
+def _tool_use_summary_event() -> dict:
+    return {
+        "type": "tool_use_summary",
+        "summary": "ran Bash",
+        "preceding_tool_use_ids": ["toolu_1"],
+        "session_id": "sess-abc",
+    }
+
+
+def _system_init_event() -> dict:
+    return {
+        "type": "system",
+        "subtype": "init",
+        "session_id": "sess-abc",
+    }
+
+
 class AsyncLineIterator:
     """Simulates proc.stdout as an async readline()-capable stream."""
 
@@ -1505,6 +1558,134 @@ class TestStaleSessionRetry:
         )
         assert adapter._is_stale_session_error(line, "") is True
         assert adapter._is_stale_session_error("", "no conversation found with session id: x")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "work_event",
+        [
+            _assistant_event("Working on it"),
+            _tool_use_event(),
+            _tool_result_event(),
+            _tool_progress_event(),
+            _tool_use_summary_event(),
+        ],
+        ids=["assistant_text", "tool_use", "tool_result", "tool_progress", "tool_use_summary"],
+    )
+    async def test_invoke_no_retry_after_work_on_zero_exit_stale_result(self, adapter, work_event):
+        """A zero-exit is_error stale result after work started is not retried.
+
+        The transcript already shows the turn ran (assistant text or tool
+        activity), so a fresh run could repeat side effects. Invoke has no
+        yielded-output guard like streaming, so the stale hook itself must
+        rule the retry out: one spawn, the failure surfaces, session kept.
+        """
+        adapter._sessions["ctx-work"] = "old-session"
+        calls = []
+
+        async def mock_create_subprocess(*args, **kwargs):
+            calls.append(args)
+            proc = AsyncMock()
+            proc.pid = len(calls)
+            if len(calls) == 1:
+                stdout = "\n".join(
+                    [
+                        json.dumps(work_event),
+                        json.dumps(
+                            {
+                                "type": "result",
+                                "is_error": True,
+                                "result": "No conversation found with session ID: old-session",
+                            }
+                        ),
+                    ]
+                ).encode()
+                proc.communicate = AsyncMock(return_value=(stdout, b""))
+                proc.returncode = 0
+            else:
+                # Only reachable if the retry wrongly fires; it would succeed.
+                stdout = "\n".join(
+                    [
+                        json.dumps(_assistant_event("fresh start")),
+                        json.dumps(_result_event("metadata", "new-sess")),
+                    ]
+                ).encode()
+                proc.communicate = AsyncMock(return_value=(stdout, b""))
+                proc.returncode = 0
+            return proc
+
+        with patch(
+            "a2a_adapter.base_adapter.create_subprocess_exec",
+            side_effect=mock_create_subprocess,
+        ):
+            with pytest.raises(RuntimeError, match="No conversation found with session ID"):
+                await adapter.invoke(
+                    "hi", context_id="ctx-work", context=_make_context("task-work")
+                )
+
+        assert len(calls) == 1
+        assert "--resume" in calls[0]
+        assert adapter._sessions.get("ctx-work") == "old-session"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "prefix_events",
+        [[], [_system_init_event()]],
+        ids=["no_prefix", "system_init_only"],
+    )
+    async def test_invoke_retries_on_zero_exit_stale_result_before_any_work(
+        self, adapter, prefix_events
+    ):
+        """Control: a missing session before any work still retries once.
+
+        A startup-only system/init line is not work, so it must not block
+        the fresh retry either.
+        """
+        adapter._sessions["ctx-gone0"] = "old-session"
+        calls = []
+
+        async def mock_create_subprocess(*args, **kwargs):
+            calls.append(args)
+            proc = AsyncMock()
+            proc.pid = len(calls)
+            if len(calls) == 1:
+                stdout = "\n".join(
+                    [
+                        *[json.dumps(event) for event in prefix_events],
+                        json.dumps(
+                            {
+                                "type": "result",
+                                "is_error": True,
+                                "result": "No conversation found with session ID: old-session",
+                            }
+                        ),
+                    ]
+                ).encode()
+                proc.communicate = AsyncMock(return_value=(stdout, b""))
+                proc.returncode = 0
+            else:
+                stdout = "\n".join(
+                    [
+                        json.dumps(_assistant_event("fresh start")),
+                        json.dumps(_result_event("metadata", "new-sess")),
+                    ]
+                ).encode()
+                proc.communicate = AsyncMock(return_value=(stdout, b""))
+                proc.returncode = 0
+            return proc
+
+        with patch(
+            "a2a_adapter.base_adapter.create_subprocess_exec",
+            side_effect=mock_create_subprocess,
+        ):
+            result = await adapter.invoke(
+                "hi", context_id="ctx-gone0", context=_make_context("task-gone0")
+            )
+
+        assert result == "fresh start"
+        assert len(calls) == 2
+        assert "--resume" in calls[0]
+        assert "--resume" not in calls[1]
+        assert adapter._sessions.get("ctx-gone0") == "new-sess"
 
     @pytest.mark.asyncio
     async def test_unrelated_stderr_still_fails(self, adapter):
