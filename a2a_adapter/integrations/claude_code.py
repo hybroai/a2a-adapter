@@ -11,6 +11,8 @@ import logging
 import os
 import uuid
 from collections.abc import AsyncIterator, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 from ..base_adapter import (
     AdapterMetadata,
@@ -26,6 +28,19 @@ logger = logging.getLogger(__name__)
 # What Claude Code prints when --resume names an unknown session (found in
 # Claude Code 2.1.296). Lowercase; matched against stdout and stderr.
 _STALE_SESSION_PATTERNS = ("no conversation found with session id",)
+
+
+@dataclass
+class _StreamRun:
+    """What one streamed claude run has printed so far."""
+
+    started: bool = False
+
+
+# The stream() run whose step is executing. _handle_stream_line() only sees one
+# line and the adapter is shared by concurrent contexts, so per-run state lives
+# here rather than on the instance. stream() sets it around each step.
+_stream_run: ContextVar[_StreamRun | None] = ContextVar("claude_code_stream_run", default=None)
 
 
 class ClaudeCodeAdapter(BaseA2AAdapter):
@@ -117,11 +132,25 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         context = kwargs.get("context")
         transient_key = context_id if context_id is not None else uuid.uuid4().hex
         task_id = context.task_id if context else transient_key
-        async with self._get_context_lock(transient_key):
-            async for chunk in self._run_subprocess_streaming(
-                context_id, task_id, user_input=user_input
-            ):
-                yield chunk
+        lock = self._get_context_lock(transient_key)
+        async with lock:
+            run = _StreamRun()
+            inner = self._run_subprocess_streaming(context_id, task_id, user_input=user_input)
+            try:
+                while True:
+                    # Set around each step only: a consumer may run every step
+                    # in its own task (a copied context), and its own code
+                    # between chunks must not see this run's state.
+                    token = _stream_run.set(run)
+                    try:
+                        chunk = await inner.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    finally:
+                        _stream_run.reset(token)
+                    yield chunk
+            finally:
+                await inner.aclose()
 
     def get_metadata(self) -> AdapterMetadata:
         return AdapterMetadata(
@@ -154,6 +183,9 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         session_id = self._sessions.get(context_key)
         if session_id:
             cmd.extend(["--resume", session_id])
+        run = _stream_run.get()
+        if run is not None:  # a new attempt (the base's stale retry builds a second one)
+            run.started = False
         return CommandResult(args=cmd, used_resume=bool(session_id), stdin=message)
 
     def _parse_invoke_output(self, stdout_text: str, context_key: str | None) -> ParseResult:
@@ -203,6 +235,23 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 else str(obj.get("error", "Unknown error"))
             )
             return StreamEvent(error=f"Claude Code error: {error_msg}")
+        # Evidence the turn started (and may already have run tools), even
+        # when it carries no text to yield. This does not assume ordering:
+        # tool_progress (a heartbeat while a tool is in flight) and
+        # tool_use_summary (a summary of preceding tool uses) are each
+        # independent evidence on their own, so either is enough even if the
+        # assistant tool_use that caused it is not visible to this parser.
+        # A system/init event is startup-only and deliberately does not
+        # count, so a genuinely stale resumed session that got no further
+        # than init can still be retried fresh.
+        if obj_type in ("assistant", "tool_progress", "tool_use_summary"):
+            run = _stream_run.get()
+            if run is not None:
+                run.started = True
+        elif obj_type == "user":
+            run = _stream_run.get()
+            if run is not None and self._has_tool_result(obj):
+                run.started = True
         if obj_type == "assistant":
             chunks = self._extract_text(obj)
             if chunks:
@@ -251,6 +300,20 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 records.append(str(obj.get("result", "")))
         return records
 
+    def _forget_stale_session(self, context_key: str) -> None:
+        # The base retries a resumed streamed run that failed without agent
+        # text or stderr. If claude printed anything, the turn started and may
+        # already have run tools: running it again could repeat a side effect,
+        # so fail instead and keep the valid session. (invoke() only retries
+        # when stdout is empty.)
+        run = _stream_run.get()
+        if run is not None and run.started:
+            raise RuntimeError(
+                "Claude Code run exited with an error and no stderr after it had "
+                "started; not retried, since it may already have run tools"
+            )
+        super()._forget_stale_session(context_key)
+
     def _binary_not_found_message(self) -> str:
         return (
             f"Claude Code binary not found at '{self.claude_path}'. "
@@ -258,6 +321,19 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         )
 
     # ──── Private ────
+
+    @staticmethod
+    def _has_tool_result(obj: dict) -> bool:
+        """Whether a user event carries a tool_result block (a tool ran)."""
+        message = obj.get("message", {})
+        if not isinstance(message, dict):
+            return False
+        content = message.get("content", [])
+        if not isinstance(content, list):
+            return False
+        return any(
+            isinstance(block, dict) and block.get("type") == "tool_result" for block in content
+        )
 
     @staticmethod
     def _extract_text(obj: dict) -> list[str]:
