@@ -29,6 +29,9 @@ logger = logging.getLogger(__name__)
 # Claude Code 2.1.296). Lowercase; matched against stdout and stderr.
 _STALE_SESSION_PATTERNS = ("no conversation found with session id",)
 
+# Used when a result event says is_error but carries no message.
+_RESULT_ERROR_FALLBACK = "Claude Code reported an error result without a message"
+
 
 @dataclass
 class _StreamRun:
@@ -214,6 +217,9 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 if text:
                     accumulated.append(text)
             if obj_type == "result":
+                error = self._result_error(obj)
+                if error is not None:
+                    raise RuntimeError(f"Claude Code error: {error}")
                 session_id = obj.get("session_id") or None
 
         if not accumulated:
@@ -235,22 +241,13 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 else str(obj.get("error", "Unknown error"))
             )
             return StreamEvent(error=f"Claude Code error: {error_msg}")
-        # Evidence the turn started (and may already have run tools), even
-        # when it carries no text to yield. This does not assume ordering:
-        # tool_progress (a heartbeat while a tool is in flight) and
-        # tool_use_summary (a summary of preceding tool uses) are each
-        # independent evidence on their own, so either is enough even if the
-        # assistant tool_use that caused it is not visible to this parser.
-        # A system/init event is startup-only and deliberately does not
-        # count, so a genuinely stale resumed session that got no further
-        # than init can still be retried fresh.
-        if obj_type in ("assistant", "tool_progress", "tool_use_summary"):
+        # Evidence the turn started, even when it carries no text to yield.
+        # Uses the same predicate as the invoke stale-session check so both
+        # paths agree on what counts as work started (see
+        # _event_shows_started_work).
+        if self._event_shows_started_work(obj):
             run = _stream_run.get()
             if run is not None:
-                run.started = True
-        elif obj_type == "user":
-            run = _stream_run.get()
-            if run is not None and self._has_tool_result(obj):
                 run.started = True
         if obj_type == "assistant":
             chunks = self._extract_text(obj)
@@ -258,8 +255,9 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 return StreamEvent(text="".join(chunks), new_message=True)
             return None
         if obj_type == "result":
-            if obj.get("is_error") and obj.get("result"):
-                return StreamEvent(error=f"Claude Code error: {obj['result']}")
+            error = self._result_error(obj)
+            if error is not None:
+                return StreamEvent(error=f"Claude Code error: {error}")
             return StreamEvent(session_id=obj.get("session_id") or None)
         return None
 
@@ -270,17 +268,82 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             except json.JSONDecodeError:
                 continue
             if isinstance(obj, dict) and obj.get("type") == "result":
-                if obj.get("is_error") and obj.get("result"):
-                    return str(obj["result"])
-                return None
+                return self._result_error(obj)
         return None
 
+    @staticmethod
+    def _result_error(obj: dict) -> str | None:
+        """Error message of a ``result`` event, or None when it succeeded.
+
+        ``is_error`` alone decides: the CLI may omit the message, and text
+        delivered before the result must not turn a failed turn into success.
+        """
+        if not obj.get("is_error"):
+            return None
+        return str(obj.get("result") or _RESULT_ERROR_FALLBACK)
+
     def _is_stale_session_error(self, stdout_text: str, stderr_text: str) -> bool:
+        # A transcript that shows work already started is never a stale
+        # session: retrying would run the turn (and any tools it ran) again.
+        # This covers invoke(), which (unlike streaming) has no yielded-output
+        # guard at the retry site in the base runtime.
+        if self._transcript_shows_started_work(stdout_text):
+            return False
         # Only the CLI's own error records and stderr: the rest of stdout is
         # the transcript, where model text or tool output may quote the phrase.
         errors = [*self._error_records(stdout_text), stderr_text]
         output = "\n".join(errors).lower()
         return any(pattern in output for pattern in _STALE_SESSION_PATTERNS)
+
+    @classmethod
+    def _transcript_shows_started_work(cls, stdout_text: str) -> bool:
+        """Whether stream-json output shows the turn got past startup."""
+        for line in stdout_text.splitlines():
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if cls._event_shows_started_work(obj):
+                return True
+        return False
+
+    @classmethod
+    def _event_shows_started_work(cls, obj: dict) -> bool:
+        """Whether one stream-json event proves the turn started work.
+
+        Assistant events (text or tool_use), tool heartbeats/summaries and
+        tool results each prove the turn started and may have run tools.
+        This does not assume ordering: tool_progress (a heartbeat while a
+        tool is in flight) and tool_use_summary (a summary of preceding
+        tool uses) are each independent evidence on their own, so either
+        is enough even if the assistant tool_use that caused it is not
+        visible. A system/init event is startup-only and deliberately
+        does not count, so a genuinely stale resumed session that got no
+        further than init can still be retried fresh.
+
+        Shared by stream() (via _handle_stream_line) and the invoke
+        stale-session check (via _transcript_shows_started_work) so the
+        two paths cannot drift apart on what blocks a retry.
+        """
+        obj_type = obj.get("type")
+        if obj_type in ("assistant", "tool_progress", "tool_use_summary"):
+            return True
+        return obj_type == "user" and cls._has_tool_result(obj)
+
+    @staticmethod
+    def _has_tool_result(obj: dict) -> bool:
+        """Whether a user event carries a tool_result block (a tool ran)."""
+        message = obj.get("message", {})
+        if not isinstance(message, dict):
+            return False
+        content = message.get("content", [])
+        if not isinstance(content, list):
+            return False
+        return any(
+            isinstance(block, dict) and block.get("type") == "tool_result" for block in content
+        )
 
     @staticmethod
     def _error_records(stdout_text: str) -> list[str]:
@@ -321,19 +384,6 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         )
 
     # ──── Private ────
-
-    @staticmethod
-    def _has_tool_result(obj: dict) -> bool:
-        """Whether a user event carries a tool_result block (a tool ran)."""
-        message = obj.get("message", {})
-        if not isinstance(message, dict):
-            return False
-        content = message.get("content", [])
-        if not isinstance(content, list):
-            return False
-        return any(
-            isinstance(block, dict) and block.get("type") == "tool_result" for block in content
-        )
 
     @staticmethod
     def _extract_text(obj: dict) -> list[str]:
