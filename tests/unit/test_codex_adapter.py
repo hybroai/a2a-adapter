@@ -1155,6 +1155,60 @@ class TestStaleSessionRetry:
 
 
 class TestSessionPersistence:
+    @pytest.mark.asyncio
+    async def test_context_free_invoke_neither_resumes_nor_persists(
+        self, tmp_path, mock_proc, monkeypatch
+    ):
+        """Two context-free invokes (and one after a restart) never pass
+        ``resume``, write nothing to the store, and cannot evict the named
+        sessions even at a cap of 2. Explicit named and "_default"
+        contexts still resume their stored threads."""
+        monkeypatch.setattr(CodexAdapter, "_MAX_SESSIONS", 2)
+        seeded = {"ctx-1": "thread-named", "_default": "thread-legacy"}
+        store = tmp_path / "sessions.json"
+        store.write_text(json.dumps(seeded))
+
+        def stdout_for(thread_id):
+            return (
+                json.dumps(_thread_started_event(thread_id))
+                + "\n"
+                + json.dumps(_item_completed_event("ok"))
+            ).encode()
+
+        mock_proc.communicate = AsyncMock(
+            side_effect=[
+                (stdout_for("thread-transient-1"), b""),
+                (stdout_for("thread-transient-2"), b""),
+                (stdout_for("thread-transient-3"), b""),
+                (stdout_for("thread-named"), b""),
+                (stdout_for("thread-legacy"), b""),
+            ]
+        )
+        spawn_target = "a2a_adapter.base_adapter.create_subprocess_exec"
+        adapter = CodexAdapter(working_dir=str(tmp_path), session_store_path=str(store))
+        with patch(spawn_target, return_value=mock_proc) as spawn:
+            await adapter.invoke("a", context=_make_context("t1"))
+            await adapter.invoke("b", context=_make_context("t2"))
+            assert all("resume" not in call.args for call in spawn.call_args_list)
+            assert adapter._sessions == seeded
+            assert json.loads(store.read_text()) == seeded
+
+            restarted = CodexAdapter(working_dir=str(tmp_path), session_store_path=str(store))
+            assert restarted._sessions == seeded
+            await restarted.invoke("c", context=_make_context("t3"))
+            assert "resume" not in spawn.call_args_list[2].args
+            assert restarted._sessions == seeded
+            assert json.loads(store.read_text()) == seeded
+
+            await restarted.invoke("again", context_id="ctx-1", context=_make_context("t4"))
+            await restarted.invoke("again", context_id="_default", context=_make_context("t5"))
+        named_args = spawn.call_args_list[3].args
+        assert named_args[named_args.index("resume") + 1] == "thread-named"
+        default_args = spawn.call_args_list[4].args
+        assert default_args[default_args.index("resume") + 1] == "thread-legacy"
+        assert restarted._sessions == seeded
+        assert json.loads(store.read_text()) == seeded
+
     def test_save_and_load_roundtrip(self, tmp_path):
         store = str(tmp_path / "sessions.json")
         a1 = CodexAdapter(

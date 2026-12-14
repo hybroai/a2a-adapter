@@ -790,6 +790,129 @@ class TestResumeAndLifecycle:
 
 
 class TestSessionsAndMetadata:
+    @staticmethod
+    def _seed_store(tmp_path):
+        seeded = {"ctx-1": CONV, "_default": "legacy-conv"}
+        store = tmp_path / "sessions.json"
+        store.write_text(json.dumps(seeded))
+        return store, seeded
+
+    @staticmethod
+    def _invoke_events(conversation_id):
+        return _stdout(
+            _init(conversation_id),
+            _delta("ok", conversation_id=conversation_id),
+            _result("ok", conversation_id=conversation_id),
+        )
+
+    @pytest.mark.asyncio
+    async def test_context_free_invoke_neither_resumes_nor_persists(self, tmp_path, monkeypatch):
+        """Two context-free invokes (and one after a restart) never pass
+        --conversation, write nothing to the store, and cannot evict the
+        named conversations even at a cap of 2. Explicit named and
+        "_default" contexts still resume."""
+        monkeypatch.setattr(AntigravityAdapter, "_MAX_SESSIONS", 2)
+        store, seeded = self._seed_store(tmp_path)
+        procs = [
+            _invoke_proc(self._invoke_events("transient-1")),
+            _invoke_proc(self._invoke_events("transient-2")),
+            _invoke_proc(self._invoke_events("transient-3")),
+            _invoke_proc(self._invoke_events(CONV)),
+            _invoke_proc(self._invoke_events("legacy-conv")),
+        ]
+        adapter = AntigravityAdapter(working_dir=str(tmp_path), session_store_path=str(store))
+        with patch("a2a_adapter.base_adapter.create_subprocess_exec", side_effect=procs) as spawn:
+            await adapter.invoke("a", context=_make_context("t1"))
+            await adapter.invoke("b", context=_make_context("t2"))
+            assert all("--conversation" not in call.args for call in spawn.call_args_list)
+            assert adapter._sessions == seeded
+            assert json.loads(store.read_text()) == seeded
+
+            restarted = AntigravityAdapter(working_dir=str(tmp_path), session_store_path=str(store))
+            assert restarted._sessions == seeded
+            await restarted.invoke("c", context=_make_context("t3"))
+            assert "--conversation" not in spawn.call_args_list[2].args
+            assert restarted._sessions == seeded
+            assert json.loads(store.read_text()) == seeded
+
+            await restarted.invoke("again", context_id="ctx-1", context=_make_context("t4"))
+            await restarted.invoke("again", context_id="_default", context=_make_context("t5"))
+        named_args = spawn.call_args_list[3].args
+        assert named_args[named_args.index("--conversation") + 1] == CONV
+        default_args = spawn.call_args_list[4].args
+        assert default_args[default_args.index("--conversation") + 1] == "legacy-conv"
+        assert restarted._sessions == seeded
+        assert json.loads(store.read_text()) == seeded
+
+    @pytest.mark.asyncio
+    async def test_context_free_stream_neither_resumes_nor_persists(self, tmp_path, monkeypatch):
+        """Streaming follows the same rule: context-free streams never
+        pass --conversation and never persist, across a restart; named
+        and explicit "_default" streams still resume."""
+        monkeypatch.setattr(AntigravityAdapter, "_MAX_SESSIONS", 2)
+        store, seeded = self._seed_store(tmp_path)
+
+        def stream_events(conversation_id):
+            return [
+                _init(conversation_id),
+                _delta("ok", conversation_id=conversation_id),
+                _result("ok", conversation_id=conversation_id),
+            ]
+
+        procs = [
+            _stream_proc(stream_events("transient-1")),
+            _stream_proc(stream_events("transient-2")),
+            _stream_proc(stream_events("transient-3")),
+            _stream_proc(stream_events(CONV)),
+            _stream_proc(stream_events("legacy-conv")),
+        ]
+        adapter = AntigravityAdapter(working_dir=str(tmp_path), session_store_path=str(store))
+
+        async def collect(target, **kwargs):
+            chunks = []
+            async for chunk in target.stream("x", **kwargs):
+                chunks.append(chunk)
+            return "".join(chunks)
+
+        with patch("a2a_adapter.base_adapter.create_subprocess_exec", side_effect=procs) as spawn:
+            assert await collect(adapter, context=_make_context("t1")) == "ok"
+            assert await collect(adapter, context=_make_context("t2")) == "ok"
+            assert all("--conversation" not in call.args for call in spawn.call_args_list)
+            assert adapter._sessions == seeded
+            assert json.loads(store.read_text()) == seeded
+
+            restarted = AntigravityAdapter(working_dir=str(tmp_path), session_store_path=str(store))
+            assert restarted._sessions == seeded
+            assert await collect(restarted, context=_make_context("t3")) == "ok"
+            assert "--conversation" not in spawn.call_args_list[2].args
+            assert restarted._sessions == seeded
+            assert json.loads(store.read_text()) == seeded
+
+            await collect(restarted, context_id="ctx-1", context=_make_context("t4"))
+            await collect(restarted, context_id="_default", context=_make_context("t5"))
+        named_args = spawn.call_args_list[3].args
+        assert named_args[named_args.index("--conversation") + 1] == CONV
+        default_args = spawn.call_args_list[4].args
+        assert default_args[default_args.index("--conversation") + 1] == "legacy-conv"
+        assert restarted._sessions == seeded
+        assert json.loads(store.read_text()) == seeded
+
+    @pytest.mark.asyncio
+    async def test_context_free_empty_output_does_not_save(self, tmp_path):
+        """Antigravity's adapter-specific empty-output save (a turn that ran
+        but returned no text) also stores nothing for a context-free call,
+        while the named mapping on disk is untouched."""
+        store, seeded = self._seed_store(tmp_path)
+        adapter = AntigravityAdapter(working_dir=str(tmp_path), session_store_path=str(store))
+        proc = _invoke_proc(
+            _stdout(_init("transient-empty"), _result("", conversation_id="transient-empty"))
+        )
+        with patch("a2a_adapter.base_adapter.create_subprocess_exec", return_value=proc):
+            with pytest.raises(RuntimeError, match="no output"):
+                await adapter.invoke("q", context=_make_context("t1"))
+        assert adapter._sessions == seeded
+        assert json.loads(store.read_text()) == seeded
+
     @pytest.mark.asyncio
     async def test_conversation_survives_restart(self, tmp_path):
         store = str(tmp_path / "sessions.json")
