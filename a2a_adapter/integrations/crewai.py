@@ -66,6 +66,9 @@ _TEMPLATE_FIELDS = (
     ("agents", ("role", "goal", "backstory")),
 )
 
+# CrewAI 1.x unified memory into ``Crew.memory``/``Agent.memory``; older
+# versions exposed one field per store. Check every name so a crew built for
+# either layout is recognised.
 _MEMORY_FIELDS = (
     "memory",
     "short_term_memory",
@@ -78,11 +81,11 @@ _MEMORY_FIELDS = (
 def _needs_shared_crew(crew: Any) -> bool:
     """Whether a copy of ``crew`` would not behave like the original.
 
-    Crew-level knowledge would be re-embedded by every copy, memory would be
-    rebuilt (and its embedder called) or deep-copied and then lost with the
-    copy, a per-copy RPM controller would no longer enforce the limit across
-    requests, ``copy()`` drops an agent's ``mcps`` and ``apps``, and an agent's
-    ``from_repository`` would be fetched again by every copy.
+    Crew-level knowledge would be re-embedded by every copy, crew or agent
+    memory would be rebuilt (and its embedder called) or deep-copied and then
+    lost with the copy, a per-copy RPM controller would no longer enforce the
+    limit across requests, ``copy()`` drops an agent's ``mcps`` and ``apps``,
+    and an agent's ``from_repository`` would be fetched again by every copy.
     """
     if not callable(getattr(crew, "copy", None)):
         return True
@@ -94,7 +97,7 @@ def _needs_shared_crew(crew: Any) -> bool:
     return any(
         getattr(agent, name, None)
         for agent in agents
-        for name in ("max_rpm", "mcps", "apps", "from_repository")
+        for name in ("max_rpm", "mcps", "apps", "from_repository", "memory")
     )
 
 
@@ -191,7 +194,7 @@ class CrewAIAdapter(BaseA2AAdapter):
 
     A crew that cannot be faithfully copied runs on the original, one request
     at a time, and a warning is logged once. That covers crews with no
-    ``copy()``, ``Crew`` subclasses, crew-level ``knowledge_sources`` or
+    ``copy()``, ``Crew`` subclasses, ``knowledge_sources``, crew or agent
     memory, ``max_rpm`` on the crew or an agent, agents with ``mcps``,
     ``apps`` or ``from_repository``, agents sharing a role, and tasks with identical text where one
     is used as context. A kickoff that times out on the original may keep
