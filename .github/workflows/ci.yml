@@ -54,7 +54,7 @@ jobs:
 
       # --locked fails if uv.lock is out of date with pyproject.toml.
       - name: Install dependencies
-        run: uv sync --locked --extra dev --extra all
+        run: uv sync --locked --extra dev --extra all --extra images
 
       - name: Run tests
         run: uv run pytest
@@ -77,6 +77,62 @@ jobs:
 
       - name: Verify offline adapter contracts
         run: uv run python -m tests.e2e.runtime
+
+      - name: Verify image input requires the optional decoder
+        run: |
+          uv run python - <<'PY'
+          from importlib.util import find_spec
+          from a2a_adapter import ClaudeCodeAdapter, DeepSeekHarnessAdapter
+
+          assert find_spec("PIL") is None, "Pillow installed with core dependencies"
+          for adapter, options in (
+              (ClaudeCodeAdapter, {}),
+              (DeepSeekHarnessAdapter, {"provider": "deepseek-official", "model": "deepseek-flash"}),
+          ):
+              try:
+                  adapter(working_dir=".", image_input=True, **options)
+              except ValueError as exc:
+                  assert "a2a-adapter[images]" in str(exc), exc
+              else:
+                  raise AssertionError(f"{adapter.__name__} enabled images without Pillow")
+          PY
+
+  images:
+    name: Image E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: '0.7.13'
+          python-version: '3.12'
+
+      - name: Install core and image dependencies
+        run: uv sync --locked --extra images
+
+      - name: Verify offline image contracts
+        run: uv run --extra images python -m tests.image_runtime
+
+  dsh-minimum:
+    name: DeepSeek Harness minimum SDK
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: '0.7.13'
+          python-version: '3.12'
+
+      - name: Verify rc2 session protocol over fake pipes
+        run: >-
+          uv run --isolated --extra dev --extra images --with 'deepseek-harness-sdk==0.2.1rc2'
+          python -m pytest tests/compat/dsh_minimum.py
 
   wheel:
     name: Wheel

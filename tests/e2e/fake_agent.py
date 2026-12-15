@@ -2,7 +2,7 @@
 
 Stands in for ``claude`` or ``codex``: the adapters launch it through
 ``a2a-adapter <agent> --executable <wrapper>``. The dialect follows argv:
-``exec ...`` is Codex (``codex exec --json [resume ID] -``), anything else is
+``exec ...`` is Codex (``codex exec [resume ID] --json -``), anything else is
 Claude Code (``claude -p --output-format stream-json [--resume ID]``). The
 prompt arrives on stdin, as with the real CLIs.
 
@@ -21,11 +21,17 @@ Every run records its PIDs (its own, plus its child's) in
 ``$FAKE_AGENT_STATE/pids/<tag>.json`` before it blocks, so the driver can
 check nothing outlives a cancel or timeout. Untagged runs use a unique tag.
 Sessions live in ``$FAKE_AGENT_STATE/sessions/<id>`` (the turn count),
-which is what a resumed run continues.
+which is what a resumed run continues. FAKE_CLAUDE_INPUT_LOG enables strict
+Claude stdin checks and records ordered digests, never the prompt or image.
+FAKE_CODEX_INPUT_LOG checks Codex argv and private files while they are live,
+recording only digests of the prompt, images and paths.
 """
 
+import base64
+import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -95,9 +101,108 @@ class Dialect:
             self.emit({"type": "result", "is_error": False, "session_id": session})
 
 
+def _claude_prompt(argv: list[str], prompt: str, resume: str | None, log: Path) -> str:
+    """Claude Code 2.1.347, as pinned by claude-agent-sdk-python@33f3d43a.
+    https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode
+    """
+    if "--input-format" not in argv:
+        receipt = {"stdin": hashlib.sha256(prompt.encode()).hexdigest()}
+    else:
+        if (
+            argv.count("--input-format") != 1
+            or argv[argv.index("--input-format") + 1] != "stream-json"
+            or argv[argv.index("--output-format") + 1] != "stream-json"
+            or "-p" not in argv
+            or "--verbose" not in argv
+            or "--replay-user-messages" in argv
+            or not prompt.endswith("\n")
+            or prompt.count("\n") != 1
+        ):
+            raise ValueError("Expected a single stream-json frame")
+        frame = json.loads(prompt)
+        message = frame["message"]
+        if (
+            frame.get("type") != "user"
+            or frame.get("session_id") != "default"
+            or message.get("role") != "user"
+        ):
+            raise ValueError("Invalid Claude user envelope")
+        blocks, texts = [], []
+        for block in message["content"]:
+            if block["type"] == "text":
+                texts.append(block["text"])
+                blocks.append(["text", hashlib.sha256(block["text"].encode()).hexdigest()])
+            elif block["type"] == "image":
+                source = block["source"]
+                if source["type"] != "base64" or any(source["data"] in arg for arg in argv):
+                    raise ValueError("Expected inline image data only on stdin")
+                data = base64.b64decode(source["data"], validate=True)
+                blocks.append(["image", source["media_type"], hashlib.sha256(data).hexdigest()])
+            else:
+                raise ValueError("Unexpected Claude block")
+        receipt = {"blocks": blocks}
+        prompt = "\n".join(texts)
+    with log.open("a") as out:
+        out.write(json.dumps({"resume": resume, **receipt}) + "\n")
+    return prompt
+
+
+def _codex_prompt(argv: list[str], prompt: str, resume: str | None, log: Path) -> None:
+    """openai/codex@444f8ae65eac698eb4eb1e384a21a0551ceae9d8, codex-rs/exec/src/cli.rs."""
+    prefix = ["exec", "--model", "fixture-vision"]
+    if resume:
+        prefix.extend(["resume", resume])
+    prefix.append("--json")
+    if argv[: len(prefix)] != prefix or argv[-1] != "-":
+        raise ValueError("Expected Codex exec with JSON output and stdin prompt")
+    args = argv[len(prefix) : -1]
+    root = Path(os.environ["TMPDIR"])
+    paths = []
+    images = []
+    options = iter(args)
+    for flag, value in zip(options, options, strict=True):
+        path = Path(value)
+        if (
+            flag != "--image"
+            or "," in value
+            or not path.is_absolute()
+            or path.parent.parent != root
+            or (paths and path.parent != paths[0].parent)
+            or path in paths
+        ):
+            raise ValueError("Expected separate local image paths in one private directory")
+        directory = path.parent.lstat().st_mode
+        file = path.lstat().st_mode
+        if not stat.S_ISDIR(directory) or stat.S_IMODE(directory) != 0o700:
+            raise ValueError("Expected a private image directory")
+        if not stat.S_ISREG(file) or stat.S_IMODE(file) != 0o600:
+            raise ValueError("Expected a private image file")
+        paths.append(path)
+        fmt = path.suffix[1:]
+        mime = "image/jpeg" if fmt == "jpg" else f"image/{fmt}"
+        data = path.read_bytes()
+        images.append(["image", mime, hashlib.sha256(data).hexdigest()])
+        if "mode:crash" in prompt:
+            print(path, base64.b64encode(data).decode("ascii"), file=sys.stderr)
+    receipt = {
+        "resume": resume,
+        "stdin": hashlib.sha256(prompt.encode()).hexdigest(),
+        "images": images,
+        "paths": hashlib.sha256("\0".join(args).encode()).hexdigest(),
+    }
+    with log.open("a") as out:
+        out.write(json.dumps(receipt) + "\n")
+
+
 def main() -> int:
-    dialect = Dialect(sys.argv[1:])
-    mode, tag, text = parse_prompt(sys.stdin.read())
+    argv = sys.argv[1:]
+    dialect = Dialect(argv)
+    prompt = sys.stdin.read()
+    if log := os.getenv("FAKE_CLAUDE_INPUT_LOG"):
+        prompt = _claude_prompt(argv, prompt, dialect.resume, Path(log))
+    elif log := os.getenv("FAKE_CODEX_INPUT_LOG"):
+        _codex_prompt(argv, prompt, dialect.resume, Path(log))
+    mode, tag, text = parse_prompt(prompt)
 
     if dialect.resume:
         session = dialect.resume
@@ -126,7 +231,9 @@ def main() -> int:
     dialect.start(session)
     if mode == "reply":
         auth_env = "present" if "A2A_AUTH_TOKEN" in os.environ else "absent"
-        dialect.say(f"echo={text} session={session} turn={turn} auth_env={auth_env}")
+        # Do not echo the image fixture even if a regression sends JSON as plain text.
+        echo = "received" if log else text
+        dialect.say(f"echo={echo} session={session} turn={turn} auth_env={auth_env}")
     elif mode == "slow":
         for i in range(1, 6):
             dialect.say(f"chunk {i}")

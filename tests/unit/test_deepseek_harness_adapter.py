@@ -6,6 +6,7 @@ placed in ``sys.modules``. Its ``Session.run`` blocks in a worker thread on a
 """
 
 import asyncio
+import base64
 import gc
 import hashlib
 import json
@@ -15,14 +16,16 @@ import re
 import sys
 import threading
 import types
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from a2a.types import Message, Part
 
 from a2a_adapter.base_adapter import default_state_dir
-from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError
+from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 from a2a_adapter.integrations.deepseek_harness import DeepSeekHarnessAdapter
 from a2a_adapter.loader import load_adapter
 from a2a_adapter.server import to_a2a
@@ -180,7 +183,7 @@ class FakeSdk:
         self.harnesses: list[FakeHarness] = []
         self.gates: list[threading.Event] = []
         self.persisted: set[str] = set()
-        self.run_calls: list[tuple[str, str]] = []
+        self.run_calls: list[tuple[str, str | list[dict[str, str]]]] = []
         self.run_error: BaseException | None = None
         self.final_response = "hello world"
         self.finish_reason: str | None = "completed"
@@ -230,6 +233,222 @@ async def _wait_started(sdk: FakeSdk) -> None:
             break
         await asyncio.sleep(0.01)
     assert await asyncio.to_thread(sdk.harness.started.wait, 5)
+
+
+def _image_context(task_id="img", color="red"):
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", (2, 2), color).save(buffer, "PNG")
+    return SimpleNamespace(
+        task_id=task_id,
+        message=Message(parts=[Part(raw=buffer.getvalue(), media_type="image/png")]),
+    )
+
+
+_VISION = dict(provider="deepseek-official", model="deepseek-flash", image_input=True)
+
+
+@pytest.fixture
+async def vision(tmp_path, sdk):
+    async with DeepSeekHarnessAdapter(
+        str(tmp_path), dsh_home=str(tmp_path / "home"), **_VISION
+    ) as instance:
+        yield instance
+
+
+@pytest.mark.asyncio
+class TestImageTurns:
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"model": None},
+            {"provider": "other"},
+            {"model": "deepseek-v4-pro"},
+            {"model": "deepseek-v4-flash"},
+            {"profile": "headless"},
+            {"patches": ("custom.yml",)},
+        ],
+    )
+    async def test_unsupported_route_not_advertised(self, tmp_path, sdk, override):
+        with pytest.raises(ValueError, match="deepseek-flash"):
+            DeepSeekHarnessAdapter(str(tmp_path), **(_VISION | override))
+        assert not sdk.harnesses
+
+    async def test_loader_and_resumed_order(self, tmp_path, sdk):
+        config = dict(
+            adapter="deepseek-harness",
+            working_dir=str(tmp_path),
+            dsh_home=str(tmp_path / "home"),
+            profile="sdk-minimal",
+            image_mime_types=["image/png"],
+            **_VISION,
+        )
+        async with load_adapter(config) as instance:
+            assert instance.get_metadata().input_modes == ["text", "image/png"]
+            a = _image_context()
+            b = _image_context(color="blue")
+            first, second = a.message.parts[0], b.message.parts[0]
+            a.message = Message(parts=[Part(text="A"), first, Part(text="B"), second])
+            sdk.persisted.add("a2a-x")
+            assert await instance.invoke("ignored", "x", context=a) == "hello world"
+            assert sdk.harness.resume_calls == ["a2a-x"]
+            assert not sdk.harness.start_calls
+            assert sdk.run_calls == [
+                (
+                    "a2a-x",
+                    [
+                        {"type": "text", "text": "A"},
+                        {
+                            "type": "image",
+                            "mimeType": "image/png",
+                            "data": base64.b64encode(first.raw).decode(),
+                        },
+                        {"type": "text", "text": "B"},
+                        {
+                            "type": "image",
+                            "mimeType": "image/png",
+                            "data": base64.b64encode(second.raw).decode(),
+                        },
+                    ],
+                )
+            ]
+            sdk.harness.die()
+            assert [x async for x in instance.stream("", "x", context=b)] == ["hello world"]
+            assert len(sdk.harnesses) == 2
+            assert sdk.run_calls[1] == ("a2a-x", [sdk.run_calls[0][1][-1]])
+            await instance.invoke("next", "x")
+            assert sdk.run_calls[2:] == [("a2a-x", "next")]
+
+    async def test_disabled_or_invalid_never_starts(self, vision, adapter, sdk):
+        ctx = _image_context()
+        with pytest.raises(UserFacingError, match="not enabled"):
+            await adapter.invoke("ignored", context=ctx)
+        for bad in (Part(url="https://example.invalid"), Part(raw=b"x", media_type="image/png")):
+            ctx = _image_context()
+            ctx.message.parts.append(bad)
+            with pytest.raises(UserFacingError):
+                await anext(vision.stream("", context=ctx))
+        assert not sdk.harnesses
+
+    @pytest.mark.parametrize("finish", ["error", "max-tokens", None, "completed"])
+    async def test_incomplete_image_result_is_not_success(self, vision, sdk, finish, caplog):
+        sdk.final_response = "partial" if finish != "completed" else " "
+        sdk.finish_reason = finish
+        sdk.events = [{"type": "turn/end", "data": {"reason": {"error": {"message": "secret!"}}}}]
+        with pytest.raises(UserFacingError) as exc:
+            await vision.invoke("", context=_image_context())
+        sdk.notifications = [_assistant("partial")]
+        stream = vision.stream("", context=_image_context())
+        assert await anext(stream) == "partial"
+        with pytest.raises(UserFacingError):
+            await anext(stream)
+        assert "secret!" not in caplog.text + str(exc.value)
+        assert len(sdk.run_calls) == 2
+
+    async def test_accepted_error_not_replayed_or_logged(self, vision, sdk, caplog):
+        ctx = _image_context()
+        sentinel = base64.b64encode(ctx.message.parts[0].raw).decode()
+        sdk.run_error = FakeJsonRpcError(
+            -32603, "SDK image prompt requires an attachment store" + sentinel
+        )
+        with pytest.raises(UserFacingError, match="attachment store") as failure:
+            await vision.invoke("", "x", context=ctx)
+        assert len(sdk.run_calls) == 1
+        sdk.run_error = FakeTransportClosedError("stderr tail: " + sentinel)
+        with pytest.raises(RuntimeError) as later:
+            await vision.invoke("next", "x")
+        assert sentinel not in caplog.text + str(failure.value) + str(later.value)
+        assert len(sdk.run_calls) == 2
+
+    async def test_queued_cancel_and_timeout_do_not_kill_active_turn(self, vision, sdk):
+        gate = threading.Event()
+        sdk.gates = [gate]
+        first = asyncio.create_task(vision.invoke("", "a", context=_image_context("a")))
+        try:
+            await _wait_started(sdk)
+            ctx = _image_context("b", "blue")
+            queued = asyncio.create_task(vision.invoke("", "b", context=ctx))
+            await asyncio.sleep(0)
+            await vision.cancel(context=ctx)
+            with pytest.raises(CancelledByAdapterError):
+                await asyncio.wait_for(queued, 2)
+            vision.timeout = 0.05
+            with pytest.raises(AgentTimeoutError):
+                await vision.invoke("", "b", context=_image_context("c"))
+            assert not sdk.harness.closed
+            assert len(sdk.run_calls) == 1
+        finally:
+            gate.set()
+            assert await first == "hello world"
+        assert not vision._image_turns
+        assert not vision._cancelled_tasks
+
+    @pytest.mark.parametrize("stop", ["cancel", "close", "aclose", "timeout"])
+    async def test_paused_stream_stops_worker(self, vision, sdk, stop):
+        sdk.gates = [threading.Event()]
+        sdk.notifications = [_assistant("first"), _assistant("late")]
+        sdk.notify_before_gate = 1
+        if stop == "timeout":
+            vision.timeout = 0.3
+        ctx = _image_context()
+        stream = vision.stream("", "active", context=ctx)
+        async with asyncio.timeout(5):
+            assert await anext(stream) == "first"
+            if stop == "close":
+                await vision.close()
+                with pytest.raises(RuntimeError, match="closed"):
+                    await anext(stream)
+            elif stop == "cancel":
+                await vision.cancel(context=ctx)
+                with pytest.raises(CancelledByAdapterError):
+                    await anext(stream)
+            elif stop == "timeout":
+                assert await asyncio.to_thread(sdk.harness.gate.wait, 2)
+                with pytest.raises(AgentTimeoutError):
+                    await anext(stream)
+            await stream.aclose()
+            assert sdk.harness.closed
+            assert len(sdk.run_calls) == 1
+            if stop != "close":
+                assert await vision.invoke("next", "active") == "hello world"
+
+    async def test_cancel_during_decode_prevents_send(self, vision, sdk, monkeypatch):
+        started, release = threading.Event(), threading.Event()
+        prepare = vision._image_prompt
+
+        def blocked(context):
+            started.set()
+            assert release.wait(5)
+            return prepare(context)
+
+        monkeypatch.setattr(vision, "_image_prompt", blocked)
+        ctx = _image_context()
+        running = asyncio.create_task(vision.invoke("", context=ctx))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            asyncio.get_running_loop().call_soon(release.set)
+            await vision.cancel(context=ctx)
+        finally:
+            release.set()
+        with pytest.raises(CancelledByAdapterError):
+            await running
+        assert not sdk.harnesses
+
+    async def test_cancel_during_image_resume_cannot_submit_prompt(self, vision, sdk):
+        harness = await vision._ensure_harness()
+        harness.launch_gate = threading.Event()
+        ctx = _image_context()
+        running = asyncio.create_task(vision.invoke("", "x", context=ctx))
+        try:
+            assert await asyncio.to_thread(harness.launch_entered.wait, 2)
+            await asyncio.wait_for(vision.cancel(context=ctx), 2)
+        finally:
+            harness.launch_gate.set()
+        with pytest.raises(CancelledByAdapterError):
+            await running
+        await vision.close()
+        assert not harness.running and not sdk.run_calls
 
 
 class TestSessionKey:

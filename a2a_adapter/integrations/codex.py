@@ -6,13 +6,23 @@ subprocess infrastructure. Only implements CLI-specific hooks:
 command building and output parsing.
 """
 
+import asyncio
 import json
 import logging
 import os
+import tempfile
 import uuid
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import ExitStack, aclosing
+from typing import Any, TypeVar
 
+from .._image_input import (
+    ImageInputPolicy,
+    await_image_worker,
+    extract_image_input,
+    has_attachments,
+    message_text_for_images,
+)
 from ..base_adapter import (
     AdapterMetadata,
     BaseA2AAdapter,
@@ -20,6 +30,10 @@ from ..base_adapter import (
     ParseResult,
     default_state_dir,
 )
+from ..exceptions import CancelledByAdapterError, UserFacingError
+
+_T = TypeVar("_T")
+_SUFFIX = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +48,36 @@ _STALE_SESSION_PATTERNS = (
 )
 
 
+async def _finish_io(operation: Callable[[], _T]) -> _T:
+    """A worker may still be writing when its caller is cancelled."""
+    return await await_image_worker(asyncio.create_task(asyncio.to_thread(operation)))
+
+
+def _missing_thread(stdout: str, stderr: str, thread_id: str) -> bool:
+    """Require only explicit missing-thread errors, never a partial transcript."""
+    expected = {prefix + thread_id.lower() for prefix in _STALE_SESSION_PATTERNS}
+    messages = [stderr] if stderr else []
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(event, dict):
+            return False
+        if event.get("type") == "turn.failed":
+            event = event.get("error")
+        elif event.get("type") != "error":
+            return False
+        if not isinstance(event, dict) or not isinstance(event.get("message"), str):
+            return False
+        messages.append(event["message"])
+    return bool(messages) and all(
+        message.strip().lower().removeprefix("error: ") in expected for message in messages
+    )
+
+
 class CodexAdapter(BaseA2AAdapter):
     """Adapter for the OpenAI Codex CLI.
 
@@ -41,6 +85,8 @@ class CodexAdapter(BaseA2AAdapter):
     subcommand and is not limited by the OS command-line length.
 
     Args:
+        image_input: Enable local inline images with a vision-capable model.
+        image_mime_types: Optional subset of supported static image formats.
         bypass_approvals: Enable ``--dangerously-bypass-approvals-and-sandbox``.
             Disables all approval prompts and sandboxing. When ``None``
             (default), falls back to ``A2A_CODEX_BYPASS_APPROVALS`` env var
@@ -74,11 +120,26 @@ class CodexAdapter(BaseA2AAdapter):
         icon_url: str | None = None,
         bypass_approvals: bool | None = None,
         skip_git_check: bool | None = None,
+        *,
+        image_input: bool = False,
+        image_mime_types: Sequence[str] | None = None,
     ) -> None:
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
         if "--" in (cli_args or []):
             raise ValueError("cli_args must not contain '--'")
+        self._image_policy = ImageInputPolicy(image_input, image_mime_types)
+        if image_input:
+            for arg in cli_args or ():
+                if (
+                    arg.partition("=")[0] in ("--image", "--remote", "--remote-auth-token-env")
+                    or arg.startswith("-i")
+                    or arg in ("review", "resume", "fork")
+                ):
+                    raise ValueError(
+                        "Codex image input manages local image paths and requires local exec."
+                    )
+            self._image_io = asyncio.Lock()
         super().__init__(
             working_dir=working_dir,
             timeout=timeout,
@@ -129,8 +190,83 @@ class CodexAdapter(BaseA2AAdapter):
         # does both.
         transient_key = context_id if context_id is not None else uuid.uuid4().hex
         task_id = context.task_id if context else transient_key
+        if has_attachments(context):
+            if not self._image_policy.enabled:
+                raise UserFacingError("Attachment input is not enabled.")
+            text = message_text_for_images(context, user_input)
+            if not text.strip():
+                raise UserFacingError("Codex requires a text prompt alongside images.")
+            owned = self._owned_stream(
+                task_id,
+                lambda deadline: self._image_turn(
+                    context, text, context_id, transient_key, task_id, deadline
+                ),
+            )
+            async with aclosing(owned):
+                return await anext(owned)
         async with self._get_context_lock(transient_key):
             return await self._run_subprocess(context_id, task_id, user_input=user_input)
+
+    def _stage_images(self, context: Any, files: ExitStack) -> list[str]:
+        message = extract_image_input(context, self._image_policy)
+        assert message is not None
+        root = os.path.abspath(
+            files.enter_context(tempfile.TemporaryDirectory(prefix="a2a-codex-"))
+        )
+        # Clap splits image arguments on commas, including in parent directories.
+        if "," in root:
+            raise UserFacingError("Codex requires a temporary directory without commas.")
+        paths = []
+        for part in message.parts:
+            if isinstance(part, str):
+                continue
+            path = os.path.join(root, f"{len(paths)}.{_SUFFIX[part.media_type]}")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(part.data)
+            paths.append(path)
+        return paths
+
+    async def _image_turn(
+        self,
+        context: Any,
+        text: str,
+        context_id: str | None,
+        transient_key: str,
+        task_id: str,
+        deadline: float,
+    ) -> AsyncGenerator[str, None]:
+        # Keep the context locked through cleanup, but allow other contexts to run.
+        async with self._get_context_lock(transient_key):
+            files = ExitStack()
+            try:
+                try:
+                    async with self._image_io:
+                        paths = await _finish_io(lambda: self._stage_images(context, files))
+                    thread_id = self._sessions.get(context_id) if context_id is not None else None
+
+                    def build() -> CommandResult:
+                        command = self._build_command(text, context_id)
+                        command.args[-1:-1] = [arg for path in paths for arg in ("--image", path)]
+                        return command
+
+                    answer = await self._run_subprocess(
+                        context_id,
+                        task_id,
+                        user_input=text,
+                        build_command=build,
+                        retry_if=lambda out, err: thread_id is not None
+                        and _missing_thread(out, err, thread_id),
+                        deadline=deadline,
+                    )
+                finally:
+                    await _finish_io(files.close)
+            except (CancelledByAdapterError, UserFacingError):
+                raise
+            except Exception:
+                # Even a filesystem exception or CLI diagnostic can quote a private path.
+                raise UserFacingError("Codex could not process the image request.") from None
+        yield answer
 
     def supports_streaming(self) -> bool:
         return False
@@ -139,6 +275,7 @@ class CodexAdapter(BaseA2AAdapter):
         return AdapterMetadata(
             name=self._name or "Codex",
             description=self._description or "OpenAI Codex coding agent",
+            input_modes=["text", *self._image_policy.mime_types],
             streaming=False,
             skills=self._skills,
             provider=self._provider,
@@ -150,7 +287,7 @@ class CodexAdapter(BaseA2AAdapter):
 
     def _build_command(self, message: str, context_key: str | None) -> CommandResult:
         cmd = [self.codex_path, "exec", *self.cli_args]
-        thread_id = self._sessions.get(context_key)
+        thread_id = self._sessions.get(context_key) if context_key is not None else None
         if thread_id:
             cmd.extend(["resume", thread_id])
         cmd.append("--json")
@@ -209,8 +346,8 @@ class CodexAdapter(BaseA2AAdapter):
                 error = event.get("error")
                 if isinstance(error, dict) and error.get("message"):
                     error_msg = str(error["message"])
-            elif event.get("type") == "error" and event.get("message") and error_msg is None:
-                error_msg = str(event["message"])
+            elif event.get("type") == "error" and error_msg is None:
+                error_msg = str(event.get("message") or "Codex reported an error")
         return self._unwrap_api_error(error_msg) if error_msg else None
 
     def _is_stale_session_error(self, stdout_text: str, stderr_text: str) -> bool:

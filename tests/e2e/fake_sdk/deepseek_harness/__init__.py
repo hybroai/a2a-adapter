@@ -1,5 +1,9 @@
 """Synchronous SDK boundary, imported only by the dsh E2E server."""
 
+import base64
+import hashlib
+import json
+import os
 import threading
 from types import SimpleNamespace
 
@@ -35,6 +39,31 @@ def _notification(session_id, text):
     )
 
 
+def _record_prompt(path, prompt, resumed):
+    """Check rc2 Session.run blocks independently; persist only MIME and digests."""
+    record = {"resume": resumed}
+    try:
+        if isinstance(prompt, str):
+            record["text"] = hashlib.sha256(prompt.encode()).hexdigest()
+            return
+        if not isinstance(prompt, list):
+            raise ValueError("expected a list of SDK blocks")
+        blocks = []
+        for block in prompt:
+            if block["type"] == "text" and block.keys() == {"type", "text"}:
+                blocks.append(["text", hashlib.sha256(block["text"].encode()).hexdigest()])
+            elif block["type"] == "image" and block.keys() == {"type", "mimeType", "data"}:
+                data = base64.b64decode(block["data"].encode("ascii"), validate=True)
+                blocks.append(["image", block["mimeType"], hashlib.sha256(data).hexdigest()])
+            else:
+                raise ValueError("unexpected SDK block")
+        record["blocks"] = blocks
+    finally:
+        # Even a malformed attempt must count when checking rejection or replay.
+        with open(path, "a", encoding="utf-8") as log:
+            print(json.dumps(record), file=log)
+
+
 class Session:
     def __init__(self, closed, session_id, *, resumed):
         self.closed = closed
@@ -44,6 +73,19 @@ class Session:
     def run(self, prompt, *, on_notification=None):
         if self.closed.is_set():
             raise RuntimeError("closed runtime")
+        if path := os.environ.get("FAKE_DSH_INPUT_LOG"):
+            _record_prompt(path, prompt, self.resumed)
+            if isinstance(prompt, list):
+                control = prompt[0].get("text")
+                if control == "fail":
+                    on_notification(_notification(self.id, "partial"))
+                    detail = "private-dsh-error: " + prompt[1]["data"]
+                    reason = {"error": {"code": "attachment", "message": detail}}
+                    event = {"type": "turn/end", "data": {"reason": reason}}
+                    return SimpleNamespace(
+                        final_response="partial", finish_reason="failed", events=[event]
+                    )
+                prompt = "hang" if control == "hang" else "stream"
         if prompt == "fail":
             reason = {"error": {"code": "provider", "message": "private failure"}}
             event = {"type": "turn/end", "data": {"reason": reason}}

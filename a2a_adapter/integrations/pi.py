@@ -14,6 +14,11 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import suppress
 from typing import Any
 
+from .._image_input import (
+    ImageInputPolicy,
+    RpcTurnGate,
+    model_supports_images,
+)
 from ..base_adapter import (
     AdapterMetadata,
     BaseA2AAdapter,
@@ -23,10 +28,11 @@ from ..base_adapter import (
     _kill_process_tree,
     _owns_group,
     _spawn_cli,
+    _spawn_owned,
     _wait_reaped,
     default_state_dir,
 )
-from ..exceptions import CancelledByAdapterError, UserFacingError
+from ..exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 
 
 logger = logging.getLogger(__name__)
@@ -35,6 +41,19 @@ _BLOCKING_EXTENSION_UI_METHODS = {"select", "confirm", "input", "editor"}
 
 
 _GROUP_POLL_INTERVAL = 0.5  # how often to check whether Pi's exited group is empty
+_IMAGE_STDOUT_LIMIT = 128 * 1024 * 1024
+_DEFAULT_IMAGE_INPUT_LIMIT = 64 * 1024 * 1024
+
+
+def _validate_pi_image_args(cli_args: Sequence[str]) -> None:
+    if not any(arg in {"--no-extensions", "-ne"} for arg in cli_args):
+        raise ValueError(
+            "Pi image_input requires --no-extensions in cli_args so extensions cannot "
+            "consume or replace image prompts."
+        )
+    for arg in cli_args:
+        if arg.split("=", 1)[0] in {"-e", "--extension"}:
+            raise ValueError("Pi image_input cannot be combined with extension loading flags.")
 
 
 class PiRpcError(RuntimeError):
@@ -61,6 +80,10 @@ class PiTurnTimeoutError(PiRpcError, UserFacingError):
     """The active Pi turn exceeded its configured timeout."""
 
 
+class PiImageInputError(PiRpcError, UserFacingError):
+    """A fixed, client-safe error for an image turn Pi could not confirm."""
+
+
 class PiProcessLostError(PiRpcError):
     """The Pi process exited during a turn.
 
@@ -75,6 +98,15 @@ class PiProcessLostError(PiRpcError):
 
 class _ProcessExitedError(PiRpcError):
     """Internal process-exit signal used by pending requests and event readers."""
+
+
+class _ImageTurn:
+    def __init__(self, expected: int, deadline: float | None) -> None:
+        self.expected = expected
+        self.checked = False
+        self.deadline = deadline
+        self.timer: asyncio.TimerHandle | None = None
+        self.timer_task: asyncio.Task[None] | None = None
 
 
 class PiRpcProcess:
@@ -94,6 +126,9 @@ class PiRpcProcess:
         timeout: float = 600,
         startup_timeout: float = 30,
         cancel_grace_timeout: float = 10,
+        image_mode: bool = False,
+        stdout_limit: int | None = None,
+        max_input_bytes: int = _DEFAULT_IMAGE_INPUT_LIMIT,
     ) -> None:
         if not command:
             raise ValueError("Pi command must not be empty")
@@ -113,6 +148,12 @@ class PiRpcProcess:
         self.timeout = timeout
         self.startup_timeout = startup_timeout
         self.cancel_grace_timeout = cancel_grace_timeout
+        self.image_mode = image_mode
+        self.stdout_limit = stdout_limit or (
+            _IMAGE_STDOUT_LIMIT if image_mode else 10 * 1024 * 1024
+        )
+        self.max_input_bytes = max_input_bytes
+        self._image_turn: _ImageTurn | None = None
 
         self._process: Process | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -168,15 +209,16 @@ class PiRpcProcess:
         env = _child_env(self.env_vars)
 
         try:
-            self._process = await _spawn_cli(
+            self._process = await _spawn_owned(
                 create_subprocess_exec,
                 *args,
+                _spawner=_spawn_cli,
                 stdin=PIPE,
                 stdout=PIPE,
                 stderr=PIPE,
                 cwd=self.working_dir,
                 env=env,
-                limit=10 * 1024 * 1024,
+                limit=self.stdout_limit,
             )
         except FileNotFoundError as error:
             raise FileNotFoundError(
@@ -197,12 +239,18 @@ class PiRpcProcess:
                     "Pi readiness check returned an unexpected session ID: "
                     f"{actual_session_id!r}"
                 )
-        except Exception:
-            await self.close()
+        except BaseException:
+            await asyncio.shield(self.close())
             raise
 
     async def request(
-        self, command: dict[str, Any], *, timeout: float | None = None
+        self,
+        command: dict[str, Any],
+        *,
+        timeout: float | None = None,
+        max_bytes: int | None = None,
+        before_write: Callable[[], None] | None = None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         """Send one correlated RPC command and await its response."""
         if not self.is_running:
@@ -210,20 +258,35 @@ class PiRpcProcess:
                 raise self._failure
             raise PiRpcError("Pi RPC process is not running")
 
+        loop = asyncio.get_running_loop()
+        limit = timeout or self.timeout
+        if deadline is not None:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise PiCommandTimeoutError(f"Pi RPC command {command.get('type')!r} timed out")
+            limit = remaining if limit is None else min(limit, remaining)
+
         self._request_number += 1
         request_id = f"a2a-{self._request_number}"
         payload = dict(command)
         payload["id"] = request_id
 
-        loop = asyncio.get_running_loop()
         future: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[request_id] = future
 
         try:
-            await self._write_payload(payload)
-            response = await asyncio.wait_for(
-                asyncio.shield(future), timeout=timeout or self.timeout
+            await self._write_payload(
+                payload,
+                max_bytes=max_bytes,
+                before_write=before_write,
+                deadline=deadline,
             )
+            if deadline is not None:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                limit = remaining if limit is None else min(limit, remaining)
+            response = await asyncio.wait_for(asyncio.shield(future), timeout=limit)
         except asyncio.TimeoutError:
             self._pending.pop(request_id, None)
             future.cancel()
@@ -239,26 +302,71 @@ class PiRpcProcess:
             raise
 
         if not response.get("success", False):
+            if self.image_mode:
+                raise PiCommandError("Pi rejected an RPC command")
             error = response.get("error") or "unknown Pi RPC error"
             raise PiCommandError(f"Pi rejected {command.get('type')!r}: {error}")
         return response
 
-    async def prompt(self, message: str) -> AsyncIterator[str]:
+    async def prompt(
+        self,
+        message: str,
+        images: Sequence[dict[str, str]] | None = None,
+        *,
+        deadline: float | None = None,
+        can_send: Callable[[], None] | None = None,
+    ) -> AsyncIterator[str]:
         """Run one prompt, yielding text deltas until ``agent_settled``."""
         if self._turn_active:
             raise PiRpcError("Pi already has an active turn")
 
+        image_turn = bool(images)
+        image_state = _ImageTurn(len(images), deadline) if image_turn else None
+        loop = asyncio.get_running_loop()
         self._turn_active = True
         self._turn_settled.clear()
+        self._image_turn = image_state
         accepted = False
         turn_error: PiRpcError | None = None
 
         try:
             try:
-                await self.request({"type": "prompt", "message": message})
+                command: dict[str, Any] = {"type": "prompt", "message": message}
+                if image_turn:
+                    command["images"] = list(images)
+                if image_turn:
+                    response = await self.request(
+                        command,
+                        max_bytes=self.max_input_bytes,
+                        before_write=can_send,
+                        deadline=deadline,
+                    )
+                    data = response.get("data")
+                    disposition = data.get("disposition") if isinstance(data, dict) else None
+                    if disposition != "started":
+                        await self._terminate_process()
+                        if disposition == "handled":
+                            raise PiImageInputError(
+                                "Pi handled the image prompt locally instead of running it."
+                            )
+                        if disposition == "queued":
+                            raise PiImageInputError(
+                                "Pi queued the image prompt instead of running it."
+                            )
+                        raise PiImageInputError("Pi did not confirm starting the image prompt.")
+                else:
+                    await self.request(command)
                 accepted = True
-            except _ProcessExitedError as error:
+            except (_ProcessExitedError, OSError) as error:
+                if image_turn:
+                    await self._terminate_process()
                 raise self._process_lost(error, accepted=False) from error
+            except PiCommandError:
+                if image_turn:
+                    # User/assistant events may precede even a negative ack.
+                    # They have no request id, so never reuse this event queue.
+                    await self._terminate_process()
+                raise
             except PiCommandTimeoutError:
                 # The prompt may have been accepted even though its response
                 # was lost or delayed. Retire the process so session-scoped
@@ -271,8 +379,19 @@ class PiRpcProcess:
             # while this generator is suspended at ``yield`` and cancel the
             # consumer at an unrelated await. Time the consumer spends between
             # chunks counts toward the deadline.
-            loop = asyncio.get_running_loop()
-            deadline = None if self.timeout is None else loop.time() + self.timeout
+            if image_turn:
+                assert image_state is not None
+                turn_deadline = image_state.deadline
+                if turn_deadline is None and self.timeout is not None:
+                    turn_deadline = loop.time() + self.timeout
+                image_state.deadline = turn_deadline
+                if turn_deadline is not None:
+                    image_state.timer = loop.call_at(
+                        turn_deadline, self._on_image_deadline, image_state
+                    )
+                deadline = turn_deadline
+            else:
+                deadline = None if self.timeout is None else loop.time() + self.timeout
             try:
                 while True:
                     remaining = None if deadline is None else deadline - loop.time()
@@ -281,6 +400,8 @@ class PiRpcProcess:
                     # Wraps this one await, never the ``yield`` below.
                     async with asyncio.timeout(remaining):
                         event = await self._events.get()
+                    if isinstance(event, (PiTurnTimeoutError, PiImageInputError)):
+                        raise event
                     if isinstance(event, BaseException):
                         raise self._process_lost(event, accepted=accepted) from event
 
@@ -311,8 +432,30 @@ class PiRpcProcess:
             await self._abort_cancelled_coroutine()
             raise
         finally:
+            if image_state is not None and image_state.timer is not None:
+                image_state.timer.cancel()
+            if self._image_turn is image_state:
+                self._image_turn = None
             self._turn_active = False
             self._turn_settled.set()
+
+    def _on_image_deadline(self, state: _ImageTurn) -> None:
+        state.timer = None
+        if self._image_turn is not state:
+            return
+        state.timer_task = asyncio.create_task(self._finish_image_timeout(state))
+
+    async def _finish_image_timeout(self, state: _ImageTurn) -> None:
+        try:
+            if self._image_turn is state:
+                self._signal_failure(
+                    PiTurnTimeoutError(f"Pi turn timed out after {self.timeout} seconds")
+                )
+                await self._terminate_process()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     async def abort(self) -> None:
         """Abort the active turn, killing Pi only if it does not settle."""
@@ -320,9 +463,10 @@ class PiRpcProcess:
             return
 
         try:
-            await self.request({"type": "abort"}, timeout=self.cancel_grace_timeout)
-            await asyncio.wait_for(self._turn_settled.wait(), timeout=self.cancel_grace_timeout)
-        except (PiRpcError, asyncio.TimeoutError):
+            async with asyncio.timeout(self.cancel_grace_timeout):
+                await self.request({"type": "abort"}, timeout=self.cancel_grace_timeout)
+                await self._turn_settled.wait()
+        except (PiRpcError, OSError, asyncio.TimeoutError):
             await self._terminate_process()
 
     async def close(self) -> None:
@@ -366,13 +510,19 @@ class PiRpcProcess:
 
         try:
             while True:
-                line = await process.stdout.readline()
+                try:
+                    line = await process.stdout.readline()
+                except ValueError:
+                    self._signal_failure(PiProtocolError("Pi emitted an oversized JSONL line."))
+                    await self._terminate_process()
+                    return
                 if not line:
                     return
                 try:
                     value = json.loads(line.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                    protocol_error = PiProtocolError(f"Pi emitted malformed JSONL: {error}")
+                    detail = "" if self.image_mode else f": {error}"
+                    protocol_error = PiProtocolError(f"Pi emitted malformed JSONL{detail}")
                     self._signal_failure(protocol_error)
                     await self._terminate_process()
                     return
@@ -405,11 +555,84 @@ class PiRpcProcess:
                         )
                     continue
 
+                if self.image_mode:
+                    image_error = self._image_event_error(value)
+                    if image_error is not None:
+                        self._signal_failure(image_error)
+                        await self._terminate_process()
+                        return
+                    value = self._safe_event(value)
                 await self._events.put(value)
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            self._signal_failure(PiProtocolError(f"Pi stdout reader failed: {error}"))
+            detail = "" if self.image_mode else f": {error}"
+            self._signal_failure(PiProtocolError(f"Pi stdout reader failed{detail}"))
+
+    def _image_event_error(self, value: dict[str, Any]) -> PiImageInputError | None:
+        state = self._image_turn
+        if state is None or state.checked:
+            return None
+        kind = value.get("type")
+        message = value.get("message")
+        role = message.get("role") if isinstance(message, dict) else None
+        if kind == "message_start" and role == "user":
+            content = message.get("content")
+            count = (
+                sum(
+                    1
+                    for block in content
+                    if isinstance(block, dict) and block.get("type") == "image"
+                )
+                if isinstance(content, list)
+                else 0
+            )
+            if count != state.expected:
+                return PiImageInputError("Pi did not receive the submitted images.")
+            state.checked = True
+            return None
+        if (
+            kind == "message_update"
+            or (kind in ("message_start", "message_end") and role == "assistant")
+            or kind in ("agent_end", "agent_settled")
+        ):
+            return PiImageInputError(
+                "Pi did not confirm the submitted images before producing a result."
+            )
+        return None
+
+    @staticmethod
+    def _safe_event(value: dict[str, Any]) -> dict[str, Any]:
+        """Drop echoed content and base64 before an event enters the turn queue."""
+        kind = value.get("type")
+        if kind == "message_update":
+            event = value.get("assistantMessageEvent")
+            if isinstance(event, dict):
+                safe: dict[str, Any] = {"type": event.get("type")}
+                if event.get("type") == "text_delta":
+                    safe["delta"] = event.get("delta", "")
+                elif event.get("type") == "error":
+                    safe["reason"] = "aborted" if event.get("reason") == "aborted" else "error"
+                return {"type": kind, "assistantMessageEvent": safe}
+            return {"type": kind}
+        if kind == "message_start":
+            message = value.get("message")
+            if isinstance(message, dict):
+                content = message.get("content")
+                count = (
+                    sum(
+                        1
+                        for block in content
+                        if isinstance(block, dict) and block.get("type") == "image"
+                    )
+                    if isinstance(content, list)
+                    else 0
+                )
+                return {
+                    "type": kind,
+                    "message": {"role": message.get("role"), "image_count": count},
+                }
+        return {"type": kind} if isinstance(kind, str) else {}
 
     async def _read_stderr(self) -> None:
         process = self._process
@@ -419,7 +642,8 @@ class PiRpcProcess:
                 chunk = await process.stderr.read(8192)
                 if not chunk:
                     return
-                self._stderr_tail.append(chunk)
+                if not self.image_mode:
+                    self._stderr_tail.append(chunk)
         except asyncio.CancelledError:
             raise
 
@@ -430,10 +654,13 @@ class PiRpcProcess:
         # a grandchild still holds them Pi's own death goes unnoticed here.
         return_code = await process.wait()
         if not self._closing:
-            stderr = b"".join(self._stderr_tail).decode("utf-8", errors="replace")[-2000:].strip()
             message = f"Pi RPC process exited with code {return_code}"
-            if stderr:
-                logger.error("%s; stderr tail: %s", message, stderr)
+            if not self.image_mode:
+                stderr = (
+                    b"".join(self._stderr_tail).decode("utf-8", errors="replace")[-2000:].strip()
+                )
+                if stderr:
+                    logger.error("%s; stderr tail: %s", message, stderr)
             self._signal_failure(_ProcessExitedError(message))
 
     async def _watch_group(self) -> None:
@@ -450,21 +677,47 @@ class PiRpcProcess:
             await asyncio.sleep(_GROUP_POLL_INTERVAL)
             _forget_own_group_if_empty(process)
 
-    async def _write_payload(self, payload: dict[str, Any]) -> None:
+    async def _write_payload(
+        self,
+        payload: dict[str, Any],
+        *,
+        max_bytes: int | None = None,
+        before_write: Callable[[], None] | None = None,
+        deadline: float | None = None,
+    ) -> None:
         process = self._process
         if process is None or process.stdin is None or not self.is_running:
             raise PiRpcError("Pi RPC process is not running")
         encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode()
-        async with self._write_lock:
-            process.stdin.write(encoded)
-            await process.stdin.drain()
+        if max_bytes is not None and len(encoded) - 1 > max_bytes:
+            raise PiImageInputError("The image request exceeds the RPC input limit.")
+
+        async def write() -> None:
+            async with self._write_lock:
+                if process is None or process.stdin is None or not self.is_running:
+                    raise PiRpcError("Pi RPC process is not running")
+                if before_write is not None:
+                    before_write()
+                if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                    raise TimeoutError
+                process.stdin.write(encoded)
+                await process.stdin.drain()
+
+        if deadline is None:
+            await write()
+        else:
+            async with asyncio.timeout_at(deadline):
+                await write()
 
     async def _abort_cancelled_coroutine(self) -> None:
         """Prevent a disconnected caller from leaving a turn running in Pi."""
-        if self.is_running:
-            with suppress(PiRpcError, asyncio.TimeoutError):
-                await self.request({"type": "abort"}, timeout=self.cancel_grace_timeout)
-        await self._terminate_process()
+        try:
+            if self.is_running:
+                with suppress(PiRpcError, OSError, asyncio.TimeoutError):
+                    async with asyncio.timeout(self.cancel_grace_timeout):
+                        await self.request({"type": "abort"}, timeout=self.cancel_grace_timeout)
+        finally:
+            await asyncio.shield(self._terminate_process())
 
     def _signal_failure(self, error: BaseException) -> None:
         if self._failure is not None:
@@ -556,6 +809,8 @@ class PiAdapter(BaseA2AAdapter):
         provider: dict | None = None,
         documentation_url: str | None = None,
         icon_url: str | None = None,
+        image_input: bool = False,
+        image_mime_types: Sequence[str] | None = None,
         _rpc_factory: Callable[[], PiRpcProcess] | None = None,
     ) -> None:
         if isinstance(pi_command, str):
@@ -564,6 +819,9 @@ class PiAdapter(BaseA2AAdapter):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
         if "--" in (cli_args or []):
             raise ValueError("cli_args must not contain '--'")
+        self._image_policy = ImageInputPolicy(image_input, image_mime_types)
+        if image_input:
+            _validate_pi_image_args(cli_args or ())
         if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", session_id):
             raise ValueError(
                 "session_id must contain only alphanumeric characters, '-', '_', "
@@ -595,9 +853,11 @@ class PiAdapter(BaseA2AAdapter):
         self._rpc: PiRpcProcess | None = None
         self._rpc_factory = _rpc_factory
         self._startup_lock = asyncio.Lock()
-        self._turn_lock = asyncio.Lock()
+        self._turn_gate = RpcTurnGate()
         self._active_task_id: str | None = None
         self._cancelled_tasks: set[str] = set()
+        self._checking_task_id: str | None = None
+        self._checking_request: asyncio.Task | None = None
         self._bound_context_id: str | None = None
         self._closed = False
 
@@ -612,26 +872,89 @@ class PiAdapter(BaseA2AAdapter):
         task_id = context.task_id if context else (context_id or "_direct")
 
         self._raise_if_cancelled(task_id)
-        async with self._turn_lock:
+        async with self._turn_gate.enter(
+            task_id, context, self._image_policy, user_input, self.timeout
+        ) as (user_input, image_blocks, deadline):
             self._raise_if_cancelled(task_id)
             self._bind_context(context_id)
-            rpc = await self._ensure_started()
+            if image_blocks:
+                self._checking_task_id = task_id
+
+                async def check() -> PiRpcProcess:
+                    rpc = await self._ensure_started_within(deadline)
+                    self._raise_if_cancelled(task_id)
+                    state = await self._image_state(rpc, deadline)
+                    self._raise_if_cancelled(task_id)
+                    if not model_supports_images(state):
+                        raise UserFacingError("The active model does not support image input.")
+                    self._raise_if_cancelled(task_id)
+                    return rpc
+
+                request = asyncio.create_task(check())
+                self._checking_request = request
+                try:
+                    rpc = await request
+                except asyncio.CancelledError:
+                    if task_id in self._cancelled_tasks:
+                        self._cancelled_tasks.discard(task_id)
+                        raise CancelledByAdapterError(f"Task {task_id} was cancelled") from None
+                    raise
+                finally:
+                    self._checking_request = None
+                    self._checking_task_id = None
+            else:
+                rpc = await self._ensure_started()
+            self._raise_if_cancelled(task_id)
             self._active_task_id = task_id
             lost = False
             produced = False
+
+            def can_send() -> None:
+                if task_id in self._cancelled_tasks:
+                    raise CancelledByAdapterError(f"Task {task_id} was cancelled")
+
+            inner = (
+                rpc.prompt(
+                    user_input,
+                    images=image_blocks,
+                    deadline=deadline,
+                    can_send=can_send,
+                )
+                if image_blocks
+                else rpc.prompt(user_input)
+            )
             try:
-                async for chunk in rpc.prompt(user_input):
-                    produced = True
-                    yield chunk
-            except PiTurnAbortedError as error:
-                if task_id in self._cancelled_tasks:
-                    raise CancelledByAdapterError(f"Task {task_id} was cancelled") from error
-                raise
-            except PiProcessLostError as error:
-                lost = True
-                if task_id in self._cancelled_tasks:
-                    raise CancelledByAdapterError(f"Task {task_id} was cancelled") from error
-                raise
+                try:
+                    async for chunk in inner:
+                        produced = True
+                        yield chunk
+                except (PiCommandTimeoutError, PiTurnTimeoutError):
+                    if image_blocks:
+                        raise AgentTimeoutError(
+                            f"Command timed out after {self.timeout} seconds"
+                        ) from None
+                    raise
+                except (CancelledByAdapterError, UserFacingError):
+                    raise
+                except PiTurnAbortedError as error:
+                    if task_id in self._cancelled_tasks:
+                        raise CancelledByAdapterError(f"Task {task_id} was cancelled") from error
+                    raise
+                except PiProcessLostError as error:
+                    lost = True
+                    if task_id in self._cancelled_tasks:
+                        raise CancelledByAdapterError(f"Task {task_id} was cancelled") from error
+                    if image_blocks:
+                        raise RuntimeError("Pi image request failed") from None
+                    raise
+                except PiRpcError:
+                    if image_blocks:
+                        raise RuntimeError("Pi image request failed") from None
+                    raise
+                finally:
+                    # Keep the lock until the inner turn has ended and its abort
+                    # (when one was needed) is done.
+                    await inner.aclose()
             finally:
                 self._active_task_id = None
                 self._cancelled_tasks.discard(task_id)
@@ -655,7 +978,13 @@ class PiAdapter(BaseA2AAdapter):
         if context is None:
             return
         task_id = context.task_id
+        if self._turn_gate.cancel(task_id):
+            return
         self._cancelled_tasks.add(task_id)
+        if task_id == self._checking_task_id and self._checking_request is not None:
+            if not self._checking_request.done():
+                self._checking_request.cancel()
+            return
 
         if task_id == self._active_task_id and self._rpc is not None:
             await self._rpc.abort()
@@ -670,6 +999,7 @@ class PiAdapter(BaseA2AAdapter):
             rpc.kill_now()
 
     async def close(self) -> None:
+        await self._turn_gate.close()
         async with self._startup_lock:
             if self._closed:
                 return
@@ -684,6 +1014,7 @@ class PiAdapter(BaseA2AAdapter):
             name=self._name or "Pi",
             description=self._description or "Pi coding agent",
             streaming=True,
+            input_modes=["text", *self._image_policy.mime_types],
             skills=self._skills,
             provider=self._provider,
             documentation_url=self._documentation_url,
@@ -731,7 +1062,37 @@ class PiAdapter(BaseA2AAdapter):
             timeout=self.timeout,
             startup_timeout=self.startup_timeout,
             cancel_grace_timeout=self.cancel_grace_timeout,
+            image_mode=self._image_policy.enabled,
         )
+
+    async def _ensure_started_within(self, deadline: float | None) -> PiRpcProcess:
+        if deadline is None:
+            return await self._ensure_started()
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
+        try:
+            async with asyncio.timeout(remaining):
+                return await self._ensure_started()
+        except TimeoutError:
+            raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds") from None
+
+    async def _image_state(self, rpc: PiRpcProcess, deadline: float | None) -> dict[str, Any]:
+        if deadline is None:
+            timeout = None
+        else:
+            timeout = deadline - asyncio.get_running_loop().time()
+            if timeout <= 0:
+                raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
+        try:
+            return await rpc.request({"type": "get_state"}, timeout=timeout, deadline=deadline)
+        except PiCommandTimeoutError:
+            await asyncio.shield(rpc.close())
+            if self._rpc is rpc:
+                self._rpc = None
+            raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds") from None
+        except (PiRpcError, OSError):
+            raise UserFacingError("Pi could not verify image input support.") from None
 
     def _bind_context(self, context_id: str | None) -> None:
         if not self.enforce_single_context or context_id is None:

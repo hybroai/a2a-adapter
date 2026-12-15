@@ -181,6 +181,54 @@ dsh_headless = DeepSeekHarnessHeadlessAdapter(working_dir="/path/to/project")
 
 Claude Code, Codex and Antigravity save one agent session per A2A `contextId` under `$XDG_STATE_HOME/a2a-adapter/<agent>/<hash of working_dir>/` (default `~/.local/state/...`), so conversations resume after a server restart.
 
+**Codex inline images**: install `[images]`, use local Codex with a vision
+model and enable `CodexAdapter(working_dir=".", image_input=True,
+image_mime_types=["image/png"])` or `a2a-adapter codex --image-input
+--image-mime-type image/png`. Omit the subset for static PNG, JPEG, WebP and GIF.
+Send inline `Part(raw=..., media_type=...)` plus nonblank text in the current
+message. For direct calls pass `context=ctx` to `invoke`. Codex processes
+images in order before the joined text, on new and resumed turns. The adapter
+uses task-private files in the system temp directory (no commas), not client
+filenames. Don't pass `-i`, `--image` or remote options in this mode. The same
+count, dimension and raw byte limits apply as for Claude. No streaming.
+
+**Native image input** (optional `a2a-adapter[images]`) is available in
+`ClaudeCodeAdapter`, `CodexAdapter`, `PiAdapter`, `OmpAdapter` and
+`DeepSeekHarnessAdapter` (also requires `[deepseek-harness]` and the route below):
+`image_input=True, image_mime_types=["image/png"]` on the constructor or
+`--image-input --image-mime-type image/png` on the corresponding CLI.
+Pi and omp additionally require `cli_args=["--no-extensions"]` (or `-- --no-extensions`
+on the CLI) because extensions can consume a prompt or replace image blocks.
+Their accepted versions are Pi 1.10 and omp 19.4.1/19.6.1 RPC v1. The default
+is text only; without a MIME list the operator confirms support for static
+PNG, JPEG, GIF and WebP.
+
+Pi and omp send the current message's text joined by newlines first, then the
+ordered image blocks (`{"type": "image", "data": ..., "mimeType": ...}`) as one
+RPC prompt. Image-only requests send an empty message. Before each image turn
+they check `get_state.data.model.input` includes `"image"` and reject slash
+commands; Pi also requires a `started` prompt disposition and a user message
+with the expected image count. Pi/omp frames are capped at 64 MiB and Pi's
+image reader uses a 128 MiB line limit. Image-enabled processes do not retain
+stderr and do not retry accepted turns.
+
+**Claude Code image input**:
+`ClaudeCodeAdapter(..., image_input=True, image_mime_types=["image/png"])`
+or `a2a-adapter claude --image-input --image-mime-type image/png`.
+Repeat the MIME flag for a subset; without a list the operator confirms
+support for static PNG, JPEG, GIF and WebP. Enable only on a vision route
+with stream-json input. Do not supply `--input-format` or
+`--replay-user-messages` after `--` when enabled. The default is text only.
+
+Send `Part(raw=image_bytes, media_type="image/png")` in `message.parts`;
+for a direct `invoke` or `stream` pass `context=ctx` with the full message.
+With images, the parts are authoritative: text blocks keep their positions
+and image-only messages need no placeholder. Unsupported attachments, URLs
+and attachments while disabled fail before a turn. Limits: 10 images, 3 MiB
+each and 16 MiB combined in raw bytes, 8,000 pixels per side, 16 million
+pixels per image. A provider may reject smaller requests. Configure proxy
+limits separately. Do not assume native session or A2A task history is ephemeral.
+
 Pi keeps a single session (`session_id`, default `a2a-pi-agent`, stored under `.../pi/<hash>/sessions`). By default the adapter binds to the first A2A `contextId` and fails tasks from any other context; pass `enforce_single_context=False` to let every context share that one Pi session.
 
 omp (oh-my-pi) works the same way: one `omp --mode rpc` process and one session (the newest in `.../omp/<hash>/sessions`), bound to the first `contextId`. omp runs tools without asking unless `approval_mode` is set, and then denies the tools that need approval (the client is not asked). Messages starting with `/` run as omp slash commands for any client, including session switches and plugin installs. omp's `providers.cacheWarming` (default `idle`) sends small paid requests between turns; disable it in omp's settings or with `cli_args=["--config", overlay]`. Work omp runs after its reply belongs to the task until omp settles, and the task fails if the last such run fails. A turn with no text fails (a local slash command may print nothing). When a turn fails the client gets a generic error (a fixed message at omp's cost cap) and omp's message goes to the server log. `cli_args` must not contain `--`. A cancel sends one `abort` and kills omp (SIGKILL, with its background jobs) if it has not settled and answered within `cancel_grace_timeout` (an abort that cannot be written in that time counts), and at once if writing the abort fails or a second cancel arrives; a turn timeout and shutdown always kill it.
@@ -191,6 +239,8 @@ omp (oh-my-pi) works the same way: one `omp --mode rpc` process and one session 
 adapter = DeepSeekHarnessAdapter(
     working_dir="/path/to/project",  # Required
     model=None,               # SDK default: deepseek-v4-flash
+    image_input=False,        # Requires deepseek-official / deepseek-flash
+    image_mime_types=None,    # Optional subset when enabled
     provider=None,            # SDK default: deepseek-official
     reasoning_effort=None,
     max_tokens=None,
@@ -207,6 +257,8 @@ serve_agent(adapter, host="127.0.0.1", port=9013)
 ```
 
 - One `dsh` runtime is launched on the first request and reused; each A2A `contextId` maps to a durable dsh session, so conversations resume after a restart.
+- Install `[deepseek-harness,images]` and explicitly set `provider="deepseek-official"`, `model="deepseek-flash"`, `image_input=True` for the stock `sdk` or `sdk-minimal` profile without patches. The SDK default model is **not** this image route. Check local profile overrides and attachment store availability. dsh persists attachments under `DSH_HOME/attachments/v1`.
+- Inline images use the shared static PNG/JPEG/WebP/GIF limits above. Send ordered text and raw parts or just images. The image deadline includes queueing and decoding. Incomplete image responses fail even after streamed text.
 - Turns run one at a time across all conversations. Cancel and timeout close the runtime (the SDK has no interrupt call); the next turn relaunches it and resumes the session.
 - Streams each assistant message as the runtime finishes it (the runtime reports whole messages, not tokens).
 - The `sdk` profile confines shell commands and file writes to `working_dir` and temp directories; reads and network access (including loopback and private hosts) are not confined, and `DSH_PERMISSION_MODE`, `patches` or another profile can change this.
@@ -294,7 +346,7 @@ Agent-specific options:
 - **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`).
 - **`pi`:** `--session-id` (default `a2a-pi-agent`), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
 - **`omp`:** `--model`, `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`), `--session-dir`; `A2A_OMP_COMMAND` selects an omp source command. Session, mode, approval and provider flags after `--` are rejected (give `--model` as `provider/id`), as are a leading omp subcommand such as `acp` and a second `--`.
-- **`dsh`:** `--model`, `--provider`, `--profile`, `--dsh-home`, `--reasoning-effort`, `--max-tokens`, `--startup-timeout`.
+- **`dsh`:** `--model`, `--provider`, `--profile`, `--dsh-home`, `--reasoning-effort`, `--max-tokens`, `--startup-timeout`. For images use `--provider deepseek-official --model deepseek-flash --image-input` and optionally repeat `--image-mime-type`.
 
 `a2a-adapter <agent> -help` prints agent-specific usage.
 

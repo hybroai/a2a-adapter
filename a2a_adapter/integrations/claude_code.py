@@ -6,14 +6,22 @@ subprocess infrastructure. Only implements CLI-specific hooks:
 command building, output parsing, and stream line handling.
 """
 
+import asyncio
 import json
 import logging
 import os
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass
 
+from .._image_input import (
+    ImageInputPolicy,
+    await_image_worker,
+    extract_image_input,
+    has_attachments,
+)
 from ..base_adapter import (
     AdapterMetadata,
     BaseA2AAdapter,
@@ -22,6 +30,7 @@ from ..base_adapter import (
     StreamEvent,
     default_state_dir,
 )
+from ..exceptions import CancelledByAdapterError, UserFacingError
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +47,7 @@ class _StreamRun:
     """What one streamed claude run has printed so far."""
 
     started: bool = False
+    image_session_id: str | None = None
 
 
 # The stream() run whose step is executing. _handle_stream_line() only sees one
@@ -50,6 +60,8 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
     """Adapter for Claude Code via the ``claude`` CLI.
 
     Args:
+        image_input: Accept inline images on a vision-capable Claude Code route.
+        image_mime_types: Optional subset of supported static image formats.
         skip_permissions: Enable ``--dangerously-skip-permissions`` flag.
             Allows Claude Code to execute tools without confirmation.
             When ``None`` (default), falls back to the
@@ -80,11 +92,20 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         documentation_url: str | None = None,
         icon_url: str | None = None,
         skip_permissions: bool | None = None,
+        *,
+        image_input: bool = False,
+        image_mime_types: Sequence[str] | None = None,
     ) -> None:
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
         if "--" in (cli_args or []):
             raise ValueError("cli_args must not contain '--'")
+        self._image_policy = ImageInputPolicy(image_input, image_mime_types)
+        if image_input:
+            for arg in cli_args or ():
+                if arg.partition("=")[0] in ("--input-format", "--replay-user-messages"):
+                    raise ValueError("image_input manages input format and forbids user replay")
+            self._decode_lock = asyncio.Lock()
         super().__init__(
             working_dir=working_dir,
             timeout=timeout,
@@ -119,6 +140,8 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs) -> str:
         context = kwargs.get("context")
+        if has_attachments(context):
+            return "".join([chunk async for chunk in self.stream(user_input, context_id, **kwargs)])
         # A context-free call gets a transient identity for its lock and
         # task-id fallback only; context_id=None itself is passed on, so
         # the runtime neither resumes a saved session nor stores the one
@@ -136,6 +159,15 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         transient_key = context_id if context_id is not None else uuid.uuid4().hex
         task_id = context.task_id if context else transient_key
         lock = self._get_context_lock(transient_key)
+        if has_attachments(context):
+            images = self._owned_stream(
+                task_id,
+                lambda deadline: self._image_turn(context, context_id, task_id, lock, deadline),
+            )
+            async with aclosing(images):
+                async for chunk in images:
+                    yield chunk
+            return
         async with lock:
             run = _StreamRun()
             inner = self._run_subprocess_streaming(context_id, task_id, user_input=user_input)
@@ -155,10 +187,77 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             finally:
                 await inner.aclose()
 
+    def _image_message(self, context) -> str:
+        """Serialize the current message once, including on a stale-session retry."""
+        request = extract_image_input(context, self._image_policy)
+        assert request is not None
+        content = []
+        for part in request.parts:
+            if isinstance(part, str):
+                if part:
+                    content.append({"type": "text", "text": part})
+            else:
+                content.append(
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": part.media_type,
+                            "data": part.base64_data(),
+                        },
+                    }
+                )
+        message = {
+            "type": "user",
+            "session_id": "default",
+            "message": {"role": "user", "content": content},
+        }
+        return json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+    async def _image_turn(
+        self,
+        context,
+        context_id: str | None,
+        task_id: str,
+        lock: asyncio.Lock,
+        deadline: float,
+    ) -> AsyncGenerator[str, None]:
+        if not self._image_policy.mime_types:
+            raise UserFacingError("Attachment input is not enabled.")
+        async with lock:
+            async with self._decode_lock:
+                worker = asyncio.create_task(asyncio.to_thread(self._image_message, context))
+                message = await await_image_worker(worker)
+
+            run = _StreamRun()
+
+            def build() -> CommandResult:
+                command = self._build_command(message, context_id)
+                run.image_session_id = self._sessions.get(context_id)
+                command.args.extend(["--input-format", "stream-json"])
+                return command
+
+            token = _stream_run.set(run)
+            try:
+                inner = self._run_subprocess_streaming(
+                    context_id, task_id, user_input="", build_command=build, deadline=deadline
+                )
+                async with aclosing(inner):
+                    async for chunk in inner:
+                        yield chunk
+            except (CancelledByAdapterError, UserFacingError):
+                raise
+            except Exception:
+                # Claude diagnostics can quote stdin, including base64 image blocks.
+                raise RuntimeError("Claude Code image request failed") from None
+            finally:
+                _stream_run.reset(token)
+
     def get_metadata(self) -> AdapterMetadata:
         return AdapterMetadata(
             name=self._name or "Claude Code",
             description=self._description or "Claude Code coding agent",
+            input_modes=["text", *self._image_policy.mime_types],
             streaming=True,
             skills=self._skills,
             provider=self._provider,
@@ -228,12 +327,23 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         return ParseResult(text="\n\n".join(accumulated), session_id=session_id)
 
     def _handle_stream_line(self, line: str) -> StreamEvent | None:
+        run = _stream_run.get()
         try:
             obj = json.loads(line)
         except json.JSONDecodeError:
+            if run is not None and run.image_session_id:
+                run.started = True  # Unknown transcript: never replay this input.
             return None
 
         obj_type = obj.get("type")
+        if run is not None and run.image_session_id:
+            # Only a known startup event may precede an unambiguous missing session.
+            if not (
+                (obj_type == "system" and obj.get("subtype") == "init")
+                or obj_type == "error"
+                or (obj_type == "result" and obj.get("is_error"))
+            ):
+                run.started = True
         if obj_type == "error":
             error_msg = (
                 obj.get("error", {}).get("message", "")
@@ -245,10 +355,8 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         # Uses the same predicate as the invoke stale-session check so both
         # paths agree on what counts as work started (see
         # _event_shows_started_work).
-        if self._event_shows_started_work(obj):
-            run = _stream_run.get()
-            if run is not None:
-                run.started = True
+        if run is not None and self._event_shows_started_work(obj):
+            run.started = True
         if obj_type == "assistant":
             chunks = self._extract_text(obj)
             if chunks:
@@ -283,6 +391,15 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         return str(obj.get("result") or _RESULT_ERROR_FALLBACK)
 
     def _is_stale_session_error(self, stdout_text: str, stderr_text: str) -> bool:
+        run = _stream_run.get()
+        if run is not None and run.image_session_id:
+            if run.started:
+                return False
+            expected = f"no conversation found with session id: {run.image_session_id}".lower()
+            return any(
+                error.strip().lower().removeprefix("error: ") == expected
+                for error in (*self._error_records(stdout_text), stderr_text)
+            )
         # A transcript that shows work already started is never a stale
         # session: retrying would run the turn (and any tools it ran) again.
         # This covers invoke(), which (unlike streaming) has no yielded-output

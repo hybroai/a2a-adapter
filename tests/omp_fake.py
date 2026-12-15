@@ -241,9 +241,20 @@ class _Fake:
             self.emit([self.response(request_id, kind, success=False, error="unknown command")])
 
     def _get_state(self, request_id: Any) -> None:
+        default_model = self.scenario.get(
+            "model",
+            {"provider": "fakeprov", "id": "fake-model", "input": ["text", "image"]},
+        )
+        model = default_model
         answer: Any = self.get_state_answers.pop(0) if self.get_state_answers else True
         if isinstance(answer, dict):
             time.sleep(answer.get("delay", 0))
+            if "error" in answer:
+                self.emit(
+                    [self.response(request_id, "get_state", success=False, error=answer["error"])]
+                )
+                return
+            model = answer.get("model", default_model)
             answer = answer.get("settled", True)
         if answer == "fail":
             self.emit([self.response(request_id, "get_state", success=False, error="busy")])
@@ -252,7 +263,7 @@ class _Fake:
             "sessionId": "fake-session",
             "sessionFile": str(self.dir / "session.jsonl"),
             "isSettled": bool(answer),
-            "model": {"provider": "fakeprov", "id": "fake-model"},
+            "model": model,
         }
         self.emit([self.response(request_id, "get_state", data=data)])
 

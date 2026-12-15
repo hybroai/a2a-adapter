@@ -18,6 +18,7 @@ information as plain lines with no box and no colour.
 from __future__ import annotations
 
 import contextvars
+import codecs
 import json
 import logging
 import os
@@ -36,6 +37,8 @@ from typing import Any, Callable, TextIO
 
 from a2a.types import AgentCard
 from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH, PROTOCOL_VERSION_CURRENT
+
+from ._sdk_privacy import DISPATCHER_LOGGERS, has_attachment
 
 __all__ = [
     "ActivityLog",
@@ -432,7 +435,13 @@ class _RequestActivity:
     detail: str = ""
     message_id: str | None = None
     finished: bool = False
-    _sse: bytes = field(default=b"", repr=False)
+    _sse_mode: str = "line_start"
+    _sse_prefix: bytearray = field(default_factory=bytearray, repr=False)
+    _sse_skip_space: bool = False
+    _sse_data: bytearray = field(default_factory=bytearray, repr=False)
+    _sse_oversized: bool = False
+    _sse_has_data: bool = False
+    _sse_projection: _PayloadProjection | None = field(default=None, repr=False)
 
 
 _current_request: contextvars.ContextVar[_RequestActivity | None] = contextvars.ContextVar(
@@ -581,8 +590,390 @@ _STATE_WIDTH = 14  # fits input-required, the longest A2A state
 _HEAD_WIDTH = 2 + 8 + 2 + 2 + _OP_WIDTH + 2 + 8 + 6 + 2 + 2 + _STATE_WIDTH + 2 + 7 + 3
 _BODY_INDENT = 14
 _PAYLOAD_LIMIT = 20_000
-_CAPTURE_LIMIT = 1_000_000
 _ANSWERED_LIMIT = 256
+_OVERSIZED = object()
+_INVALID = object()
+
+
+def _parse_payload(raw: bytes | bytearray | str) -> Any:
+    if len(raw) > _PAYLOAD_LIMIT:
+        return _OVERSIZED
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        return _INVALID
+
+
+def _capture(buffer: bytearray, chunk: bytes) -> None:
+    # One extra byte distinguishes a complete payload from an oversized one.
+    room = _PAYLOAD_LIMIT + 1 - len(buffer)
+    if room > 0:
+        buffer.extend(chunk[:room])
+
+
+@dataclass
+class _JsonFrame:
+    kind: str
+    state: str
+    path: tuple[str, ...] | None
+    key: str | None = None
+
+
+class _PayloadProjection:
+    """Extract the small fields the rail needs while skipping large JSON values.
+
+    The debug display bounds its copy of a payload; semantic fields such as the
+    operation, message id and task state must remain available for the whole
+    body without retaining image data or other large values.
+    """
+
+    _TARGETS = frozenset(
+        {
+            ("jsonrpc",),
+            ("method",),
+            ("id",),
+            ("taskId",),
+            ("contextId",),
+            ("message",),
+            ("message", "messageId"),
+            ("message", "taskId"),
+            ("detail",),
+            ("error",),
+            ("error", "message"),
+            ("error", "code"),
+            ("params", "id"),
+            ("params", "taskId"),
+            ("params", "message", "messageId"),
+            ("params", "message", "taskId"),
+            ("status", "state"),
+            ("task", "id"),
+            ("task", "taskId"),
+            ("task", "contextId"),
+            ("task", "status", "state"),
+            ("statusUpdate", "id"),
+            ("statusUpdate", "taskId"),
+            ("statusUpdate", "contextId"),
+            ("statusUpdate", "status", "state"),
+            ("result", "id"),
+            ("result", "taskId"),
+            ("result", "contextId"),
+            ("result", "status", "state"),
+            ("result", "task", "id"),
+            ("result", "task", "taskId"),
+            ("result", "task", "contextId"),
+            ("result", "task", "status", "state"),
+            ("result", "statusUpdate", "id"),
+            ("result", "statusUpdate", "taskId"),
+            ("result", "statusUpdate", "contextId"),
+            ("result", "statusUpdate", "status", "state"),
+        }
+    )
+    _PREFIXES = frozenset(path[:index] for path in _TARGETS for index in range(len(path) + 1))
+    _CONTAINERS = frozenset(path[:index] for path in _TARGETS for index in range(len(path))) | {()}
+    _MAX_STRING = 2048
+    _MAX_KEY = 128
+    _MAX_DEPTH = 128
+    _MAX_LITERAL = 128
+
+    def __init__(self) -> None:
+        self.value: dict[str, Any] = {}
+        self.valid = True
+        self._root_state = "value"
+        self._stack: list[_JsonFrame] = []
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._in_string = False
+        self._string_kind = ""
+        self._string_path: tuple[str, ...] | None = None
+        self._string_parts: list[str] = []
+        self._string_collect = False
+        self._string_truncated = False
+        self._skip_escape = False
+        self._in_literal = False
+        self._literal_path: tuple[str, ...] | None = None
+        self._literal_parts: list[str] = []
+        self._literal_collect = False
+        self._literal_truncated = False
+
+    def feed(self, chunk: bytes | bytearray | str) -> None:
+        if not self.valid or self._root_state == "done":
+            if self._root_state == "done" and isinstance(chunk, (bytes, bytearray)):
+                text = self._decoder.decode(bytes(chunk))
+            elif self._root_state == "done":
+                text = chunk
+            else:
+                return
+        else:
+            text = chunk if isinstance(chunk, str) else self._decoder.decode(bytes(chunk))
+        self._consume(text)
+
+    def finish(self) -> dict[str, Any] | None:
+        if self.valid:
+            tail = self._decoder.decode(b"", final=True)
+            if tail:
+                self._consume(tail)
+        if (
+            self.valid
+            and self._root_state == "done"
+            and not self._in_string
+            and not self._in_literal
+            and not self._stack
+        ):
+            return self.value
+        return None
+
+    def _consume(self, text: str) -> None:
+        index = 0
+        length = len(text)
+        while index < length and self.valid:
+            if self._in_string:
+                index = self._consume_string(text, index)
+                continue
+            if self._in_literal:
+                index = self._consume_literal(text, index)
+                continue
+            char = text[index]
+            if char in " \t\r\n":
+                index += 1
+                continue
+            if not self._stack:
+                if self._root_state == "value":
+                    index = self._start_value(text, index, ())
+                else:
+                    self.valid = False
+                continue
+            frame = self._stack[-1]
+            if frame.kind == "object":
+                if frame.state == "key_or_end":
+                    if char == "}":
+                        self._close_container()
+                        index += 1
+                    elif char == '"':
+                        self._begin_string("key", None)
+                        index += 1
+                    else:
+                        self.valid = False
+                elif frame.state == "colon":
+                    if char == ":":
+                        frame.state = "value"
+                        index += 1
+                    else:
+                        self.valid = False
+                elif frame.state == "value":
+                    frame.state = "after_value"
+                    index = self._start_value(text, index, self._child_path(frame.path, frame.key))
+                elif char == ",":
+                    frame.state = "key_or_end"
+                    index += 1
+                elif char == "}":
+                    self._close_container()
+                    index += 1
+                else:
+                    self.valid = False
+            else:
+                if frame.state == "value_or_end":
+                    if char == "]":
+                        self._close_container()
+                        index += 1
+                    else:
+                        frame.state = "after_value"
+                        index = self._start_value(text, index, None)
+                elif char == ",":
+                    frame.state = "value_or_end"
+                    index += 1
+                elif char == "]":
+                    self._close_container()
+                    index += 1
+                else:
+                    self.valid = False
+
+    def _start_value(self, text: str, index: int, path: tuple[str, ...] | None) -> int:
+        char = text[index]
+        if char == "{":
+            if len(self._stack) >= self._MAX_DEPTH:
+                self._invalidate()
+                return index
+            if path in self._CONTAINERS:
+                self._container(path)
+            self._stack.append(
+                _JsonFrame("object", "key_or_end", path if path in self._CONTAINERS else None)
+            )
+            if len(self._stack) == 1:
+                self._root_state = "started"
+            return index + 1
+        if char == "[":
+            if len(self._stack) >= self._MAX_DEPTH:
+                self._invalidate()
+                return index
+            self._stack.append(_JsonFrame("array", "value_or_end", None))
+            if len(self._stack) == 1:
+                self._root_state = "started"
+            return index + 1
+        if char == '"':
+            self._begin_string("value", path)
+            return index + 1
+        if char in "-0123456789tfn":
+            self._begin_literal(path)
+            if self._literal_collect:
+                self._literal_parts.append(char)
+            return index + 1
+        self.valid = False
+        return index
+
+    def _close_container(self) -> None:
+        self._stack.pop()
+        if not self._stack:
+            self._root_state = "done"
+
+    @staticmethod
+    def _child_path(parent: tuple[str, ...] | None, key: str | None) -> tuple[str, ...] | None:
+        if parent is None or key is None:
+            return None
+        path = parent + (key,)
+        return path if path in _PayloadProjection._PREFIXES else None
+
+    def _container(self, path: tuple[str, ...]) -> dict[str, Any]:
+        node = self.value
+        for key in path:
+            child = node.get(key)
+            if not isinstance(child, dict):
+                child = {}
+                node[key] = child
+            node = child
+        return node
+
+    def _store(self, path: tuple[str, ...] | None, value: Any) -> None:
+        if path is None or path not in self._TARGETS or value is None:
+            return
+        node = self._container(path[:-1])
+        node[path[-1]] = value
+
+    def _begin_string(self, kind: str, path: tuple[str, ...] | None) -> None:
+        self._in_string = True
+        self._string_kind = kind
+        self._string_path = path
+        self._string_parts = []
+        self._string_truncated = False
+        self._skip_escape = False
+        self._string_collect = kind == "key" or (path is not None and path in self._TARGETS)
+
+    def _begin_literal(self, path: tuple[str, ...] | None) -> None:
+        self._in_literal = True
+        self._literal_path = path
+        self._literal_parts = []
+        self._literal_collect = path is not None and path in self._TARGETS
+        self._literal_truncated = False
+
+    def _consume_string(self, text: str, index: int) -> int:
+        if not self._string_collect:
+            if self._skip_escape:
+                self._skip_escape = False
+                index += 1
+            while index < len(text):
+                quote = text.find('"', index)
+                slash = text.find("\\", index)
+                if quote < 0 and slash < 0:
+                    return len(text)
+                if slash >= 0 and (quote < 0 or slash < quote):
+                    if slash + 1 >= len(text):
+                        self._skip_escape = True
+                        return len(text)
+                    index = slash + 2
+                    continue
+                self._in_string = False
+                self._finish_string()
+                return quote + 1
+            return index
+        max_len = self._MAX_KEY if self._string_kind == "key" else self._MAX_STRING
+        while index < len(text):
+            if self._string_collect:
+                if self._skip_escape:
+                    self._string_parts.append(text[index])
+                    self._skip_escape = False
+                    max_len = self._MAX_KEY if self._string_kind == "key" else self._MAX_STRING
+                    if sum(len(part) for part in self._string_parts) >= max_len:
+                        self._string_collect = False
+                        self._string_truncated = True
+                    index += 1
+                    continue
+                char = text[index]
+                if char == "\\":
+                    self._string_parts.append(char)
+                    self._skip_escape = True
+                    index += 1
+                    continue
+                if char == '"':
+                    self._in_string = False
+                    self._finish_string()
+                    return index + 1
+                self._string_parts.append(char)
+                if sum(len(part) for part in self._string_parts) >= max_len:
+                    self._string_collect = False
+                    self._string_truncated = True
+                index += 1
+                continue
+            return self._consume_string(text, index)
+        return index
+
+    def _finish_string(self) -> None:
+        parts = "".join(self._string_parts)
+        if self._string_kind == "key":
+            key = None if self._string_truncated else self._decode_string(parts)
+            frame = self._stack[-1] if self._stack else None
+            if frame is not None and frame.kind == "object":
+                frame.key = key
+                frame.state = "colon"
+            else:
+                self.valid = False
+            return
+        path = self._string_path
+        if not self._string_truncated and self._string_collect:
+            value = self._decode_string(parts)
+            if value is not None:
+                self._store(path, value)
+        if not self._stack:
+            self._root_state = "done"
+
+    def _decode_string(self, raw: str) -> str | None:
+        try:
+            value = json.loads(f'"{raw}"')
+        except (ValueError, RecursionError):
+            self.valid = False
+            return None
+        return value if isinstance(value, str) else None
+
+    def _consume_literal(self, text: str, index: int) -> int:
+        while index < len(text):
+            char = text[index]
+            if char in " \t\r\n,]}":
+                self._in_literal = False
+                if self._literal_collect and not self._literal_truncated:
+                    raw = "".join(self._literal_parts)
+                    try:
+                        value = json.loads(raw)
+                    except (ValueError, RecursionError):
+                        self._invalidate()
+                        return index
+                    self._store(self._literal_path, value)
+                if not self._stack:
+                    self._root_state = "done"
+                return index
+            if self._literal_collect:
+                if len(self._literal_parts) < self._MAX_LITERAL:
+                    self._literal_parts.append(char)
+                else:
+                    self._literal_truncated = True
+                    self._literal_collect = False
+            index += 1
+        return index
+
+    def _invalidate(self) -> None:
+        self.valid = False
+        self._stack.clear()
+        self._string_parts.clear()
+        self._literal_parts.clear()
+        self.value.clear()
+        self._in_string = False
+        self._in_literal = False
 
 
 def _wrap_cells(text: str, width: int) -> list[str]:
@@ -827,14 +1218,21 @@ class ActivityLog:
         return lines
 
     def payload(self, label: str, raw: bytes | str) -> None:
-        """Print a raw request, response or stream event (``--debug``)."""
+        """Print a request, response or stream event (``--debug``)."""
+        if self.verbosity >= Verbosity.DEBUG:
+            self._show_payload(label, _parse_payload(raw))
+
+    def _show_payload(self, label: str, data: Any) -> None:
         if self.verbosity < Verbosity.DEBUG:
             return
-        text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
-        try:
-            text = json.dumps(json.loads(text), indent=2, ensure_ascii=False)
-        except ValueError:
-            pass
+        if data is _OVERSIZED:
+            text = "[large payload omitted]"
+        elif data is _INVALID:
+            text = "[invalid JSON omitted]"
+        elif has_attachment(data):
+            text = "[attachment payload omitted]"
+        else:
+            text = json.dumps(data, indent=2, ensure_ascii=False)
         text = _printable(text, newlines=True)
         if len(text) > _PAYLOAD_LIMIT:
             text = text[:_PAYLOAD_LIMIT] + f"\n… ({len(text) - _PAYLOAD_LIMIT} more characters)"
@@ -975,11 +1373,19 @@ class ActivityLog:
     # ── requests (called by the middleware) ──
 
     def stream_event(self, request: _RequestActivity, data: str) -> None:
-        self.payload("event", data)
-        try:
-            event = json.loads(data)
-        except ValueError:
-            return
+        event = _parse_payload(data)
+        self._show_payload("event", event)
+        self._apply_stream_event(request, event)
+
+    def _stream_event_summary(
+        self, request: _RequestActivity, event: dict[str, Any] | None
+    ) -> None:
+        self._show_payload("event", _OVERSIZED)
+        if event is not None:
+            self._apply_stream_event(request, event)
+
+    @staticmethod
+    def _apply_stream_event(request: _RequestActivity, event: Any) -> None:
         error = _error_message(event, 0)
         if error:
             request.error = error
@@ -999,7 +1405,12 @@ class ActivityLog:
         shown = path if len(path) <= 80 else path[:79] + "…"
         self._row("error", "unauthorized", detail=f"401 {method} {shown}", detail_role="red")
 
-    def request_finished(self, request: _RequestActivity, body: bytes | None) -> None:
+    def request_finished(
+        self,
+        request: _RequestActivity,
+        body: bytes | None,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
         with self._lock:
             if request.message_id and self._requests.get(request.message_id) is request:
                 del self._requests[request.message_id]
@@ -1007,19 +1418,15 @@ class ActivityLog:
                     self._answered[request.message_id] = request
                     while len(self._answered) > _ANSWERED_LIMIT:
                         self._answered.popitem(last=False)
+        parsed = _parse_payload(body) if body else None
+        data = summary if parsed is _OVERSIZED and summary is not None else parsed
         try:
-            self._request_row(request, body)
+            self._request_row(request, data)
         finally:
             if body:
-                self.payload("response", body)
+                self._show_payload("response", parsed)
 
-    def _request_row(self, request: _RequestActivity, body: bytes | None) -> None:
-        data = None
-        if body:
-            try:
-                data = json.loads(body)
-            except ValueError:
-                data = None
+    def _request_row(self, request: _RequestActivity, data: Any) -> None:
         error = request.error or _error_message(data, request.status)
         if error is None and request.status >= 400:
             error = f"HTTP {request.status}"
@@ -1109,18 +1516,6 @@ class ActivityLog:
             self._write(lines)
 
 
-_DISPATCHER_LOGGERS = {
-    "a2a.compat.v0_3.jsonrpc_adapter",
-    "a2a.compat.v0_3.rest_adapter",
-    "a2a.server.routes.jsonrpc_dispatcher",
-    "a2a.server.routes.jsonrpc_routes",
-    "a2a.server.routes.rest_dispatcher",
-    "a2a.server.routes.rest_routes",
-    "a2a.utils.error_handlers",  # REST error responses
-    "a2a.server.request_handlers.request_handler",  # validation failures
-}
-
-
 class RailLogHandler(logging.Handler):
     """Logging handler that prints records as rows on the activity rail."""
 
@@ -1138,7 +1533,7 @@ class RailLogHandler(logging.Handler):
             # while that request is in flight: the SDK's task workers keep
             # the first request's context long after it has finished.
             request = _current_request.get()
-            if record.name in _DISPATCHER_LOGGERS and request is not None and not request.finished:
+            if record.name in DISPATCHER_LOGGERS and request is not None and not request.finished:
                 return
         try:
             self._log.log_record(record)
@@ -1152,8 +1547,8 @@ class RailLogHandler(logging.Handler):
 class ActivityMiddleware:
     """Names each HTTP request as an A2A operation and reports it to the log.
 
-    Reads the request body (to learn the JSON-RPC method) and replays it to
-    the app unchanged. The operation is published in a context variable, so
+    Observes a bounded copy of the body as the SDK reads it, without
+    prefetching. The operation is published in a context variable, so
     the executor's task rows, which run in a task spawned by this request,
     carry the same name.
     """
@@ -1169,46 +1564,32 @@ class ActivityMiddleware:
 
         method = scope.get("method", "GET")
         path = scope.get("path", "/")
-        body = b""
-        early: list[dict] = []
-        if method in ("POST", "PUT", "PATCH"):
-            chunks = []
-            while True:
-                message = await receive()
-                if message["type"] != "http.request":
-                    early.append(message)
-                    break
-                chunks.append(message.get("body", b""))
-                if not message.get("more_body", False):
-                    break
-            body = b"".join(chunks)
-        replay = [{"type": "http.request", "body": body, "more_body": False}] + early
-
-        async def replay_receive() -> dict:
-            if replay:
-                return replay.pop(0)
-            return await receive()
-
-        parsed = None
-        if body:
-            try:
-                parsed = json.loads(body)
-            except ValueError:
-                parsed = None
-        operation, task_id = classify_request(method, path, parsed)
-        request = _RequestActivity(
-            operation=operation,
-            method=method,
-            path=path,
-            task_id=task_id,
-            start=self.log._clock(),
-            message_id=_message_id(parsed),
-        )
-        self._safely(self.log.request_started, request)
-        if body:
-            self._safely(self.log.payload, "request", body)
-
+        operation, task_id = classify_request(method, path, None)
+        request = _RequestActivity(operation, method, path, task_id, self.log._clock())
+        incoming = bytearray()
         captured = bytearray()
+        request_projection = _PayloadProjection()
+        response_projection = _PayloadProjection()
+
+        async def receive_wrapper() -> dict:
+            message = await receive()
+            if message["type"] == "http.request":
+                chunk = message.get("body", b"")
+                _capture(incoming, chunk)
+                request_projection.feed(chunk)
+                if not message.get("more_body") and incoming:
+                    parsed = _parse_payload(incoming)
+                    incoming.clear()
+                    semantic = parsed
+                    if parsed is _OVERSIZED:
+                        summary = request_projection.finish()
+                        if summary is not None:
+                            semantic = summary
+                    request.operation, request.task_id = classify_request(method, path, semantic)
+                    request.message_id = _message_id(semantic)
+                    self._safely(self.log.request_started, request)
+                    self._safely(self.log._show_payload, "request", parsed)
+            return message
 
         async def send_wrapper(message: dict) -> None:
             if message["type"] == "http.response.start":
@@ -1220,40 +1601,127 @@ class ActivityMiddleware:
                 chunk = message.get("body", b"")
                 if "text/event-stream" in request.content_type:
                     self._safely(self._feed_sse, request, chunk)
-                elif "json" in request.content_type and len(captured) < _CAPTURE_LIMIT:
-                    captured.extend(chunk)
+                elif "json" in request.content_type:
+                    _capture(captured, chunk)
+                    response_projection.feed(chunk)
             await send(message)
 
         token = _current_request.set(request)
         try:
-            await self.app(scope, replay_receive, send_wrapper)
+            await self.app(scope, receive_wrapper, send_wrapper)
         except Exception as error:
-            request.error = f"{type(error).__name__}: {error}"
+            request.error = type(error).__name__
             request.status = request.status or 500
             raise
         finally:
             _current_request.reset(token)
             request.finished = True
-            self._safely(self.log.request_finished, request, bytes(captured) or None)
+            summary = response_projection.finish()
+            self._safely(
+                self.log.request_finished,
+                request,
+                bytes(captured) or None,
+                summary,
+            )
+
+    def _append_sse_data(self, request: _RequestActivity, chunk: bytes) -> None:
+        if not chunk:
+            return
+        request._sse_has_data = True
+        if request._sse_projection is None:
+            request._sse_projection = _PayloadProjection()
+        request._sse_projection.feed(chunk)
+        if not request._sse_oversized:
+            room = _PAYLOAD_LIMIT + 1 - len(request._sse_data)
+            if room > 0:
+                request._sse_data.extend(chunk[:room])
+            if len(chunk) > room or len(request._sse_data) > _PAYLOAD_LIMIT:
+                request._sse_oversized = True
+
+    def _finish_sse_event(self, request: _RequestActivity) -> None:
+        if request._sse_has_data:
+            if request._sse_oversized:
+                summary = (
+                    request._sse_projection.finish()
+                    if request._sse_projection is not None
+                    else None
+                )
+                self.log._stream_event_summary(request, summary)
+            else:
+                self.log.stream_event(request, request._sse_data.decode("utf-8", "replace"))
+        request._sse_mode = "line_start"
+        request._sse_prefix.clear()
+        request._sse_skip_space = False
+        request._sse_data.clear()
+        request._sse_oversized = False
+        request._sse_has_data = False
+        request._sse_projection = None
+
+    def _feed_sse_piece(self, request: _RequestActivity, chunk: bytes) -> None:
+        index = 0
+        length = len(chunk)
+        while index < length:
+            if request._sse_mode == "data":
+                newline = chunk.find(b"\n", index)
+                end = length if newline < 0 else newline
+                part = chunk[index:end]
+                if request._sse_skip_space and part.startswith(b" "):
+                    part = part[1:]
+                request._sse_skip_space = False
+                if part.endswith(b"\r"):
+                    part = part[:-1]
+                self._append_sse_data(request, part)
+                if newline < 0:
+                    return
+                self._append_sse_data(request, b"\n")
+                request._sse_mode = "line_start"
+                index = newline + 1
+                continue
+            if request._sse_mode == "discard":
+                newline = chunk.find(b"\n", index)
+                if newline < 0:
+                    return
+                request._sse_mode = "line_start"
+                index = newline + 1
+                continue
+            char = chunk[index]
+            if char == 13:
+                index += 1
+                continue
+            if char == 10:
+                if request._sse_prefix:
+                    request._sse_prefix.clear()
+                else:
+                    self._finish_sse_event(request)
+                index += 1
+                continue
+            if char == 58:
+                if request._sse_prefix == b"data":
+                    request._sse_mode = "data"
+                    request._sse_skip_space = True
+                else:
+                    request._sse_mode = "discard"
+                request._sse_prefix.clear()
+                index += 1
+                continue
+            if len(request._sse_prefix) < 16:
+                request._sse_prefix.append(char)
+            else:
+                request._sse_mode = "discard"
+                request._sse_prefix.clear()
+            index += 1
 
     def _feed_sse(self, request: _RequestActivity, chunk: bytes) -> None:
         # Split on bytes, so a UTF-8 character cut across chunks survives.
-        request._sse = (request._sse + chunk).replace(b"\r\n", b"\n")
-        while b"\n\n" in request._sse:
-            raw, request._sse = request._sse.split(b"\n\n", 1)
-            event = raw.decode("utf-8", "replace")
-            data = "\n".join(
-                line[5:].lstrip() for line in event.split("\n") if line.startswith("data:")
-            )
-            if data:
-                self.log.stream_event(request, data)
+        for start in range(0, len(chunk), _PAYLOAD_LIMIT):
+            self._feed_sse_piece(request, chunk[start : start + _PAYLOAD_LIMIT])
 
     @staticmethod
     def _safely(function: Callable, *args: Any) -> None:
         try:
             function(*args)
         except Exception:  # noqa: BLE001 - the display must never break a request
-            logging.getLogger(__name__).debug("activity display failed", exc_info=True)
+            logging.getLogger(__name__).debug("activity display failed")
 
 
 # ── Display (card + rail + logging) ──────────────────────────

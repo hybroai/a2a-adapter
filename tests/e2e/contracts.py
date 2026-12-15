@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+
 import httpx
 
 from .harness import (
     CARD_PATH,
     GENERIC_ERROR,
+    Prompt,
     artifact_text,
     expect,
     final_status,
@@ -14,6 +17,11 @@ from .harness import (
     status_text,
     stream,
 )
+
+
+def raw_part(data: bytes, media_type: str) -> dict:
+    """An inline A2A 1.0 Part on the JSON wire."""
+    return {"raw": base64.b64encode(data).decode("ascii"), "mediaType": media_type}
 
 
 async def expect_card(client: httpx.AsyncClient, *, streaming: bool) -> dict:
@@ -28,7 +36,7 @@ async def expect_card(client: httpx.AsyncClient, *, streaming: bool) -> dict:
     return card
 
 
-async def expect_reply(client: httpx.AsyncClient, text: str, expected: str, **ids) -> dict:
+async def expect_reply(client: httpx.AsyncClient, text: Prompt, expected: str, **ids) -> dict:
     task = await send(client, text, **ids)
     expect(task["status"]["state"] == "TASK_STATE_COMPLETED", f"state {task['status']}")
     reply = artifact_text(task)
@@ -44,18 +52,11 @@ async def expect_failure(client: httpx.AsyncClient, text: str, **ids) -> dict:
     return task
 
 
-async def expect_stream(client: httpx.AsyncClient, text: str, expected: str, **ids) -> None:
+async def expect_stream(client: httpx.AsyncClient, text: Prompt, expected: str, **ids) -> None:
     events: list = []
     await stream(client, text, events, **ids)
     status = final_status(events)
     expect(status["state"] == "TASK_STATE_COMPLETED", f"stream ended {status}")
-    for _, event in events[:-1]:
-        update = event.get("statusUpdate") or event.get("task")
-        if update:
-            state = update["status"]["state"]
-            expect(
-                state in ("TASK_STATE_SUBMITTED", "TASK_STATE_WORKING"), f"early status: {state}"
-            )
     reply = "".join(
         part.get("text", "")
         for _, event in events

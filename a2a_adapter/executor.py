@@ -28,6 +28,7 @@ from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
 from a2a.types import Part, Task, TaskState, TaskStatus
 
+from ._image_input import has_attachments
 from .base_adapter import BaseA2AAdapter, InputRequired
 from .exceptions import CancelledByAdapterError, UserFacingError
 
@@ -203,7 +204,7 @@ class AdapterAgentExecutor(AgentExecutor):
 
         try:
             user_input = context.get_user_input()
-            if not user_input:
+            if not user_input and not has_attachments(context):
                 logger.warning("Empty user input for task %s", context.task_id)
 
             # The SDK updates its task object in place as this run's events
