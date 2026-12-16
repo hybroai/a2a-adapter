@@ -258,10 +258,35 @@ def _add_server_options(
         dest="verbosity",
         action="store_const",
         const=Verbosity.DEBUG,
-        help="Also show raw A2A request, response and stream payloads",
+        help="Also show A2A request, response and stream payloads with attachment data redacted",
     )
     parser.set_defaults(verbosity=Verbosity.NORMAL)
     parser.add_argument("--executable", help="Path to the underlying agent executable")
+
+
+def _add_image_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--image-input",
+        action="store_true",
+        help=(
+            "Accept inline images (requires a2a-adapter[images]); enable only for a runtime and "
+            "model that support the allowed formats"
+        ),
+    )
+    parser.add_argument(
+        "--image-mime-type",
+        dest="image_mime_types",
+        action="append",
+        metavar="MIME",
+        help=(
+            "Restrict --image-input to this MIME type (repeatable; default: image/png, "
+            "image/jpeg, image/webp and image/gif, static images only)"
+        ),
+    )
+
+
+def _image_options(args: argparse.Namespace) -> dict:
+    return {"image_input": args.image_input, "image_mime_types": args.image_mime_types}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -276,14 +301,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
     pi_parser = subparsers.add_parser("pi", help="Serve Pi over A2A", add_help=False)
     _add_server_options(pi_parser)
+    _add_image_options(pi_parser)
     pi_parser.add_argument("--session-id", default="a2a-pi-agent")
     pi_parser.add_argument("--session-dir")
 
     codex_parser = subparsers.add_parser("codex", help="Serve Codex over A2A", add_help=False)
     _add_server_options(codex_parser)
+    _add_image_options(codex_parser)
 
     claude_parser = subparsers.add_parser("claude", help="Serve Claude over A2A", add_help=False)
     _add_server_options(claude_parser)
+    _add_image_options(claude_parser)
 
     antigravity_parser = subparsers.add_parser(
         "antigravity", help="Serve the Antigravity CLI (agy) over A2A", add_help=False
@@ -292,6 +320,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     omp_parser = subparsers.add_parser("omp", help="Serve omp (oh-my-pi) over A2A", add_help=False)
     _add_server_options(omp_parser)
+    _add_image_options(omp_parser)
     omp_parser.add_argument("--model", help="omp model (default: omp's own default)")
     omp_parser.add_argument(
         "--approval-mode",
@@ -312,8 +341,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "dsh", help="Serve DeepSeek Harness over A2A", add_help=False
     )
     _add_server_options(dsh_parser)
-    dsh_parser.add_argument("--model", help="Model id (default: the SDK's default)")
-    dsh_parser.add_argument("--provider", help="Model provider (default: the SDK's default)")
+    _add_image_options(dsh_parser)
+    dsh_parser.add_argument("--model", help="Model id (--image-input requires deepseek-flash)")
+    dsh_parser.add_argument(
+        "--provider", help="Model provider (--image-input requires deepseek-official)"
+    )
     dsh_parser.add_argument("--profile", default="sdk", help="dsh profile (default: sdk)")
     dsh_parser.add_argument(
         "--dsh-home", help="Harness home (default: $DSH_HOME, else a per-user state directory)"
@@ -471,39 +503,51 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.agent == "pi":
         pi_command = _pi_command(parser, args.executable)
         command = shlex.join([*pi_command, *agent_args])
-        adapter = PiAdapter(
-            working_dir=working_dir,
-            pi_command=pi_command,
-            cli_args=agent_args,
-            session_id=args.session_id,
-            session_dir=args.session_dir,
-            timeout=args.timeout,
-            name=name,
-            description=description,
-            skills=skills,
-        )
+        try:
+            adapter = PiAdapter(
+                working_dir=working_dir,
+                pi_command=pi_command,
+                cli_args=agent_args,
+                session_id=args.session_id,
+                session_dir=args.session_dir,
+                timeout=args.timeout,
+                name=name,
+                description=description,
+                skills=skills,
+                **_image_options(args),
+            )
+        except ValueError as error:
+            parser.error(str(error))
     elif args.agent == "codex":
         command = shlex.join([args.executable or "codex", *agent_args])
-        adapter = CodexAdapter(
-            working_dir=working_dir,
-            codex_path=args.executable or "codex",
-            cli_args=agent_args,
-            timeout=args.timeout,
-            name=name,
-            description=description,
-            skills=skills,
-        )
+        try:
+            adapter = CodexAdapter(
+                working_dir=working_dir,
+                codex_path=args.executable or "codex",
+                cli_args=agent_args,
+                timeout=args.timeout,
+                name=name,
+                description=description,
+                skills=skills,
+                **_image_options(args),
+            )
+        except ValueError as error:
+            parser.error(str(error))
     elif args.agent == "claude":
         command = shlex.join([args.executable or "claude", *agent_args])
-        adapter = ClaudeCodeAdapter(
-            working_dir=working_dir,
-            claude_path=args.executable or "claude",
-            cli_args=agent_args,
-            timeout=args.timeout,
-            name=name,
-            description=description,
-            skills=skills,
-        )
+        try:
+            adapter = ClaudeCodeAdapter(
+                working_dir=working_dir,
+                claude_path=args.executable or "claude",
+                cli_args=agent_args,
+                timeout=args.timeout,
+                name=name,
+                description=description,
+                skills=skills,
+                **_image_options(args),
+            )
+        except ValueError as error:
+            parser.error(str(error))
     elif args.agent == "antigravity":
         command = shlex.join([args.executable or "agy", *agent_args])
         adapter = AntigravityAdapter(
@@ -518,18 +562,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.agent == "omp":
         omp_command = _omp_command(parser, args.executable)
         command = shlex.join([*omp_command, *agent_args])
-        adapter = OmpAdapter(
-            working_dir=working_dir,
-            omp_command=omp_command,
-            cli_args=agent_args,
-            session_dir=args.session_dir,
-            model=args.model,
-            approval_mode=args.approval_mode,
-            timeout=args.timeout,
-            name=name,
-            description=description,
-            skills=skills,
-        )
+        try:
+            adapter = OmpAdapter(
+                working_dir=working_dir,
+                omp_command=omp_command,
+                cli_args=agent_args,
+                session_dir=args.session_dir,
+                model=args.model,
+                approval_mode=args.approval_mode,
+                timeout=args.timeout,
+                name=name,
+                description=description,
+                skills=skills,
+                **_image_options(args),
+            )
+        except ValueError as error:
+            parser.error(str(error))
     elif args.agent == "openclaw":
         command = shlex.join([args.executable or "openclaw", *agent_args])
         adapter = OpenClawAdapter(
@@ -557,21 +605,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             + ([f"provider {args.provider}"] if args.provider else [])
             + ([f"model {args.model}"] if args.model else [])
         )
-        adapter = DeepSeekHarnessAdapter(
-            working_dir=working_dir,
-            dsh_home=args.dsh_home,
-            provider=args.provider,
-            model=args.model,
-            reasoning_effort=args.reasoning_effort,
-            max_tokens=args.max_tokens,
-            profile=args.profile,
-            dsh_bin=args.executable,
-            timeout=args.timeout,
-            startup_timeout=args.startup_timeout,
-            name=name,
-            description=description,
-            skills=skills,
-        )
+        try:
+            adapter = DeepSeekHarnessAdapter(
+                working_dir=working_dir,
+                dsh_home=args.dsh_home,
+                provider=args.provider,
+                model=args.model,
+                reasoning_effort=args.reasoning_effort,
+                max_tokens=args.max_tokens,
+                profile=args.profile,
+                dsh_bin=args.executable,
+                timeout=args.timeout,
+                startup_timeout=args.startup_timeout,
+                name=name,
+                description=description,
+                skills=skills,
+                **_image_options(args),
+            )
+        except ValueError as error:
+            parser.error(str(error))
     else:  # pragma: no cover - argparse limits this to registered subcommands
         raise AssertionError(f"unsupported agent: {args.agent}")
 

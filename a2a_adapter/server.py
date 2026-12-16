@@ -25,6 +25,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
+from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -68,6 +69,7 @@ from starlette.middleware import Middleware
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from ._sdk_privacy import SDKLogScope, protect_sdk_routes
 from .base_adapter import BaseA2AAdapter
 from .executor import AdapterAgentExecutor
 
@@ -365,6 +367,23 @@ class _BearerAuthMiddleware:
         return False
 
 
+def _check_card_images(adapter: BaseA2AAdapter, card: AgentCard) -> None:
+    allowed = getattr(getattr(adapter, "_image_policy", None), "mime_types", None)
+    if type(allowed) is not tuple:
+        return
+
+    def check(modes) -> None:
+        for mode in modes:
+            mime = mode.strip().lower()
+            major = mime.partition(";")[0].partition("/")[0].strip()
+            if fnmatchcase("image", major) and mime not in allowed:
+                raise ValueError(f"Agent card input mode {mode!r} exceeds the image input policy")
+
+    check(card.default_input_modes)
+    for skill in card.skills:
+        check(skill.input_modes)
+
+
 def _check_card_push(agent_card: AgentCard, push_notifications: bool | None) -> None:
     card_push = bool(agent_card.capabilities.push_notifications)
     if push_notifications is not None and push_notifications != card_push:
@@ -569,6 +588,7 @@ def to_a2a(
         agent_card = build_agent_card(adapter, **card_overrides)
     else:
         _check_card_push(agent_card, push_notifications)
+        _check_card_images(adapter, agent_card)
         if auth_token is not None and not agent_card.security_schemes:
             logger.debug("auth_token is set but the given agent card declares no security scheme")
 
@@ -613,10 +633,11 @@ def to_a2a(
     routes.extend(_create_compat_agent_card_routes(agent_card))
     routes.extend(create_jsonrpc_routes(handler, rpc_url="/", enable_v0_3_compat=True))
     routes.extend(create_rest_routes(handler, enable_v0_3_compat=True))
+    protect_sdk_routes(routes)
 
     middleware = []
     if auth_token is not None:
-        # Outermost: the activity middleware buffers and (at --debug) logs
+        # Outermost: the activity middleware inspects and (at --debug) logs
         # request bodies, so it must never see an unauthenticated payload.
         on_reject = activity.request_rejected if activity is not None else None
         middleware.append(Middleware(_BearerAuthMiddleware, token=auth_token, on_reject=on_reject))
@@ -624,6 +645,7 @@ def to_a2a(
         from .terminal import ActivityMiddleware
 
         middleware.append(Middleware(ActivityMiddleware, log=activity))
+    middleware.append(Middleware(SDKLogScope))
 
     return Starlette(routes=routes, lifespan=_lifespan, middleware=middleware)
 
@@ -945,7 +967,7 @@ def build_agent_card(
     if card_signatures:
         extra_fields["signatures"] = card_signatures
 
-    return AgentCard(
+    card = AgentCard(
         **security,
         **extra_fields,
         name=overrides.get("name", meta.name or type(adapter).__name__),
@@ -993,3 +1015,5 @@ def build_agent_card(
         documentation_url=overrides.get("documentation_url", meta.documentation_url),
         icon_url=overrides.get("icon_url", meta.icon_url),
     )
+    _check_card_images(adapter, card)
+    return card

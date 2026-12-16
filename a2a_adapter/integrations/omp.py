@@ -30,19 +30,26 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import suppress
 from typing import Any
 
+from .._image_input import (
+    ImageInputPolicy,
+    RpcTurnGate,
+    model_supports_images,
+)
 from ..base_adapter import (
     AdapterMetadata,
     BaseA2AAdapter,
+    _cancel_and_wait,
     _child_env,
     _forget_own_group,
     _forget_own_group_if_empty,
     _kill_process_tree,
     _owns_group,
     _spawn_cli,
+    _spawn_owned,
     _wait_reaped,
     default_state_dir,
 )
-from ..exceptions import CancelledByAdapterError, UserFacingError
+from ..exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +62,25 @@ _SETTLE_POLL_INTERVAL = 0.2  # between get_state calls while waiting for omp to 
 _EXIT_DRAIN = 0.5  # how long frames omp wrote before exiting may still be dispatched
 _STDERR_WAIT = 1.0  # how long a startup failure waits for omp's stderr
 _STDOUT_LIMIT = 10 * 1024 * 1024  # longest JSONL line read from omp
+_DEFAULT_IMAGE_INPUT_LIMIT = 64 * 1024 * 1024
+
+
+def _validate_omp_image_args(cli_args: Sequence[str]) -> None:
+    if not any(arg == "--no-extensions" for arg in cli_args):
+        raise ValueError(
+            "omp image_input requires --no-extensions in cli_args so extensions cannot "
+            "consume or replace image prompts."
+        )
+    for arg in cli_args:
+        name = arg.split("=", 1)[0]
+        if name in {
+            "-e",
+            "--extension",
+            "--trusted-extension",
+            "--hook",
+            "--plugin-dir",
+        }:
+            raise ValueError("omp image_input cannot be combined with extension or hook flags.")
 
 
 class OmpRpcError(RuntimeError):
@@ -95,6 +121,10 @@ class OmpCostCapError(OmpTurnError, UserFacingError):
 
 class OmpTurnTimeoutError(OmpRpcError, UserFacingError):
     """The omp turn exceeded its configured timeout."""
+
+
+class OmpImageInputError(OmpRpcError, UserFacingError):
+    """A fixed, client-safe error for an image turn omp could not confirm."""
 
 
 class OmpProcessLostError(OmpRpcError):
@@ -154,6 +184,7 @@ class _Turn:
         self.abort: _Abort | None = None
         self.detached = False  # no generator reads the text any more
         self.emitted = False  # any text was queued
+        self.images_expected = 0
 
     @property
     def done(self) -> bool:
@@ -195,7 +226,7 @@ class _Turn:
         return True
 
 
-def _result_outcome(result: dict[str, Any] | None) -> BaseException | None:
+def _result_outcome(result: dict[str, Any] | None, *, image_mode: bool) -> BaseException | None:
     """The outcome of a ``prompt_result``: None when completed."""
     result = result or {}
     status = result.get("status")
@@ -205,13 +236,14 @@ def _result_outcome(result: dict[str, Any] | None) -> BaseException | None:
         return OmpTurnAbortedError("omp aborted the turn")
     error = result.get("error")
     error = error if isinstance(error, dict) else {}
-    message = str(error.get("message") or "").strip()
+    message = "" if image_mode else str(error.get("message") or "").strip()
     if status == "error":
         if error.get("code") == "cost_cap":
             logger.warning("omp stopped at its cost cap: %s", message or "limit reached")
             return OmpCostCapError("omp stopped at its cost cap")
         return OmpTurnError(f"omp turn failed: {message}" if message else "omp turn failed")
-    return OmpTurnError(f"omp ended the turn with an unknown status {status!r}")
+    detail = "" if image_mode else f" {status!r}"
+    return OmpTurnError(f"omp ended the turn with an unknown status{detail}")
 
 
 def _run_outcome(messages: Any) -> BaseException | None:
@@ -255,6 +287,8 @@ class OmpRpcProcess:
         timeout: float = 600,
         startup_timeout: float = 30,
         cancel_grace_timeout: float = 10,
+        image_mode: bool = False,
+        max_input_bytes: int = _DEFAULT_IMAGE_INPUT_LIMIT,
     ) -> None:
         if isinstance(command, str):
             raise TypeError("command must be a sequence of arguments, not a string")
@@ -279,6 +313,8 @@ class OmpRpcProcess:
         self.timeout = timeout
         self.startup_timeout = startup_timeout
         self.cancel_grace_timeout = cancel_grace_timeout
+        self.image_mode = image_mode
+        self.max_input_bytes = max_input_bytes
 
         self.session_id: str | None = None
         self.resumed: bool | None = None
@@ -360,9 +396,10 @@ class OmpRpcProcess:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.startup_timeout
         try:
-            self._process = await _spawn_cli(
+            self._process = await _spawn_owned(
                 create_subprocess_exec,
                 *args,
+                _spawner=_spawn_cli,
                 stdin=PIPE,
                 stdout=PIPE,
                 stderr=PIPE,
@@ -463,7 +500,7 @@ class OmpRpcProcess:
         self._kill_once()
         if self._stderr_task is not None:
             await asyncio.wait({self._stderr_task}, timeout=_STDERR_WAIT)
-        detail = self._startup_notice or self._stderr_text()
+        detail = None if self.image_mode else (self._startup_notice or self._stderr_text())
         message = f"omp's ready frame was not received ({reason})"
         if detail:
             message += f": {detail}"
@@ -535,6 +572,8 @@ class OmpRpcProcess:
                 future.exception()  # read, so asyncio does not log it
 
         if not response.get("success", False):
+            if self.image_mode:
+                raise OmpCommandError("omp rejected an RPC command")
             error = response.get("error") or "unknown omp RPC error"
             raise OmpCommandError(f"omp rejected {kind!r}: {error}")
         return response
@@ -565,7 +604,14 @@ class OmpRpcProcess:
 
     # ──── Turns ────
 
-    async def prompt(self, message: str) -> AsyncGenerator[str, None]:
+    async def prompt(
+        self,
+        message: str,
+        images: Sequence[dict[str, str]] | None = None,
+        *,
+        deadline: float | None = None,
+        can_send: Callable[[], None] | None = None,
+    ) -> AsyncGenerator[str, None]:
         """Run one prompt, yielding its text until omp ends the turn.
 
         Closing or cancelling the generator before the end aborts the turn
@@ -581,12 +627,24 @@ class OmpRpcProcess:
         loop = asyncio.get_running_loop()
         turn = _Turn(self._next_id())
         self._active = turn
-        turn.deadline = loop.time() + self.timeout
+        turn.images_expected = len(images or ())
+        turn.deadline = deadline if deadline is not None else loop.time() + self.timeout
         turn.timer = loop.call_at(turn.deadline, self._on_turn_deadline, turn)
         try:
-            await self._write_prompt(turn, message)
+            await self._write_prompt(
+                turn,
+                message,
+                images=images,
+                can_send=can_send,
+            )
             while True:
                 item = await turn.out.get()
+                if images and loop.time() >= turn.deadline:
+                    if not turn.done:
+                        self._on_turn_deadline(turn)
+                    if turn.outcome is None:
+                        turn.outcome = OmpTurnTimeoutError("omp image turn timed out")
+                    break
                 if item is _END:
                     break
                 yield item
@@ -606,11 +664,23 @@ class OmpRpcProcess:
         if turn.outcome is not None:
             raise turn.outcome
 
-    async def _write_prompt(self, turn: _Turn, message: str) -> None:
+    async def _write_prompt(
+        self,
+        turn: _Turn,
+        message: str,
+        *,
+        images: Sequence[dict[str, str]] | None = None,
+        can_send: Callable[[], None] | None = None,
+    ) -> None:
         process = self._process
         assert process is not None and process.stdin is not None
-        payload = {"type": "prompt", "id": turn.id, "message": message}
+        payload: dict[str, Any] = {"type": "prompt", "id": turn.id, "message": message}
+        if images:
+            payload["images"] = list(images)
         encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode()
+        if images and len(encoded) - 1 > self.max_input_bytes:
+            turn.finish(OmpImageInputError("The image request exceeds the RPC input limit."))
+            return
         try:
             async with self._write_lock:
                 if turn.state is not _State.NEW:
@@ -622,12 +692,19 @@ class OmpRpcProcess:
                         )
                     )
                     return
+                if can_send is not None:
+                    can_send()
+                if images and asyncio.get_running_loop().time() >= turn.deadline:
+                    turn.finish(OmpTurnTimeoutError("omp image turn timed out"))
+                    return
                 process.stdin.write(encoded)
                 turn.state = _State.SENT  # a cancel during the drain knows the line is out
                 # Bounded on its own: a parse error can end the turn (and its
                 # timer) while the line is still being written.
                 async with asyncio.timeout_at(turn.deadline):
                     await process.stdin.drain()
+        except (AgentTimeoutError, CancelledByAdapterError) as error:
+            turn.finish(error)
         except TimeoutError:
             turn.finish(OmpTurnTimeoutError(f"omp turn timed out after {self.timeout} seconds"))
             if self._kill_once():
@@ -817,14 +894,14 @@ class OmpRpcProcess:
                 try:
                     line = await process.stdout.readline()
                 except ValueError as error:  # a line over the limit
-                    self._protocol_failure(f"omp emitted an oversized JSONL line: {error}")
+                    self._protocol_failure("omp emitted an oversized JSONL line", error)
                     return
                 if not line:
                     return
                 try:
                     value = json.loads(line.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                    self._protocol_failure(f"omp emitted malformed JSONL: {error}")
+                    self._protocol_failure("omp emitted malformed JSONL", error)
                     return
                 if not isinstance(value, dict):
                     self._protocol_failure("omp emitted a JSONL record that was not an object")
@@ -833,9 +910,11 @@ class OmpRpcProcess:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            self._protocol_failure(f"omp stdout reader failed: {error}")
+            self._protocol_failure("omp stdout reader failed", error)
 
-    def _protocol_failure(self, message: str) -> None:
+    def _protocol_failure(self, message: str, error: Exception | None = None) -> None:
+        if error is not None and not self.image_mode:
+            message = f"{message}: {error}"
         self._signal_failure(OmpProtocolError(message))
         self._kill_once()
 
@@ -850,11 +929,12 @@ class OmpRpcProcess:
                 text = str(frame.get("message") or "")
                 if frame.get("level") == "error" and text:
                     self._startup_notice = text
-                else:
+                elif not self.image_mode:
                     logger.info("omp notice before ready: %s", text)
             else:
+                detail = "unexpected" if self.image_mode else repr(kind)
                 ready.set_exception(
-                    OmpProtocolError(f"omp's first frame was {kind!r}, not 'ready'")
+                    OmpProtocolError(f"omp's first frame was {detail}, not 'ready'")
                 )
             return
 
@@ -892,22 +972,34 @@ class OmpRpcProcess:
         """
         if frame.get("command") != "parse" or frame.get("success", True):
             return
-        error = frame.get("error") or "unknown error"
+        detail = self._command_detail(frame)
         turn = self._active
         if turn is not None and turn.state is _State.SENT:
-            turn.finish(OmpCommandError(f"omp could not read the prompt: {error}"))
+            turn.finish(OmpCommandError(f"omp could not read the prompt{detail}"))
         else:
-            logger.warning("omp could not parse a command: %s", error)
+            logger.warning("omp could not parse a command%s", detail)
+
+    def _command_detail(self, frame: dict[str, Any]) -> str:
+        # The same process handles later text turns; diagnostics may echo
+        # bytes from a previous image turn, even without a correlated id.
+        if self.image_mode:
+            return ""
+        return f": {frame.get('error') or 'unknown error'}"
 
     def _on_prompt_reply(self, turn: _Turn, frame: dict[str, Any]) -> None:
         if turn.state not in (_State.NEW, _State.SENT):
             return
         if not frame.get("success", False):
-            error = frame.get("error") or "unknown error"
-            turn.finish(OmpCommandError(f"omp rejected the prompt: {error}"))
+            turn.finish(OmpCommandError(f"omp rejected the prompt{self._command_detail(frame)}"))
             return
         data = frame.get("data")
         invoked = data.get("agentInvoked") if isinstance(data, dict) else None
+        if invoked is False and turn.images_expected:
+            turn.collected.clear()
+            turn.finish(
+                OmpImageInputError("omp handled the image prompt locally instead of running it.")
+            )
+            return
         if isinstance(invoked, bool):
             # A slash command: what it printed before its reply is its output.
             # A plain prompt's reply has no data, so output seen before it
@@ -947,7 +1039,7 @@ class OmpRpcProcess:
                 turn.state = _State.POST_RESULT
                 turn.wake()
             else:
-                turn.finish(_result_outcome(frame))
+                turn.finish(_result_outcome(frame, image_mode=self.image_mode))
         elif kind == "agent_end":
             # A wake-up run ended. isTerminal:false is a pause: more follows.
             if state is _State.POST_RESULT and frame.get("isTerminal") is not False:
@@ -955,14 +1047,20 @@ class OmpRpcProcess:
         elif kind == "session_settled":
             # Before the result it can only be an earlier turn's.
             if state is _State.POST_RESULT:
-                turn.finish(_result_outcome(turn.result) or turn.wake_up_failure)
+                wake = turn.wake_up_failure
+                if self.image_mode and isinstance(wake, OmpTurnError):
+                    wake = OmpTurnError("omp background run failed")
+                turn.finish(_result_outcome(turn.result, image_mode=self.image_mode) or wake)
 
     def _on_abort_reply(self, turn: _Turn, frame: dict[str, Any]) -> None:
         record = turn.abort
         if record is None:
             return
         if not frame.get("success", False):
-            logger.warning("omp rejected an abort: %s", frame.get("error"))
+            if self.image_mode:
+                logger.warning("omp rejected an abort")
+            else:
+                logger.warning("omp rejected an abort: %s", frame.get("error"))
         record.acked = True
         record.wake.set()
 
@@ -978,7 +1076,10 @@ class OmpRpcProcess:
         except Exception as error:
             # While omp exits, frames it wrote are still dispatched: keep reading.
             log = logger.warning if self.is_running else logger.debug
-            log("Could not answer omp's %s request: %s", method, error)
+            if self.image_mode:
+                log("Could not answer omp's extension UI request")
+            else:
+                log("Could not answer omp's %s request: %s", method, error)
 
     async def _read_stderr(self) -> None:
         process = self._process
@@ -987,13 +1088,17 @@ class OmpRpcProcess:
             try:
                 chunk = await process.stderr.read(8192)
             except Exception as error:  # stderr is only kept for messages
-                logger.debug("omp stderr reader stopped: %s", error)
+                if not self.image_mode:
+                    logger.debug("omp stderr reader stopped: %s", error)
                 return
             if not chunk:
                 return
-            self._stderr_tail.append(chunk)
+            if not self.image_mode:
+                self._stderr_tail.append(chunk)
 
     def _stderr_text(self) -> str:
+        if self.image_mode:
+            return ""
         return b"".join(self._stderr_tail).decode("utf-8", errors="replace")[-2000:].strip()
 
     async def _watch_exit(self) -> None:
@@ -1010,9 +1115,10 @@ class OmpRpcProcess:
                     await asyncio.wait({self._stdout_task}, timeout=_EXIT_DRAIN)
                 if not self._closing and self._failure is None:
                     message = f"omp RPC process exited with code {process.returncode}"
-                    stderr = self._stderr_text()
-                    if stderr:
-                        logger.error("%s; stderr tail: %s", message, stderr)
+                    if not self.image_mode:
+                        stderr = self._stderr_text()
+                        if stderr:
+                            logger.error("%s; stderr tail: %s", message, stderr)
                     self._signal_failure(_ProcessExitedError(message))
                 return
             await asyncio.sleep(_GROUP_POLL_INTERVAL)
@@ -1186,6 +1292,8 @@ class OmpAdapter(BaseA2AAdapter):
         provider: dict | None = None,
         documentation_url: str | None = None,
         icon_url: str | None = None,
+        image_input: bool = False,
+        image_mime_types: Sequence[str] | None = None,
         _rpc_factory: Callable[[], OmpRpcProcess] | None = None,
     ) -> None:
         if isinstance(omp_command, str):
@@ -1195,6 +1303,9 @@ class OmpAdapter(BaseA2AAdapter):
         if "--" in (cli_args or []):
             # The adapter's own flags follow cli_args: omp would read them as prompt text.
             raise ValueError("cli_args must not contain '--'")
+        self._image_policy = ImageInputPolicy(image_input, image_mime_types)
+        if image_input:
+            _validate_omp_image_args(cli_args or ())
 
         self.working_dir = working_dir
         self.omp_command = list(omp_command or ["omp"])
@@ -1221,9 +1332,11 @@ class OmpAdapter(BaseA2AAdapter):
         self._starting_rpc: OmpRpcProcess | None = None  # set while it starts
         self._rpc_factory = _rpc_factory
         self._startup_lock = asyncio.Lock()
-        self._turn_lock = asyncio.Lock()
+        self._turn_gate = RpcTurnGate()
         self._active_task_id: str | None = None
         self._cancelled_tasks: set[str] = set()
+        self._checking_task_id: str | None = None
+        self._checking_request: asyncio.Task | None = None
         self._bound_context_id: str | None = None
         self._closed = False
 
@@ -1238,19 +1351,74 @@ class OmpAdapter(BaseA2AAdapter):
         task_id = context.task_id if context else (context_id or "_direct")
 
         self._raise_if_cancelled(task_id)
-        async with self._turn_lock:
+        async with self._turn_gate.enter(
+            task_id, context, self._image_policy, user_input, self.timeout
+        ) as (user_input, image_blocks, deadline):
             self._raise_if_cancelled(task_id)
             self._bind_context(context_id)
-            rpc = await self._ensure_started()
+            if image_blocks:
+                self._checking_task_id = task_id
+
+                async def check() -> OmpRpcProcess:
+                    rpc = await self._ensure_started_within(deadline)
+                    # A cancel during startup marked the task but found no turn.
+                    self._raise_if_cancelled(task_id)
+                    state = await self._image_state(rpc, deadline)
+                    self._raise_if_cancelled(task_id)
+                    if not model_supports_images(state):
+                        raise UserFacingError("The active model does not support image input.")
+                    self._raise_if_cancelled(task_id)
+                    return rpc
+
+                request = asyncio.create_task(check())
+                self._checking_request = request
+                try:
+                    rpc = await request
+                except asyncio.CancelledError:
+                    if task_id in self._cancelled_tasks:
+                        self._cancelled_tasks.discard(task_id)
+                        raise CancelledByAdapterError(f"Task {task_id} was cancelled") from None
+                    if self._closed:
+                        raise RuntimeError("OmpAdapter is closed") from None
+                    raise
+                finally:
+                    self._checking_request = None
+                    self._checking_task_id = None
+            else:
+                rpc = await self._ensure_started()
             # A cancel during startup marked the task but found no turn.
             self._raise_if_cancelled(task_id)
+            if self._closed:
+                raise RuntimeError("OmpAdapter is closed")
             self._active_task_id = task_id
-            inner = rpc.prompt(user_input)
+
+            def can_send() -> None:
+                if task_id in self._cancelled_tasks:
+                    raise CancelledByAdapterError(f"Task {task_id} was cancelled")
+
+            inner = (
+                rpc.prompt(
+                    user_input,
+                    images=image_blocks,
+                    deadline=deadline,
+                    can_send=can_send,
+                )
+                if image_blocks
+                else rpc.prompt(user_input)
+            )
             lost = False
             try:
                 try:
                     async for chunk in inner:
                         yield chunk
+                except (OmpCommandTimeoutError, OmpTurnTimeoutError):
+                    if image_blocks:
+                        raise AgentTimeoutError(
+                            f"Command timed out after {self.timeout} seconds"
+                        ) from None
+                    raise
+                except (CancelledByAdapterError, UserFacingError):
+                    raise
                 except OmpTurnAbortedError as error:
                     if task_id in self._cancelled_tasks:
                         raise CancelledByAdapterError(f"Task {task_id} was cancelled") from error
@@ -1259,6 +1427,12 @@ class OmpAdapter(BaseA2AAdapter):
                     lost = True
                     if task_id in self._cancelled_tasks:
                         raise CancelledByAdapterError(f"Task {task_id} was cancelled") from error
+                    if image_blocks:
+                        raise RuntimeError("omp image request failed") from None
+                    raise
+                except OmpRpcError:
+                    if image_blocks:
+                        raise RuntimeError("omp image request failed") from None
                     raise
                 finally:
                     # Before the lock is released: the turn and its abort end
@@ -1282,7 +1456,12 @@ class OmpAdapter(BaseA2AAdapter):
         if context is None:
             return
         task_id = context.task_id
+        if self._turn_gate.cancel(task_id):
+            return
         self._cancelled_tasks.add(task_id)
+        if task_id == self._checking_task_id and self._checking_request is not None:
+            await _cancel_and_wait(self._checking_request)
+            return
 
         if task_id == self._active_task_id and self._rpc is not None:
             await self._rpc.abort()
@@ -1297,9 +1476,10 @@ class OmpAdapter(BaseA2AAdapter):
                 rpc.kill_now()
 
     async def close(self) -> None:
-        if self._closed:
-            return
         self._closed = True
+        if self._checking_request is not None:
+            await _cancel_and_wait(self._checking_request)
+        await self._turn_gate.close()
         starting = self._starting_rpc
         if starting is not None:
             # Ends the startup now instead of waiting for it.
@@ -1315,6 +1495,7 @@ class OmpAdapter(BaseA2AAdapter):
             name=self._name or "omp",
             description=self._description or "omp (oh-my-pi) coding agent",
             streaming=True,
+            input_modes=["text", *self._image_policy.mime_types],
             skills=self._skills,
             provider=self._provider,
             documentation_url=self._documentation_url,
@@ -1370,7 +1551,39 @@ class OmpAdapter(BaseA2AAdapter):
             timeout=self.timeout,
             startup_timeout=self.startup_timeout,
             cancel_grace_timeout=self.cancel_grace_timeout,
+            image_mode=self._image_policy.enabled,
         )
+
+    async def _ensure_started_within(self, deadline: float | None) -> OmpRpcProcess:
+        if deadline is None:
+            return await self._ensure_started()
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
+        try:
+            async with asyncio.timeout(remaining):
+                return await self._ensure_started()
+        except TimeoutError:
+            raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds") from None
+
+    async def _image_state(self, rpc: OmpRpcProcess, deadline: float | None) -> dict[str, Any]:
+        if deadline is None:
+            timeout = None
+        else:
+            timeout = deadline - asyncio.get_running_loop().time()
+            if timeout <= 0:
+                raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
+        try:
+            return await rpc.request({"type": "get_state"}, timeout=timeout)
+        except OmpCommandTimeoutError:
+            await asyncio.shield(rpc.close())
+            if self._rpc is rpc:
+                self._rpc = None
+            raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds") from None
+        except (OmpRpcError, OSError):
+            if self._closed:
+                raise RuntimeError("OmpAdapter is closed") from None
+            raise UserFacingError("omp could not verify image input support.") from None
 
     def _bind_context(self, context_id: str | None) -> None:
         if not self.enforce_single_context or context_id is None:

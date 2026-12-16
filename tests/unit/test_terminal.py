@@ -1,6 +1,7 @@
 """Tests for the terminal display: startup card, activity rail and log routing."""
 
 import io
+import json
 import logging
 import re
 from datetime import datetime
@@ -738,6 +739,40 @@ class TestMultiLineErrors:
         assert lines[2].strip("│ ") == "stderr line two"
 
 
+@pytest.mark.parametrize("label", ["request", "response", "event"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"parts":[{"raw":"SECRET"}]}',
+        '{"result":{"history":[{"parts":[{"kind":"file","file":{"bytes":"SECRET"}}]}]}}',
+        '{"parts":[{"file":{"fileWithBytes":"SECRET"}}]}',
+        '{"parts":[{"url":"https://example.invalid/SECRET"}]}',
+        '{"parts":[{"raw":"SECRET"',
+        "SECRET is not JSON",
+    ],
+)
+def test_debug_payload_never_formats_attachment_or_malformed_bytes(label, raw):
+    log, stream, _ = _log(verbosity=Verbosity.DEBUG)
+    log.payload(label, raw.encode())
+    assert "SECRET" not in stream.getvalue()
+    assert "omitted" in stream.getvalue()
+
+
+def test_debug_skips_an_oversized_split_event_and_resumes_at_the_next_one(monkeypatch):
+    from a2a_adapter import terminal
+
+    monkeypatch.setattr(terminal, "_PAYLOAD_LIMIT", 48)
+    log, stream, _ = _log(verbosity=Verbosity.DEBUG)
+    middleware = terminal.ActivityMiddleware(app=None, log=log)
+    request = terminal._RequestActivity("message/stream", "POST", "/", None, 0.0)
+    middleware._feed_sse(request, b'data: {"raw":"SECRET' + b"x" * 110)
+    middleware._feed_sse(request, b'"}\r\n\r')
+    middleware._feed_sse(request, b'\ndata: {"text":"answer"}\r\n\r\n')
+    assert "SECRET" not in stream.getvalue()
+    assert "omitted" in stream.getvalue()
+    assert "answer" in stream.getvalue()
+
+
 def test_sse_events_split_inside_a_character_survive():
     from a2a_adapter.terminal import ActivityMiddleware, _RequestActivity
 
@@ -750,6 +785,99 @@ def test_sse_events_split_inside_a_character_survive():
     middleware._feed_sse(request, data[cut:])
     assert "café" in stream.getvalue()
     assert "\ufffd" not in stream.getvalue()
+
+
+def test_large_sse_events_keep_error_and_task_state_without_payload(monkeypatch):
+    from a2a_adapter import terminal
+
+    monkeypatch.setattr(terminal, "_PAYLOAD_LIMIT", 120)
+    log, stream, _ = _log(verbosity=Verbosity.DEBUG)
+    middleware = terminal.ActivityMiddleware(app=None, log=log)
+    error_request = terminal._RequestActivity("message/stream", "POST", "/", None, 0.0)
+    error_event = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": "1",
+            "error": {"message": "bad request", "padding": "SECRET" * 100},
+        }
+    ).encode()
+    middleware._feed_sse(error_request, b"data: " + error_event + b"\r\n\r\n")
+    assert error_request.error == "bad request"
+    assert "SECRET" not in stream.getvalue()
+
+    state_request = terminal._RequestActivity("message/stream", "POST", "/", None, 0.0)
+    state_event = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "result": {
+                "task": {
+                    "id": "t1",
+                    "contextId": "c1",
+                    "status": {"state": "TASK_STATE_FAILED"},
+                    "history": [{"parts": [{"raw": "SECRET" * 100}]}],
+                }
+            },
+        }
+    ).encode()
+    middleware._feed_sse(state_request, b"data: " + state_event + b"\n\n")
+    assert state_request.state == "failed"
+    assert "SECRET" not in stream.getvalue()
+
+
+@pytest.mark.parametrize("width", [127, 2054])
+def test_oversized_payload_skips_long_escaped_field_and_keeps_next_id(width):
+    from a2a_adapter.terminal import _PayloadProjection
+
+    projection = _PayloadProjection()
+    payload = json.dumps(
+        {"id": '"' * 2048, "params": {"message": {"messageId": 'm"1\\\\'}}}
+    ).encode()
+    for start in range(0, len(payload), width):
+        projection.feed(payload[start : start + width])
+    summary = projection.finish()
+    assert summary == {"params": {"message": {"messageId": 'm"1\\\\'}}}
+
+
+def test_payload_projection_bounds_depth_literals_and_json_types():
+    from a2a_adapter import terminal
+
+    deep = terminal._PayloadProjection()
+    deep.feed(b"[" * 100_000)
+    assert not deep.valid
+    assert len(deep._stack) <= deep._MAX_DEPTH
+    assert deep.finish() is None
+    deep.feed(b"x" * 10_000)
+    assert not deep.valid
+
+    literal = terminal._PayloadProjection()
+    literal.feed(b'{"jsonrpc":"2.0","id":' + b"9" * 100_000 + b"}")
+    assert len(literal._literal_parts) <= literal._MAX_LITERAL
+    summary = literal.finish()
+    assert summary == {"jsonrpc": "2.0"}
+
+    null_id = terminal._PayloadProjection()
+    null_id.feed(
+        b'{"jsonrpc":"2.0","method":"tasks/get","params":{"id":null,"pad":"' + b"x" * 500 + b'"}}'
+    )
+    summary = null_id.finish()
+    assert summary is not None
+    assert terminal.classify_request("POST", "/", summary) == ("tasks/get", None)
+
+    null_error = terminal._PayloadProjection()
+    null_error.feed(
+        b'{"jsonrpc":"2.0","error":{"message":null,"code":-32602,"pad":"' + b"x" * 500 + b'"}}'
+    )
+    summary = null_error.finish()
+    assert summary is not None
+    assert summary["error"]["code"] == -32602
+    assert "message" not in summary["error"]
+    assert terminal._error_message(summary, 400) == "-32602"
+
+    empty_error = terminal._PayloadProjection()
+    empty_error.feed(b'{"error":null,"pad":"' + b"x" * 500 + b'"}')
+    summary = empty_error.finish()
+    assert summary is not None
+    assert terminal._error_message(summary, 400) == "HTTP 400"
 
 
 def test_uninstall_restores_uvicorn_access_logger():

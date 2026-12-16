@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import httpx
@@ -18,7 +19,7 @@ import httpx
 from tests.omp_fake import FakeOmp
 
 from .cli_lifecycle import rpc_executable, scenario_antigravity, scenario_pi
-from .contracts import expect_card, expect_reply
+from .contracts import expect_card, expect_reply, raw_part
 from .gateways import scenario_dsh, scenario_dsh_headless, scenario_openclaw
 from .harness import (
     CARD_PATH,
@@ -57,6 +58,14 @@ async def scenario_claude(ws: Workspace) -> None:
             card = await expect_card(client, streaming=True)
             expect(card["name"] == server.name, f"unexpected card: {card}")
             expect("Claude Code" in card.get("description", ""), f"unexpected card: {card}")
+            expect(card["defaultInputModes"] == ["text"], "image input enabled by default")
+
+        async with check("claude: disabled attachments never run the text part"):
+            pids = ws.all_pids()
+            task = await send(client, [{"text": "hello"}, raw_part(b"not an image", "image/png")])
+            expect(task["status"]["state"] == "TASK_STATE_FAILED", "attachment accepted")
+            expect("not enabled" in status_text(task["status"]), "missing opt-in guidance")
+            expect(ws.all_pids() == pids, "agent ran despite disabled attachments")
 
         async with check("claude: message returns a completed task"):
             task = await send(client, "mode:reply hello")
@@ -353,7 +362,10 @@ SCENARIOS = {
 }
 
 
-async def run(selected: list[str]) -> int:
+Scenario = Callable[[Workspace], Awaitable[None]]
+
+
+async def run(selected: dict[str, Scenario]) -> int:
     start = time.monotonic()
     # SIGTERM or SIGHUP (e.g. a harness timing the run out) unwinds like
     # Ctrl+C, so every server is stopped and the temp dir removed.
@@ -363,9 +375,9 @@ async def run(selected: list[str]) -> int:
     with tempfile.TemporaryDirectory(prefix="a2a-verify-smoke-") as root:
         ws = Workspace(Path(root))
         try:
-            for name in selected:
+            for name, scenario in selected.items():
                 async with check(f"{name}: scenario ran to the end"):
-                    await SCENARIOS[name](ws)
+                    await scenario(ws)
             async with check("no fake-agent process left alive"):
                 alive = await ws.wait_dead(ws.all_pids(), timeout=1.0)
                 expect(not alive, f"still alive: {alive}")
@@ -380,6 +392,18 @@ async def run(selected: list[str]) -> int:
     return 1 if failed else 0
 
 
+def run_scenarios(
+    parser: argparse.ArgumentParser, scenarios: dict[str, Scenario], pattern: str
+) -> int:
+    if os.name != "posix":
+        print("verify needs POSIX (process groups); skipping", file=sys.stderr)
+        return 1
+    selected = {name: scenario for name, scenario in scenarios.items() if pattern in name}
+    if not selected:
+        parser.error(f"no scenario matches {pattern!r}; have {', '.join(scenarios)}")
+    return asyncio.run(run(selected))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("-k", default="", help="run only scenarios whose name contains this")
@@ -390,13 +414,7 @@ def main() -> int:
     if args.serve_input_required:
         serve_input_required(args.port, args.name)
         return 0
-    if os.name != "posix":
-        print("verify needs POSIX (process groups); skipping", file=sys.stderr)
-        return 1
-    selected = [name for name in SCENARIOS if args.k in name]
-    if not selected:
-        parser.error(f"no scenario matches {args.k!r}; have {', '.join(SCENARIOS)}")
-    return asyncio.run(run(selected))
+    return run_scenarios(parser, SCENARIOS, args.k)
 
 
 if __name__ == "__main__":

@@ -100,6 +100,7 @@ async def _send_follow_up(
     store: _ObservedTaskStore,
     release_first: asyncio.Event,
     monkeypatch: pytest.MonkeyPatch,
+    padding: int = 0,
 ) -> None:
     """Queues a reply while the first turn is active and waits for the SDK workers."""
     follow_up_answered = asyncio.Event()
@@ -123,15 +124,15 @@ async def _send_follow_up(
         await execute(executor, context, queue)
 
     def message(method: str, text: str, **extra: str):
-        payload = _payload(
-            method,
-            message={
-                "role": "user",
-                "messageId": text,
-                "parts": [{"kind": "text", "text": text}],
-                **extra,
-            },
-        )
+        message = {
+            "role": "user",
+            "messageId": text,
+            "parts": [{"kind": "text", "text": text}],
+            **extra,
+        }
+        if padding:
+            message["metadata"] = {"pad": "P" * padding}
+        payload = _payload(method, message=message)
         return {**payload, "id": text}
 
     monkeypatch.setattr(ActiveTask, "enqueue_request", enqueue)
@@ -286,6 +287,29 @@ async def test_debug_prints_request_and_response_payloads():
 
 
 @pytest.mark.asyncio
+async def test_large_chunked_body_reaches_sdk_without_a_partial_debug_dump(monkeypatch):
+    from a2a_adapter import terminal
+
+    monkeypatch.setattr(terminal, "_PAYLOAD_LIMIT", 80)
+    app, stream = _app(EchoAdapter(), verbosity=Verbosity.DEBUG)
+    payload = _payload("message/send", "real prompt")
+    payload["params"]["message"]["metadata"] = {"secret": "PRIVATE" * 50}
+    body = json.dumps(payload).encode()
+
+    async def chunks():
+        for offset in range(0, len(body), 31):
+            yield body[offset : offset + 31]
+
+    async with _client(app) as client:
+        response = await client.post(
+            "/", content=chunks(), headers={"Content-Type": "application/json"}
+        )
+    assert "Echo: real prompt" in response.text
+    assert "PRIVATE" not in stream.getvalue()
+    assert stream.getvalue().count("large payload omitted") == 2
+
+
+@pytest.mark.asyncio
 async def test_debug_prints_stream_events():
     app, stream = _app(StreamAdapter(), verbosity=Verbosity.DEBUG)
     async with _client(app) as client:
@@ -404,6 +428,55 @@ async def test_follow_up_message_to_an_active_task_gets_its_own_rows(
 
 
 # ── Review round 3 ───────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_large_request_keeps_operation_and_follow_up_identity(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from a2a_adapter import terminal
+
+    monkeypatch.setattr(terminal, "_PAYLOAD_LIMIT", 120)
+    release_first = asyncio.Event()
+
+    class PausingAdapter(BaseA2AAdapter):
+        async def invoke(self, user_input, context_id=None, **kwargs):
+            if user_input == "one":
+                await release_first.wait()
+                return InputRequired("R one")
+            return "R " + user_input
+
+    stream = io.StringIO()
+    store = _ObservedTaskStore()
+    log = ActivityLog(stream, color=False, width=200)
+    app = to_a2a(PausingAdapter(), activity=log, task_store=store)
+    async with _client(app) as client:
+        await _send_follow_up(
+            client, "message/send", store, release_first, monkeypatch, padding=600
+        )
+    rows = _rows(stream)
+    assert any("← message/send" in row and '"one"' in row for row in rows), rows
+    two = [row for row in rows if '"two"' in row or '"R two"' in row]
+    assert len(two) == 2, rows
+    assert all("message/send" in row for row in two), rows
+
+
+@pytest.mark.asyncio
+async def test_large_task_response_keeps_status(monkeypatch: pytest.MonkeyPatch):
+    from a2a_adapter import terminal
+
+    monkeypatch.setattr(terminal, "_PAYLOAD_LIMIT", 200)
+
+    class BigAdapter(EchoAdapter):
+        async def invoke(self, user_input, context_id=None, **kwargs):
+            return "LARGE_RESPONSE_MARKER" + "x" * 1000
+
+    app, stream = _app(BigAdapter())
+    async with _client(app) as client:
+        sent = await client.post("/", json=_payload("message/send"))
+        task_id = sent.json()["result"]["id"]
+        await _settle()
+        await client.post("/", json=_payload("tasks/get", id=task_id))
+    row = [line for line in _rows(stream) if "← tasks/get" in line][-1]
+    assert "✓ completed" in row
 
 
 @pytest.mark.asyncio

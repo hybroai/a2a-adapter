@@ -207,9 +207,12 @@ class Server:
     async def _start(self, env: dict[str, str]) -> "Server":
         for _ in range(3):  # another process may grab the free port first
             self.port = free_port()
+            args = list(self.args)
+            separator = args.index("--") if "--" in args else len(args)
+            args[separator:separator] = ["--port", str(self.port), "--name", self.name]
             with open(self.log_path, "ab") as log:
                 self.proc = subprocess.Popen(
-                    [sys.executable, *self.args, "--port", str(self.port), "--name", self.name],
+                    [sys.executable, *args],
                     cwd=REPO,
                     env=env,
                     stdin=subprocess.DEVNULL,
@@ -270,7 +273,9 @@ class Server:
         return "(no log)"
 
 
-def cli_args(agent: str, ws: Workspace, *extra: str, executable: Path | None = None) -> list[str]:
+def cli_args(
+    agent: str, ws: Workspace, *extra: str, executable: Path | None = None, debug: bool = False
+) -> list[str]:
     return [
         "-m",
         "a2a_adapter.cli",
@@ -281,7 +286,7 @@ def cli_args(agent: str, ws: Workspace, *extra: str, executable: Path | None = N
         str(ws.cwd),
         "--host",
         "127.0.0.1",
-        "--quiet",
+        "--debug" if debug else "--quiet",
         *extra,
     ]
 
@@ -293,8 +298,12 @@ def rpc(method: str, params: dict) -> dict:
     return {"jsonrpc": "2.0", "id": uuid.uuid4().hex, "method": method, "params": params}
 
 
-def message(text: str, *, task_id: str | None = None, context_id: str | None = None) -> dict:
-    msg = {"role": "ROLE_USER", "messageId": uuid.uuid4().hex, "parts": [{"text": text}]}
+Prompt = str | list[dict]
+
+
+def message(text: Prompt, *, task_id: str | None = None, context_id: str | None = None) -> dict:
+    parts = [{"text": text}] if isinstance(text, str) else text
+    msg = {"role": "ROLE_USER", "messageId": uuid.uuid4().hex, "parts": parts}
     if task_id:
         msg["taskId"] = task_id
     if context_id:
@@ -318,11 +327,11 @@ async def call(client: httpx.AsyncClient, method: str, params: dict, **headers) 
     return body["result"]
 
 
-async def send(client: httpx.AsyncClient, text: str, **ids) -> dict:
+async def send(client: httpx.AsyncClient, text: Prompt, **ids) -> dict:
     return (await call(client, "SendMessage", message(text, **ids)))["task"]
 
 
-async def stream(client: httpx.AsyncClient, text: str, events: list, **ids) -> None:
+async def stream(client: httpx.AsyncClient, text: Prompt, events: list, **ids) -> None:
     """SendStreamingMessage; appends (arrival time, result) to ``events``."""
     body = rpc("SendStreamingMessage", message(text, **ids))
     async with client.stream("POST", "/", json=body, headers=V1) as resp:
@@ -336,6 +345,13 @@ async def stream(client: httpx.AsyncClient, text: str, events: list, **ids) -> N
 
 def final_status(events: list) -> dict:
     expect(bool(events), "stream sent no events")
+    for _, event in events[:-1]:
+        update = event.get("statusUpdate") or event.get("task")
+        if update:
+            state = update["status"]["state"]
+            expect(
+                state in ("TASK_STATE_SUBMITTED", "TASK_STATE_WORKING"), f"early status: {state}"
+            )
     last = events[-1][1]
     update = last.get("statusUpdate") or last.get("task")
     expect(update is not None, f"stream did not end with a status: {last}")
@@ -363,7 +379,7 @@ async def task_id_of_running(client: httpx.AsyncClient, sent: asyncio.Task) -> s
 
 
 async def cancel_mid_run(
-    ws: Workspace, client: httpx.AsyncClient, text: str, *, tag: str, **ids
+    ws: Workspace, client: httpx.AsyncClient, text: Prompt, *, tag: str, **ids
 ) -> None:
     """Cancel a blocking SendMessage only once its CLI has actually started."""
     sent = asyncio.create_task(send(client, text, **ids))
@@ -387,7 +403,7 @@ async def cancel_mid_run(
 
 
 async def cancel_mid_stream(
-    ws: Workspace, client: httpx.AsyncClient, text: str, *, tag: str | None = None, **ids
+    ws: Workspace, client: httpx.AsyncClient, text: Prompt, *, tag: str | None = None, **ids
 ) -> None:
     events: list = []
     streaming = asyncio.create_task(stream(client, text, events, **ids))

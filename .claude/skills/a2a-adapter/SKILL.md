@@ -16,6 +16,8 @@ pip install a2a-adapter[langchain]         # + LangChain
 pip install a2a-adapter[langgraph]         # + LangGraph
 pip install a2a-adapter[all]               # CrewAI + LangChain + LangGraph
 pip install a2a-adapter[deepseek-harness]  # + DeepSeek Harness SDK (not in [all])
+pip install "a2a-adapter[images]"         # + inline image validation (Claude Code, Codex, Pi, omp, dsh)
+pip install "a2a-adapter[deepseek-harness,images]"  # dsh with image input
 ```
 
 ## CLI Pattern
@@ -24,6 +26,11 @@ Expose an installed local agent without writing Python:
 
 ```bash
 a2a-adapter claude --port 9010
+a2a-adapter claude --image-input --image-mime-type image/png  # vision route, PNG only
+a2a-adapter codex --image-input --image-mime-type image/png   # local vision route, text required
+a2a-adapter pi --image-input -- --no-extensions
+a2a-adapter omp --image-input -- --no-extensions
+a2a-adapter dsh --provider deepseek-official --model deepseek-flash --image-input
 a2a-adapter codex --port 9011
 a2a-adapter antigravity --port 9014
 a2a-adapter pi --port 9012
@@ -56,16 +63,19 @@ serve_agent(adapter, host="127.0.0.1", port=9000) # Start A2A server
 | CrewAI crew | `CrewAIAdapter(crew=crew)` |
 | Claude Code CLI | `ClaudeCodeAdapter(working_dir=...)` |
 | Codex CLI | `CodexAdapter(working_dir=...)` |
+| Codex with inline images | `CodexAdapter(working_dir=..., image_input=True)` with `[images]`, a local vision-capable Codex and a nonblank text prompt |
 | Antigravity CLI (agy) | `AntigravityAdapter(working_dir=...)` |
 | Pi coding agent | `PiAdapter(working_dir=...)` |
 | omp (oh-my-pi) coding agent | `OmpAdapter(working_dir=...)` |
 | DeepSeek Harness (dsh) | `DeepSeekHarnessAdapter(working_dir=...)` |
+| DeepSeek Harness with inline images | `DeepSeekHarnessAdapter(working_dir=..., provider="deepseek-official", model="deepseek-flash", image_input=True)` with a stock SDK profile and attachment store |
 | DeepSeek Harness, one stateless task per request | `DeepSeekHarnessHeadlessAdapter(working_dir=...)` |
 | OpenClaw agent | `OpenClawAdapter(...)` |
 | Hermes Agent | `HermesAdapter(...)` |
 | Local Ollama model | `OllamaAdapter(model="llama3.2")` |
 | Any other framework | Subclass `BaseA2AAdapter`, implement `invoke()` |
 | Need streaming | Implement `stream()`, or use LangChain/LangGraph/Ollama/Claude Code/Pi/omp/Hermes/DeepSeek Harness |
+| Send inline images to Claude Code, Pi or omp | `ClaudeCodeAdapter`, `PiAdapter` or `OmpAdapter` with `image_input=True`, `[images]`, a vision model; Pi/omp also need `cli_args=["--no-extensions"]` |
 | Need multimodal output | Return `list[Part]` from `invoke()` |
 | Production deploy | `to_a2a(adapter)` -> ASGI server |
 | Config-driven | `load_adapter({"adapter": "n8n", ...})` |

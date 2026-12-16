@@ -126,7 +126,131 @@ have both finished, so unconsumed markers do not pile up. Adapters that keep
 their own per-task cancel markers (Pi, omp, DeepSeek Harness) override it.
 `timeout` bounds the whole run for both invoke and stream (a streaming CLI
 that keeps printing still stops at the deadline). The stale-session retry
-gets a fresh budget.
+gets a fresh budget for ordinary text turns. Image turns instead share one
+deadline across validation, acquisition/startup, model checks, execution
+and any permitted retry.
+
+### Claude Code inline images
+
+`ClaudeCodeAdapter` reads the original `context.message.parts` only when
+attachments are present. The optional `images` extra supplies Pillow; the
+shared policy checks MIME, count, bytes, dimensions and static image data
+before the first CLI call. The same MIME set drives the default Agent Card.
+A prebuilt card or skill may advertise fewer image types, not more; narrowing
+the advertisement does not change the adapter's own checks.
+
+Both `invoke` and `stream` use one streaming subprocess path for images.
+It sends one ordered user message on stdin with `--input-format stream-json`,
+then EOF. No image file or prompt argument is created. The wire reference is
+the [Python Agent SDK bundling Claude Code 2.1.347](https://github.com/anthropics/claude-agent-sdk-python/blob/33f3d43a285ee8ac8b1605a9074fb6d7a2970a03/src/claude_agent_sdk/_cli_version.py)
+and its [user-message transport](https://github.com/anthropics/claude-agent-sdk-python/blob/33f3d43a285ee8ac8b1605a9074fb6d7a2970a03/src/claude_agent_sdk/client.py#L307-L326).
+The offline fixture checks that contract, not a live CLI or model.
+
+An owned producer runs preparation and IO independently of the consumer
+and waits for demand after each chunk. Cancel, timeout and close can stop it
+even while a caller holds a yielded chunk. A retry rebuilds the command
+with the same stdin only for an explicit missing resumed session before
+any work; a silent failure does not qualify. Claude's raw failure details
+are withheld for image turns because stderr or an error event can echo
+the attachment. Request diagnostics must also protect raw parts before
+the executor sees them, including on requests rejected by the SDK.
+
+### Codex inline images
+
+The [Codex 0.162.1 CLI](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/exec/src/cli.rs)
+and [exec implementation](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/exec/src/lib.rs#L929-L1005)
+take local images before a text prompt. The non-streaming adapter builds
+`exec [resume ID] --json --image PATH ... -` and sends the current message's
+nonblank joined text on stdin. Image-only turns fail before file creation.
+No client filename is used, and neither stderr nor the generated command
+line is included in adapter diagnostics.
+
+Inside the context lock, a bounded worker validates the whole message
+before writing original bytes to numbered files (POSIX 0600) under a
+fresh directory (0700). Other contexts can run while the CLI uses the
+files. A missing-thread error must identify the resumed thread and be
+the only diagnostic, without any work event, to permit one fresh attempt.
+The command is rebuilt with the same paths. The turn owner waits for
+in-flight writes and late spawns, reaps a cancelled process group, and
+removes the directory before returning. The cleanup boundary is the
+adapter's temporary directory, not Codex's session store or crash recovery.
+
+### DeepSeek Harness SDK inline images
+
+The SDK adapter serializes both kinds of input under its single turn lock.
+Text remains a string. The same worker that runs the SDK validates images
+before opening a session, then builds one ordered list of text blocks and
+`{type: "image", data, mimeType}` blocks. A queued image cancellation never
+closes another turn's runtime. An active SDK cancellation interrupts the
+blocking subscription by closing the runtime. Cancelling the caller while
+the runtime is closing does not interrupt that cleanup. Only an idle exit detected
+before submission allows relaunch. A non-completed or empty image result
+fails even after streamed text. Never report raw SDK errors from an image-enabled
+runtime: a later text failure can include earlier stderr.
+
+The [rc2 SDK server](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.1-rc.2/packages/sdk/server/src/server.ts)
+uses the initialized route even for resumed sessions. The adapter requires
+the stock `deepseek-official` / `deepseek-flash` image route, with `sdk`
+or `sdk-minimal` and no explicit patches. The runtime's attachment store
+replaces encoded blocks with durable references. Runtime overrides remain
+the operator's responsibility; Python cannot inspect the resolved catalog.
+The minimum-version CI gate uses the real `0.2.1rc2` Python client over
+fake pipes and checks notification correlation as well as the wire bytes.
+It does not run a native agent or validate model inference.
+
+### Pi and omp RPC inline images
+
+The turn gate queues image requests **before** decoding, under their original
+deadline. Cancelling a queued request does not abort the active session.
+Closing waits for any in-flight decoder. Both writers recheck time while
+holding the write lock; even completed turns cannot deliver buffered image
+responses after their deadline.
+Pi retires its RPC process on rejected image prompts because uncorrelated
+events can precede the acknowledgement. Its abort grace includes writing
+the abort itself. Image-mode capability checks omit upstream diagnostics.
+RPC startup uses the owned spawn helper: even repeated cancellation waits
+for a late child to be killed and reaped before releasing its group. Cancel
+and close join the in-flight startup or model check before returning; neither
+sends a prompt. Closing during the check reports shutdown, not a model error.
+Pi's deadline callback, prompt and shutdown join the same process teardown.
+
+`PiAdapter` and `OmpAdapter` apply the same shared MIME/count/bytes/decoder
+policy under the turn lock before starting the RPC process. Text comes
+from the current request's `get_user_input()` joining rules, not the separate
+`user_input` argument; Pi and omp send text first and then the ordered image
+blocks (`{type: "image", data, mimeType}`) in one prompt JSON frame. A pure
+image request sends an empty message and the images. Their wire references
+are [Pi 1.10.0](https://github.com/earendil-works/pi/blob/4a904a4d41804ebf57cafabcd722b2be39e46239/packages/coding-agent/docs/rpc-commands.md),
+[omp 19.4.1](https://github.com/can1357/oh-my-pi/blob/v19.4.1/packages/coding-agent/src/modes/rpc/rpc-types.ts)
+and [omp 19.6.1](https://github.com/can1357/oh-my-pi/blob/v19.6.1/packages/coding-agent/src/modes/rpc/rpc-types.ts),
+RPC v1. They do not negotiate v2.
+
+Image mode requires `--no-extensions` because extensions can consume a prompt
+or replace image blocks. It rejects extension/hook flags and checks the active
+model's `get_state.data.model.input` contains `"image"` before every image
+prompt. A missing or non-list input capability is rejected; switching back to
+a visual model is allowed without restart. Slash commands are rejected for
+image prompts. Pi additionally requires the prompt response disposition
+`started`; `handled`, `queued`, missing or unknown dispositions fail and
+retire the process instead of releasing unrelated events. The Pi reader checks
+that the first user `message_start` contains the expected number of image
+blocks before accepting assistant output or settlement, and strips image data
+from queued events. This verifies the runtime received blocks, not that a
+model reasoned over them.
+
+Both RPC processes check the complete serialized prompt frame, excluding the
+trailing newline, against a 64 MiB project cap before acquiring the write lock;
+Pi also uses a 128 MiB stdout line limit in image mode (the default remains
+10 MiB). A rejected frame is never partially written and does not retire the
+process. The write lock re-checks task cancellation immediately before the
+first stdin write. Image-enabled processes drain stderr without storing a tail,
+so a later plain turn cannot surface an earlier image turn's stderr.
+omp also omits raw decoder, parse and prompt rejection diagnostics for
+the lifetime of an image-enabled process. Pi and
+omp do not replay accepted turns. Their paused streams release resources on
+close before the generator is resumed.
+
+### CLI session persistence and resume
 
 The saved session store keeps the 10,000 most recently used conversations and
 evicts the oldest first. A conversation idle behind 10,000 newer ones starts
@@ -151,7 +275,7 @@ it; there is no migration or deletion, so history relied on through the old
 shared `_default` key stays reachable by passing `"_default"` explicitly.
 
 A resumed run whose session no longer exists is retried once without resume
-and the stored session is dropped. By default that is detected only when the
+and the stored session is dropped. For text turns this is detected when the
 run failed with no output at all; an adapter can override
 `_is_stale_session_error(stdout_text, stderr_text)` to recognise its CLI's
 own message (Claude Code and Codex do). A streaming run is never retried after
@@ -330,6 +454,8 @@ a2a_adapter/
 - **Offline E2E** (`python -m tests.e2e.runtime`) — real loopback A2A servers
   against fake CLIs, a local DeepSeek SDK double and local HTTP backends.
   `tests/e2e/contracts.py` checks the same public A2A responses over both transports.
+- **Image loopback** (`uv run --extra images python -m tests.image_runtime`)
+  checks Claude, Codex, Pi, omp and dsh separately from the core-only scenarios.
 - **Live compatibility** (`.claude/skills/verify-live/`) — manual checks against
   installed CLIs, never part of pytest or CI.
 

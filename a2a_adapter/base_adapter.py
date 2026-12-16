@@ -26,8 +26,9 @@ import weakref
 from abc import ABC, abstractmethod
 from asyncio import wait_for
 from asyncio.subprocess import DEVNULL, PIPE, Process, create_subprocess_exec
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, TypeVar
 
 from a2a.types import Part
 
@@ -141,6 +142,46 @@ async def _spawn_cli(factory, *args, sweep_descendants: bool = False, **kwargs) 
     if sweep_descendants and _owns_group(proc):
         _SWEEP_DESCENDANTS.add(proc)
     return proc
+
+
+_T = TypeVar("_T")
+
+
+async def _finish_cleanup(task: asyncio.Future[_T]) -> _T:
+    """Join cleanup inside a cancellation handler, even on repeated cancel()."""
+    while not task.done():
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
+
+
+async def _cancel_and_wait(task: asyncio.Task) -> None:
+    """Cancel once; a concurrent cancellation may already be reaping resources."""
+    if not task.done() and not task.cancelling():
+        task.cancel()
+    await asyncio.wait({task})
+
+
+async def _spawn_owned(*args, _spawner: Callable = _spawn_cli, **kwargs) -> Process:
+    """A cancelled owner must still reap a child returned late by the OS."""
+    pending = asyncio.create_task(_spawner(*args, **kwargs))
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        if not pending.cancelled():
+            try:
+                proc = await _finish_cleanup(pending)
+            except OSError:
+                pass
+            else:
+                try:
+                    _kill_process_tree(proc)
+                    await _finish_cleanup(asyncio.create_task(_wait_reaped(proc)))
+                finally:
+                    _forget_own_group(proc)
+        raise
 
 
 _ProcessTable = dict[int, list[tuple[int, int]]]  # ppid -> [(pid, pgid)]
@@ -538,6 +579,8 @@ class BaseA2AAdapter(ABC):
             weakref.WeakValueDictionary()
         )
         self._active_processes: dict[str, Process] = {}
+        self._owned_turns: dict[str, asyncio.Task[None]] = {}
+        self._closing = False
         self._cancelled_tasks: set[str] = set()
         self._killed_tasks: set[str] = set()
 
@@ -666,6 +709,11 @@ class BaseA2AAdapter(ABC):
             return
         task_id = context.task_id
 
+        owner = self._owned_turns.get(task_id)
+        if owner is not None:
+            await self._stop_turns([owner])
+            return
+
         proc = self._active_processes.get(task_id)
         # A group we spawned is killed even if the CLI itself already exited:
         # its children may still be running and holding the pipes.
@@ -710,6 +758,9 @@ class BaseA2AAdapter(ABC):
         if not getattr(self, "_cli_runtime_enabled", False):
             return
 
+        self._closing = True
+        if self._owned_turns:
+            await self._stop_turns(list(self._owned_turns.values()))
         active = list(self._active_processes.items())
         logger.debug(
             "Killing subprocess trees during close: %s", [task_id for task_id, _ in active]
@@ -731,8 +782,15 @@ class BaseA2AAdapter(ABC):
         *,
         user_input: str,
         allow_retry: bool = True,
+        build_command: Callable[[], CommandResult] | None = None,
+        retry_if: Callable[[str, str], bool] | None = None,
+        deadline: float | None = None,
     ) -> str:
         """Template: spawn CLI subprocess with full lifecycle management.
+
+        Prepared turns run under ``_owned_stream``'s deadline. Their builder
+        keeps task-private resources alive across retries; never log its argv
+        or infer a stale session from a silent exit.
 
         ``context_key=None`` is a context-free (one-off) run: no saved
         session is looked up for it and the session it returns is not
@@ -747,13 +805,19 @@ class BaseA2AAdapter(ABC):
 
         # 2. Build command (subclass hook)
         self._touch_session(context_key)
-        cmd_result = self._build_command(user_input, context_key)
-        logger.debug("Executing command: %s", " ".join(cmd_result.args))
+        if build_command is None:
+            cmd_result = self._build_command(user_input, context_key)
+            logger.debug("Executing command: %s", " ".join(cmd_result.args))
+        else:
+            cmd_result = build_command()
+            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
         stdin_bytes = cmd_result.stdin.encode("utf-8") if cmd_result.stdin is not None else None
 
         # 3. Spawn
+        spawn = _spawn_owned if build_command is not None else _spawn_cli
         try:
-            proc = await _spawn_cli(
+            proc = await spawn(
                 create_subprocess_exec,
                 sweep_descendants=self._kill_detached_descendants,
                 *cmd_result.args,
@@ -774,19 +838,24 @@ class BaseA2AAdapter(ABC):
         aborted = False
         try:
             try:
+                if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                    raise asyncio.TimeoutError
                 communicate = (
                     proc.communicate(input=stdin_bytes)
                     if stdin_bytes is not None
                     else proc.communicate()
                 )
-                stdout_bytes, stderr_bytes = await wait_for(communicate, timeout=self.timeout)
+                if deadline is None:
+                    stdout_bytes, stderr_bytes = await wait_for(communicate, timeout=self.timeout)
+                else:
+                    stdout_bytes, stderr_bytes = await communicate
             except asyncio.TimeoutError:
                 aborted = True
                 _kill_process_tree(proc)
                 await _wait_reaped(proc)
                 raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
-            except asyncio.CancelledError:
-                # Task cancelled (tasks/cancel or shutdown): don't orphan the tree
+            except (asyncio.CancelledError, OSError):
+                # Cancellation or a pipe error must not orphan the tree.
                 aborted = True
                 _kill_process_tree(proc)
                 await _wait_reaped(proc)
@@ -813,7 +882,24 @@ class BaseA2AAdapter(ABC):
         # _is_stale_session_error() hook recognises. Any other stderr is a
         # real error (auth, env, CLI bug) and the session may still be valid.
         retryable = allow_retry and cmd_result.used_resume
-        if (
+        if retryable and build_command is not None:
+            if (
+                proc.returncode is not None
+                and proc.returncode >= 0
+                and retry_if is not None
+                and retry_if(stdout_text, stderr_text)
+            ):
+                self._forget_stale_session(context_key)
+                return await self._run_subprocess(
+                    context_key,
+                    task_id,
+                    user_input=user_input,
+                    allow_retry=False,
+                    build_command=build_command,
+                    deadline=deadline,
+                )
+            retryable = False
+        elif (
             retryable
             and proc.returncode is not None
             and proc.returncode > 0
@@ -825,6 +911,8 @@ class BaseA2AAdapter(ABC):
             return await self._retry_without_resume(context_key, task_id, user_input)
 
         # 7. Non-zero exit — prefer the CLI's structured error over stderr noise
+        if build_command is not None and (proc.returncode != 0 or self._extract_error(stdout_text)):
+            raise RuntimeError("Command failed during attachment processing")
         if proc.returncode != 0:
             detail = self._extract_error(stdout_text) or stderr_text or "(no stderr)"
             raise RuntimeError(f"Command failed with exit code {proc.returncode}: {detail}")
@@ -868,6 +956,75 @@ class BaseA2AAdapter(ABC):
         self._sessions.pop(context_key, None)
         self._save_sessions()
 
+    @staticmethod
+    async def _stop_turns(turns: list[asyncio.Task[None]]) -> None:
+        for turn in turns:
+            if not turn.cancelling():
+                turn.cancel()
+        await asyncio.shield(asyncio.gather(*turns, return_exceptions=True))
+
+    async def _owned_stream(
+        self,
+        task_id: str,
+        run: Callable[[float], AsyncGenerator[str, None]],
+    ) -> AsyncGenerator[str, None]:
+        """Own preparation and the subprocess independently of a paused caller.
+
+        Only one chunk can be outstanding. The deadline can interrupt the producer
+        even while the consumer is doing unrelated work between two __anext__ calls.
+        """
+        if self._closing:
+            raise RuntimeError("Adapter is closed")
+        if task_id in self._cancelled_tasks:
+            self._cancelled_tasks.discard(task_id)
+            raise CancelledByAdapterError("Task cancelled before preparation")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.timeout
+        chunks: asyncio.Queue[str | None] = asyncio.Queue(maxsize=2)
+        resume = asyncio.Event()
+        expired = False
+
+        async def produce() -> None:
+            async with contextlib.aclosing(run(deadline)) as stream:
+                async for chunk in stream:
+                    chunks.put_nowait(chunk)
+                    await resume.wait()
+                    resume.clear()
+
+        def expire() -> None:
+            nonlocal expired
+            # Never interrupt a cancellation already waiting for a decoder or child.
+            if not owner.cancelling():
+                expired = owner.cancel()
+
+        def finished(task: asyncio.Task[None]) -> None:
+            timer.cancel()
+            self._owned_turns.pop(task_id, None)
+            if not task.cancelled():
+                task.exception()  # also observe errors if the caller abandoned the stream
+            chunks.put_nowait(None)
+
+        owner = asyncio.create_task(produce())
+        timer = loop.call_at(deadline, expire)
+        self._owned_turns[task_id] = owner
+        owner.add_done_callback(finished)
+        try:
+            while (chunk := await chunks.get()) is not None:
+                if owner.done():
+                    break
+                yield chunk
+                resume.set()
+            if expired:
+                raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
+            if owner.cancelled():
+                if self._closing:
+                    raise RuntimeError("Adapter is closed")
+                raise CancelledByAdapterError("Task cancelled")
+            owner.result()
+        finally:
+            if not owner.done():
+                await self._stop_turns([owner])
+
     async def _run_subprocess_streaming(
         self,
         context_key: str | None,
@@ -875,7 +1032,9 @@ class BaseA2AAdapter(ABC):
         *,
         user_input: str,
         allow_retry: bool = True,
-    ) -> AsyncIterator[str]:
+        build_command: Callable[[], CommandResult] | None = None,
+        deadline: float | None = None,
+    ) -> AsyncGenerator[str, None]:
         """Template: stream CLI subprocess output line by line.
 
         ``context_key=None`` is context-free, as in :meth:`_run_subprocess`:
@@ -888,12 +1047,18 @@ class BaseA2AAdapter(ABC):
 
         # 2. Build command
         self._touch_session(context_key)
-        cmd_result = self._build_command(user_input, context_key)
-        logger.debug("Streaming command: %s", " ".join(cmd_result.args))
+        if build_command is None:
+            cmd_result = self._build_command(user_input, context_key)
+            logger.debug("Streaming command: %s", " ".join(cmd_result.args))
+        else:
+            cmd_result = build_command()
+            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
 
         # 3. Spawn
+        spawn = _spawn_owned if build_command is not None else _spawn_cli
         try:
-            proc = await _spawn_cli(
+            proc = await spawn(
                 create_subprocess_exec,
                 sweep_descendants=self._kill_detached_descendants,
                 *cmd_result.args,
@@ -916,7 +1081,8 @@ class BaseA2AAdapter(ABC):
         # ``yield`` and cancel the consumer at an unrelated await. Time the
         # consumer spends between chunks counts toward the deadline.
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.timeout
+        if deadline is None:
+            deadline = loop.time() + self.timeout
         self._active_processes[task_id] = proc
         yielded_any = False
 
@@ -1059,7 +1225,12 @@ class BaseA2AAdapter(ABC):
             and not yielded_any
             and (
                 stale
-                or (proc.returncode is not None and proc.returncode > 0 and not stderr_text)
+                or (
+                    build_command is None
+                    and proc.returncode is not None
+                    and proc.returncode > 0
+                    and not stderr_text
+                )
                 or (
                     proc.returncode is not None
                     and proc.returncode >= 0
@@ -1068,14 +1239,18 @@ class BaseA2AAdapter(ABC):
             )
         ):
             self._forget_stale_session(context_key)
-            # The retry gets a fresh timeout budget, as in _run_subprocess.
-            async for chunk in self._run_subprocess_streaming(
+            # Prepared turns keep the original deadline and rebuild only argv.
+            retry = self._run_subprocess_streaming(
                 context_key,
                 task_id,
                 user_input=user_input,
                 allow_retry=False,
-            ):
-                yield chunk
+                build_command=build_command,
+                deadline=deadline if build_command is not None else None,
+            )
+            async with contextlib.aclosing(retry):
+                async for chunk in retry:
+                    yield chunk
             return
 
         # Terminal state

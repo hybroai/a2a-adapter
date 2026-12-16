@@ -145,6 +145,77 @@ a2a-adapter antigravity --port 9014 -- --model <model> --mode accept-edits
 a2a-adapter openclaw --port 9008 --agent-id main --thinking high
 ```
 
+**Send images to Claude Code, Codex, Pi, omp or DeepSeek Harness.** Use a
+vision-capable model with Claude Code [streaming input](https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode),
+local Codex `exec` and `exec resume` with `--image`, Pi 1.10, omp
+19.4.1/19.6.1 RPC v1 or the DeepSeek Harness SDK (below). Image input is off
+by default. Enable it only for formats your route accepts:
+
+```bash
+pip install "a2a-adapter[images]"
+a2a-adapter claude --image-input --image-mime-type image/png --image-mime-type image/jpeg
+a2a-adapter codex --image-input --image-mime-type image/png
+a2a-adapter pi --image-input -- --no-extensions
+a2a-adapter omp --image-input -- --no-extensions
+```
+
+The same configuration in Python, and the parts an A2A client would send:
+
+```python
+from pathlib import Path
+from a2a.types import Part
+from a2a_adapter import ClaudeCodeAdapter, CodexAdapter, OmpAdapter, PiAdapter
+
+claude = ClaudeCodeAdapter(
+    working_dir=".", image_input=True, image_mime_types=["image/png", "image/jpeg"]
+)
+codex = CodexAdapter(working_dir=".", image_input=True, image_mime_types=["image/png"])
+pi = PiAdapter(
+    working_dir=".", cli_args=["--no-extensions"], image_input=True
+)
+omp = OmpAdapter(
+    working_dir=".", cli_args=["--no-extensions"], image_input=True
+)
+parts = [
+    Part(text="What changed in this screenshot?"),
+    Part(raw=Path("screen.png").read_bytes(), media_type="image/png"),
+]
+```
+
+Pi and omp require `--no-extensions`: extensions can consume a prompt or replace
+its images, so image mode does not accept discovered or explicitly loaded
+extensions. Inspect your own settings or project files before enabling image
+mode. Omit the MIME list to allow static PNG, JPEG, WebP and GIF. Enabling
+images confirms the configured model supports those formats; the server does
+not probe it. The Agent Card lists the enabled types. Before each Pi/omp image
+turn the adapter checks `get_state` and refuses a model that does not declare
+`image` input. Pi also requires `started` acknowledgement and a user message
+with the expected image count. Claude and DeepSeek Harness receive text and inline images in order;
+Pi and omp receive text joined by newlines first and then images. Codex receives
+the images first, followed by the text joined by newlines. **Codex requires
+nonblank text**; the other four accept image-only messages. URLs, animated
+images, invalid or unsupported files and attachments sent while disabled
+fail the whole request rather than running just its text.
+
+Send at most 10 images, 3 MiB each and 16 MiB total before base64, up to
+8,000 pixels per side and 16 million pixels per image. Pi and omp image JSON
+frames use a 64 MiB project input cap; Pi raises its stdout reader limit to
+128 MiB for image mode. These are safety limits, not protocol guarantees.
+Provider limits may be lower, especially with conversation history. Pi/omp
+and Claude image turns do not retry after acceptance; Pi and omp discard stderr
+for the lifetime of an image-enabled process so a later plain turn cannot
+reuse it. Set HTTP request size and concurrency limits at your proxy: the SDK
+parses the body before image validation. Native agent sessions and the server's
+task history may retain inputs.
+
+Codex is the only adapter here that needs temporary image files. Run it locally
+and use a private system temporary location without commas (Codex treats a
+comma as a path separator). Don't pass `--image`, `-i` or remote options
+after `--` in image mode. The adapter ignores client filenames and removes
+its task directory after success, error, cancellation or timeout. This does
+not remove Codex's own history or protect against a hard server kill.
+Codex remains non-streaming.
+
 The adapters send each prompt to Codex and OpenClaw on stdin, so long prompts
 are not limited by the OS command-line length; OpenClaw itself rejects prompts over
 4 MiB. This needs an OpenClaw release that supports
@@ -249,13 +320,37 @@ use `--model`, `--provider`, `--profile`, `--dsh-home`, `--reasoning-effort`,
 (`contextId`) gets its own durable dsh session under `--dsh-home` (default:
 `$DSH_HOME`, else `a2a-adapter/deepseek-harness/<hash of --cwd>/` in the
 per-user state directory below), so it resumes after the server restarts.
-Turns run one at a time across all conversations, and `--timeout` counts only
-a turn's own run, not time spent waiting for earlier turns. On Windows, pass
+Turns run one at a time across all conversations. For text, `--timeout` counts
+only the turn's own run. For images it also covers queueing and decoding. On Windows, pass
 `--executable` the runtime executable rather than the `dsh` console script.
 
 ```bash
 a2a-adapter dsh --port 9013 --model <model>
 ```
+
+For inline images, install both extras and select the [image-capable model in
+the minimum SDK's catalog](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.1-rc.2/packages/llm/llm-deepseek/src/models.ts):
+
+```bash
+pip install "a2a-adapter[deepseek-harness,images]"
+a2a-adapter dsh --provider deepseek-official --model deepseek-flash --image-input
+```
+
+```python
+from a2a_adapter import DeepSeekHarnessAdapter
+
+dsh = DeepSeekHarnessAdapter(
+    working_dir=".", provider="deepseek-official", model="deepseek-flash", image_input=True
+)
+```
+
+Use the exact pair above, not the SDK default `deepseek-v4-flash`. This
+requires the unpatched `sdk` or `sdk-minimal` profile with its attachment
+store. Keep the default `sdk` unless you need the full-access minimal profile.
+Check local profile overrides before enabling: the SDK has no capability
+probe. The runtime persists images under `DSH_HOME/attachments/v1` and may
+upload them to the model provider. An incomplete image turn fails even if
+some text has already streamed. Headless mode does not accept images.
 
 Run `a2a-adapter -help` for the supported agents, or
 `a2a-adapter <agent> -help` for agent-specific usage.

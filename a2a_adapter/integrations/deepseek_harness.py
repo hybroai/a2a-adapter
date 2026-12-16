@@ -25,8 +25,22 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from ..base_adapter import AdapterMetadata, BaseA2AAdapter, default_state_dir
-from ..exceptions import AgentTimeoutError, CancelledByAdapterError
+from .._image_input import (
+    ImageInputPolicy,
+    await_image_worker,
+    extract_image_input,
+    has_attachments,
+)
+from ..base_adapter import (
+    AdapterMetadata,
+    BaseA2AAdapter,
+    _cancel_and_wait,
+    _finish_cleanup,
+    default_state_dir,
+)
+from ..exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
+
+_Prompt = str | list[dict[str, str]]
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +92,11 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
     directory. Prefer the ``DEEPSEEK_API_KEY`` environment variable over the
     ``api_key`` argument; either way the key is only passed to the SDK.
 
-    A turn that ends without ``completed`` (for example ``max-tokens``) but
+    ``image_input`` opts into ordered inline images on the explicitly selected
+    ``deepseek-official`` / ``deepseek-flash`` route. The runtime stores
+    attachments under its home. Incomplete image turns always fail.
+
+    A text turn that ends without ``completed`` (for example ``max-tokens``) but
     produced text returns that text, with a warning in the log; one that
     produced no text raises.
 
@@ -124,6 +142,8 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         agent_provider: dict | None = None,
         documentation_url: str | None = None,
         icon_url: str | None = None,
+        image_input: bool = False,
+        image_mime_types: Sequence[str] | None = None,
     ) -> None:
         if isinstance(patches, str):
             raise TypeError("patches must be a sequence of paths, not a string")
@@ -142,6 +162,20 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
                 "trusted, sandboxed environments."
             )
         self.patches = tuple(patches)
+        self._image_policy = ImageInputPolicy(image_input, image_mime_types)
+        # SDK initialize fixes the route for new AND resumed sessions. rc2
+        # exposes no capability query and treats unlisted models as text-only.
+        if image_input and (
+            provider != "deepseek-official"
+            or model != "deepseek-flash"
+            or profile not in ("sdk", "sdk-minimal")
+            or self.patches
+        ):
+            raise ValueError(
+                "Image input requires --provider deepseek-official --model deepseek-flash "
+                "and an unpatched sdk or sdk-minimal profile."
+            )
+        self._image_turns: dict[str, asyncio.Task] = {}
         self.base_url = base_url
         self._api_key = api_key
         self.dsh_bin = dsh_bin
@@ -165,7 +199,7 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         self._startup_lock = asyncio.Lock()
         # Harnesses that were closed. The SDK launches its runtime lazily on
         # the first session call and close() before that launch is a no-op,
-        # so a close can race a launch on the worker. _retire_harness marks
+        # so a close can race a launch on the worker. _close_harness marks
         # before closing and the worker checks after opening a session:
         # either the close sees the live runtime or the worker sees the mark
         # and closes it itself, so no runtime is left running.
@@ -203,6 +237,18 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         context = kwargs.get("context")
         task_id = context.task_id if context else uuid.uuid4().hex
         session_id = self._session_key(context_id)
+        if has_attachments(context):
+            deadline = asyncio.get_running_loop().time() + self.timeout
+            turn = asyncio.create_task(
+                self._image_turn(context, session_id, bool(context_id), deadline)
+            )
+            turn.add_done_callback(_consume_result)
+            try:
+                result = await asyncio.shield(turn)
+            except asyncio.CancelledError:
+                await _cancel_and_wait(turn)
+                raise
+            return result.final_response
         result = await self._turn(task_id, session_id, user_input, bool(context_id))
         return self._check_result(result, session_id)
 
@@ -231,8 +277,11 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
                 with contextlib.suppress(RuntimeError):
                     loop.call_soon_threadsafe(chunks.put_nowait, text)
 
+        deadline = loop.time() + self.timeout if has_attachments(context) else None
         turn = asyncio.create_task(
-            self._turn(task_id, session_id, user_input, bool(context_id), on_event=on_event)
+            self._image_turn(context, session_id, bool(context_id), deadline, on_event)
+            if deadline is not None
+            else self._turn(task_id, session_id, user_input, bool(context_id), on_event=on_event)
         )
         # Read the outcome even when the consumer leaves before the turn ends.
         turn.add_done_callback(_consume_result)
@@ -248,29 +297,108 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
                 if task_id in self._cancelled_tasks or _cancelled(turn):
                     # cancel() already reported the task; send nothing more.
                     continue
+                self._check_image_deadline(deadline)
                 yield f"\n\n{getter.result()}" if streamed else getter.result()
                 streamed = True
             if _cancelled(turn):
                 raise turn.exception()
+            self._check_image_deadline(deadline)
             # The worker queues every chunk before the turn completes.
             while not chunks.empty():
                 self._raise_if_cancelled_late(task_id)
+                self._check_image_deadline(deadline)
                 text = chunks.get_nowait()
                 yield f"\n\n{text}" if streamed else text
                 streamed = True
+            self._check_image_deadline(deadline)
             text = self._check_result(turn.result(), session_id)
             if not streamed and text:
                 self._raise_if_cancelled_late(task_id)
                 yield text
+            self._check_image_deadline(deadline)
             self._raise_if_cancelled_late(task_id)
         finally:
             if getter is not None:
                 getter.cancel()
             if not turn.done():
                 # The consumer went away: cancelling the turn closes the runtime.
-                # wait() lets a cancellation of this task propagate.
-                turn.cancel()
-                await asyncio.wait({turn})
+                await _cancel_and_wait(turn)
+
+    def _check_image_deadline(self, deadline: float | None) -> None:
+        if deadline is not None:
+            if self._closed:
+                raise RuntimeError("DeepSeekHarnessAdapter is closed")
+            if asyncio.get_running_loop().time() >= deadline:
+                raise AgentTimeoutError("DeepSeek Harness image turn timed out")
+
+    def _image_prompt(self, context: Any) -> list[dict[str, str]]:
+        # Run on the same single worker as the SDK. Never join/reinsert user_input.
+        message = extract_image_input(context, self._image_policy)
+        assert message is not None
+        return [
+            {"type": "text", "text": part} if isinstance(part, str) else part.content_block()
+            for part in message.parts
+        ]
+
+    async def _image_turn(
+        self,
+        context: Any,
+        session_id: str,
+        resumable: bool,
+        deadline: float,
+        on_event: Callable[[dict], None] | None = None,
+    ) -> Any:
+        task_id = context.task_id
+        self._raise_if_cancelled(task_id)
+        self._check_image_deadline(deadline)
+        if not self._image_policy.enabled:
+            raise UserFacingError("Attachment input is not enabled.")
+        owner = asyncio.current_task()
+        assert owner is not None
+        self._image_turns[task_id] = owner
+        try:
+            async with asyncio.timeout_at(deadline), self._turn_lock:
+                self._check_image_deadline(deadline)
+                worker = asyncio.get_running_loop().run_in_executor(
+                    self._executor, self._image_prompt, context
+                )
+                prompt = await await_image_worker(worker)
+                self._check_image_deadline(deadline)
+                result = await self._run_turn_relaunching(
+                    task_id,
+                    session_id,
+                    prompt,
+                    resumable=resumable,
+                    on_event=on_event,
+                    deadline=deadline,
+                )
+                self._check_image_deadline(deadline)
+                if (
+                    result.finish_reason != "completed"
+                    or _turn_error(result.events)
+                    or not (result.final_response or "").strip()
+                ):
+                    raise UserFacingError("DeepSeek Harness did not complete the image request.")
+                return result
+        except asyncio.CancelledError:
+            if task_id in self._cancelled_tasks:
+                raise CancelledByAdapterError("DeepSeek Harness image turn cancelled") from None
+            if self._closed:
+                raise RuntimeError("DeepSeekHarnessAdapter is closed") from None
+            raise
+        except TimeoutError:
+            raise AgentTimeoutError("DeepSeek Harness image turn timed out") from None
+        except (UserFacingError, CancelledByAdapterError):
+            raise
+        except Exception:
+            # SDK protocol errors can include raw content blocks and stderr.
+            raise UserFacingError(
+                "DeepSeek Harness could not process images. Check the attachment store "
+                "and vision model configuration."
+            ) from None
+        finally:
+            self._image_turns.pop(task_id, None)
+            self._cancelled_tasks.discard(task_id)
 
     async def _turn(
         self,
@@ -297,7 +425,10 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
                 raise
             except Exception as error:
                 if task_id in self._cancelled_tasks:
-                    raise CancelledByAdapterError(f"Task {task_id} was cancelled") from error
+                    raise CancelledByAdapterError(f"Task {task_id} was cancelled") from None
+                # Even a later text turn can carry the SDK's rolling stderr tail.
+                if self._image_policy.enabled and not isinstance(error, AgentTimeoutError):
+                    raise RuntimeError("DeepSeek Harness turn failed") from None
                 raise
             finally:
                 self._active_task_id = None
@@ -313,6 +444,11 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
             return
         task_id = context.task_id
         self._cancelled_tasks.add(task_id)
+        owner = self._image_turns.get(task_id)
+        if owner is not None:
+            # Finish detaching the runtime before acknowledging cancellation.
+            await _cancel_and_wait(owner)
+            return
         harness = self._harness
         if task_id == self._active_task_id and harness is not None:
             await self._drop_harness(harness)
@@ -326,6 +462,7 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         return AdapterMetadata(
             name=self._name or "DeepSeek Harness",
             description=self._description or "DeepSeek Harness coding agent",
+            input_modes=["text", *self._image_policy.mime_types],
             streaming=True,
             skills=self._skills,
             provider=self._agent_provider,
@@ -344,9 +481,18 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
             harness = self._harness
             self._harness = None
             self._session_handles = {}
+        owners = tuple(self._image_turns.values())
+        for owner in owners:
+            if not owner.cancelling():
+                owner.cancel()
         if harness is not None:
             await self._close_harness(harness)
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        if owners:
+            await asyncio.wait(owners)
+        if self._image_policy.enabled:
+            await asyncio.to_thread(self._executor.shutdown, wait=True, cancel_futures=True)
+        else:
+            self._executor.shutdown(wait=False, cancel_futures=True)
         self._cancelled_tasks.clear()
 
     # ──── Internal: runtime lifecycle ────
@@ -401,21 +547,21 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         await self._close_harness(harness)
 
     async def _close_harness(self, harness: Any) -> None:
+        self._retired.add(harness)
         try:
-            await asyncio.to_thread(self._retire_harness, harness)
+            await asyncio.to_thread(harness.close)
         except Exception:
             # The SDK fails pending calls only at the end of close(), so the
             # worker may still be blocked on this runtime. Give later turns a
             # fresh worker instead of queueing them behind it.
-            logger.error("Closing the DeepSeek Harness runtime failed", exc_info=True)
+            logger.error(
+                "Closing the DeepSeek Harness runtime failed",
+                exc_info=not self._image_policy.enabled,
+            )
             stuck, self._executor = self._executor, ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="dsh"
             )
             stuck.shutdown(wait=False, cancel_futures=True)
-
-    def _retire_harness(self, harness: Any) -> None:
-        self._retired.add(harness)
-        harness.close()
 
     def _raise_if_retired(self, harness: Any) -> None:
         if harness in self._retired:
@@ -427,10 +573,11 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         self,
         task_id: str,
         session_id: str,
-        prompt: str,
+        prompt: _Prompt,
         *,
         resumable: bool,
         on_event: Callable[[dict], None] | None = None,
+        deadline: float | None = None,
     ) -> Any:
         """Run one turn, relaunching once if the runtime died while idle."""
         for attempt in range(2):
@@ -441,9 +588,15 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
                 harness = await self._ensure_harness()
             if task_id in self._cancelled_tasks:
                 raise CancelledByAdapterError(f"Task {task_id} was cancelled")
+            self._check_image_deadline(deadline)
             try:
                 return await self._run_turn(
-                    harness, session_id, prompt, resumable=resumable, on_event=on_event
+                    harness,
+                    session_id,
+                    prompt,
+                    resumable=resumable,
+                    on_event=on_event,
+                    deadline=deadline,
                 )
             except _RuntimeExitedError:
                 # Nothing was sent, and _run_turn already dropped the runtime.
@@ -455,10 +608,11 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         self,
         harness: Any,
         session_id: str,
-        prompt: str,
+        prompt: _Prompt,
         *,
         resumable: bool,
         on_event: Callable[[dict], None] | None = None,
+        deadline: float | None = None,
     ) -> Any:
         loop = asyncio.get_running_loop()
         future = loop.run_in_executor(
@@ -470,13 +624,18 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
             prompt,
             resumable,
             on_event,
+            deadline,
+            loop.time,
         )
         try:
-            done, _ = await asyncio.wait({future}, timeout=self.timeout)
+            # Image turns already have a single timeout around queueing and execution.
+            done, _ = await asyncio.wait(
+                {future}, timeout=self.timeout if deadline is None else None
+            )
         except asyncio.CancelledError:
             # The caller went away. Closing the runtime releases the worker.
             future.add_done_callback(_consume_result)
-            await self._drop_harness(harness)
+            await _finish_cleanup(asyncio.create_task(self._drop_harness(harness)))
             raise
         if not done:
             future.add_done_callback(_consume_result)
@@ -498,9 +657,11 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         harness: Any,
         handles: dict[str, Any],
         session_id: str,
-        prompt: str,
+        prompt: _Prompt,
         resumable: bool,
         on_event: Callable[[dict], None] | None = None,
+        deadline: float | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> Any:
         """Worker-thread job: open the session if needed, then run one turn.
 
@@ -524,6 +685,8 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
                 # have run before the launch and done nothing.
                 harness.close()
         self._raise_if_retired(harness)
+        if deadline is not None and clock is not None and clock() >= deadline:
+            raise AgentTimeoutError("DeepSeek Harness image turn timed out")
         # A close after this point makes run() fail: Session.run only writes
         # to a running runtime and never relaunches it.
         if on_event is None:
@@ -552,11 +715,15 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
                 return harness.start_session(session_id)
             raise
 
-    @staticmethod
-    def _check_result(result: Any, session_id: str) -> str:
+    def _check_result(self, result: Any, session_id: str) -> str:
         """Return the reply; raise only when the turn failed with nothing to show."""
         text = result.final_response or ""
         reason = result.finish_reason
+        if self._image_policy.enabled and reason != "completed":
+            if text:
+                logger.warning("DeepSeek Harness returned a partial response")
+                return text
+            raise RuntimeError("DeepSeek Harness turn produced no response")
         detail = _turn_error(result.events) if reason != "completed" else ""
         suffix = f": {detail}" if detail else ""
         if reason != "completed":

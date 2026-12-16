@@ -27,6 +27,7 @@ all = [
     { name = "langchain" },
     { name = "langchain-core" },
     { name = "langgraph" },
+    { name = "pillow" },
 ]
 crewai = [
     { name = "crewai" },
@@ -40,6 +41,9 @@ dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
+]
+images = [
+    { name = "pillow" },
 ]
 langchain = [
     { name = "langchain" },
@@ -66,13 +70,15 @@ requires-dist = [
     { name = "langgraph", marker = "extra == 'all'", specifier = ">=0.0.1" },
     { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=0.0.1" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
+    { name = "pillow", marker = "extra == 'all'", specifier = ">=12.0.0" },
+    { name = "pillow", marker = "extra == 'images'", specifier = ">=12.0.0" },
     { name = "pydantic", specifier = ">=2.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.4.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.21.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.1.0" },
     { name = "uvicorn", specifier = ">=0.27.0" },
 ]
-provides-extras = ["n8n", "crewai", "langchain", "langgraph", "ollama", "deepseek-harness", "all", "dev"]
+provides-extras = ["n8n", "crewai", "langchain", "langgraph", "ollama", "images", "deepseek-harness", "all", "dev"]
 
 [[package]]
 name = "a2a-sdk"

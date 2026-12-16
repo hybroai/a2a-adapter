@@ -130,6 +130,133 @@ def test_claude_cli_forwards_native_args(tmp_path):
     assert command[:4] == ["claude", "--model", "example-model", "-p"]
 
 
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize(
+    ("flags", "modes"),
+    [
+        ([], ["text"]),
+        (["--image-input"], ["text", "image/png", "image/jpeg", "image/webp", "image/gif"]),
+        (
+            [
+                "--image-input",
+                "--image-mime-type=image/jpeg",
+                "--image-mime-type",
+                "IMAGE/PNG",
+                "--image-mime-type=image/png",
+            ],
+            ["text", "image/png", "image/jpeg"],
+        ),
+    ],
+)
+def test_claude_codex_cli_image_modes(tmp_path, agent, flags, modes):
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main([agent, "--cwd", str(tmp_path), *flags, "--", "--model", "example"])
+    adapter = serve.call_args.args[0]
+    assert adapter.get_metadata().input_modes == modes
+    assert adapter.cli_args == ["--model", "example"]
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--image-mime-type=image/png"],
+        ["--image-input", "--image-mime-type=image/*"],
+        ["--image-input", "--image-mime-type=application/pdf"],
+        ["--image-input", "--image-mime-type="],
+        ["--image-input", "--", "--input-format", "text"],
+        ["--image-input", "--", "--input-format=stream-json"],
+        ["--image-input", "--", "--replay-user-messages"],
+    ],
+)
+def test_claude_cli_reports_image_config_errors_before_serving(tmp_path, flags, capsys):
+    with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
+        main(["claude", "--cwd", str(tmp_path), *flags])
+    serve.assert_not_called()
+    error = capsys.readouterr().err
+    assert "error:" in error and "Traceback" not in error
+
+
+def test_claude_cli_keeps_native_input_flags_when_images_disabled(tmp_path):
+    native = ["--input-format", "text", "--replay-user-messages"]
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["claude", "--cwd", str(tmp_path), "--", *native])
+    assert serve.call_args.args[0].cli_args == native
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--image-mime-type", "image/png"],
+        ["--image-input", "--image-mime-type=image/*"],
+        ["--image-input", "--", "--image", "private.png"],
+        ["--image-input", "--", "--image=private.png"],
+        ["--image-input", "--", "-i", "private.png"],
+        ["--image-input", "--", "-iprivate.png"],
+        ["--image-input", "--", "--remote", "ws://private.example"],
+        ["--image-input", "--", "--remote=ws://private.example"],
+        ["--image-input", "--", "--remote-auth-token-env", "PRIVATE_TOKEN"],
+        ["--image-input", "--", "review"],
+        ["--image-input", "--", "resume", "private-thread"],
+    ],
+)
+def test_codex_cli_reports_image_config_errors_before_serving(tmp_path, flags, capsys):
+    with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
+        main(["codex", "--cwd", str(tmp_path), *flags])
+    serve.assert_not_called()
+    error = capsys.readouterr().err
+    assert "error:" in error and "Traceback" not in error
+    for value in ("private.png", "private.example", "PRIVATE_TOKEN", "private-thread"):
+        assert value not in error
+
+
+def test_codex_cli_keeps_native_image_and_remote_flags_when_images_disabled(tmp_path):
+    native = ["--image", "local.png", "--remote=ws://example.invalid"]
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["codex", "--cwd", str(tmp_path), "--", *native])
+    assert serve.call_args.args[0].cli_args == native
+
+
+def test_codex_cli_does_not_treat_native_values_as_image_flags(tmp_path):
+    native = ["--model=--image", "--config", 'profile="--remote"', "-pimage-profile"]
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["codex", "--cwd", str(tmp_path), "--image-input", "--", *native])
+    assert serve.call_args.args[0].cli_args == native
+
+
+@pytest.mark.parametrize("agent", ["antigravity", "openclaw"])
+@pytest.mark.parametrize("flag", ["--image-input", "--image-mime-type=image/png"])
+def test_other_agents_reject_image_flags(tmp_path, agent, flag, capsys):
+    with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
+        main([agent, "--cwd", str(tmp_path), flag])
+    serve.assert_not_called()
+    assert "unrecognized arguments" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("agent", ["pi", "omp"])
+def test_pi_omp_cli_image_modes_require_disabled_extensions(tmp_path, agent, capsys):
+    with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
+        main([agent, "--cwd", str(tmp_path), "--image-input"])
+    serve.assert_not_called()
+    assert "no-extensions" in capsys.readouterr().err
+
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(
+            [
+                agent,
+                "--cwd",
+                str(tmp_path),
+                "--image-input",
+                "--image-mime-type",
+                "image/png",
+                "--",
+                "--no-extensions",
+            ]
+        )
+    adapter = serve.call_args.args[0]
+    assert adapter.get_metadata().input_modes == ["text", "image/png"]
+    assert adapter.cli_args == ["--no-extensions"]
+
+
 def test_antigravity_cli_forwards_native_args(tmp_path):
     with patch("a2a_adapter.cli.serve_agent") as serve:
         main(
@@ -437,6 +564,47 @@ def test_dsh_cli_leaves_unset_options_to_the_sdk(tmp_path, monkeypatch):
     assert adapter.max_tokens is None
     assert adapter.dsh_bin is None
     assert adapter.startup_timeout == 30
+    assert adapter.get_metadata().input_modes == ["text"]
+
+
+_DSH_VISION_ROUTE = ["--provider=deepseek-official", "--model=deepseek-flash"]
+
+
+def test_dsh_cli_limits_image_modes_on_an_explicit_route(tmp_path):
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(
+            [
+                "dsh",
+                "--cwd",
+                str(tmp_path),
+                "--profile=sdk-minimal",
+                *_DSH_VISION_ROUTE,
+                "--image-input",
+                "--image-mime-type=image/jpeg",
+                "--image-mime-type",
+                "IMAGE/PNG",
+            ]
+        )
+    assert serve.call_args.args[0].get_metadata().input_modes == ["text", "image/png", "image/jpeg"]
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--image-mime-type=image/png"],
+        ["--image-input", "--provider=deepseek-official"],
+        ["--image-input", "--model=deepseek-flash"],
+        ["--image-input", "--provider=deepseek-official", "--model=deepseek-v4-flash"],
+        ["--image-input", *_DSH_VISION_ROUTE, "--profile=custom"],
+        ["--image-input", *_DSH_VISION_ROUTE, "--image-mime-type=image/*"],
+    ],
+)
+def test_dsh_cli_reports_image_config_errors_before_serving(tmp_path, flags, capsys):
+    with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
+        main(["dsh", "--cwd", str(tmp_path), *flags])
+    serve.assert_not_called()
+    error = capsys.readouterr().err
+    assert "error:" in error and "Traceback" not in error
 
 
 def test_dsh_cli_rejects_native_args_after_separator(tmp_path, capsys):

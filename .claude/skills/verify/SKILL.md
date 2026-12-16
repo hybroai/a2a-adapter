@@ -15,8 +15,38 @@ The skill entry point `uv run python .claude/skills/verify/verify.py` runs the
 same suite. Only core dependencies are required. No installed agent, model,
 provider credentials or external network is needed.
 
-For diagnosis, `-k <substring>` selects scenarios by name. Run the full
-command before committing runtime changes.
+Run the separate `Image E2E` job for native image input changes:
+
+```bash
+uv sync --locked --extra images
+uv run --extra images python -m tests.image_runtime
+```
+
+The `claude` image scenario checks Agent Card modes, inline bytes and block
+order at the fake's stdin, image-only session resume, cancellation, unsupported
+input and debug-log privacy. The `pi` and `omp` scenarios check their shared
+RPC image block, pure-image and plain-text turns, invalid-input rejection and
+stderr/log isolation; Pi also checks `started` acknowledgement and message
+confirmation. The `dsh` scenario checks ordered SDK blocks, image-only resume
+after cancellation, rejection before dispatch, and sanitized failure after
+partial output. The `codex` scenario checks Agent Card modes, image-only
+rejection, private file permissions, ordered bytes and stdin on new and
+resumed turns, path reuse on stale retry, and cleanup after success, failure,
+timeout and cancellation. It checks that debug logs expose neither image
+data nor temporary paths. Missing image codecs fail the check. The core job uses
+`uv sync --locked` without extras and checks that enabling images without
+Pillow gives installation instructions.
+
+Both commands accept `-k <substring>` for diagnosis and fail if nothing
+matches. Run the full relevant commands before committing runtime changes.
+
+For DeepSeek Harness image changes, also check the minimum Python SDK on
+Linux x86_64 with Python 3.12. This uses the real SDK with a local pipe
+fixture instead of a running agent:
+
+```bash
+uv run --isolated --extra dev --extra images --with 'deepseek-harness-sdk==0.2.1rc2' python -m pytest tests/compat/dsh_minimum.py
+```
 
 | Scenario | External boundary |
 |---|---|
@@ -27,9 +57,9 @@ command before committing runtime changes.
 | `n8n`, `ollama` | Local webhook and chat HTTP servers |
 | `timeout`, `auth`, `input-required` | Shared deadlines, bearer auth and task resumption |
 
-For in-process adapters run `uv run --extra dev --extra all pytest tests/integration/test_adapter_contracts.py`.
-These tests share the A2A response checks in `tests/e2e/contracts.py`.
-Neither suite tests compatibility with an installed agent. Only use
+For in-process adapters run `uv run --extra dev --extra all --extra images pytest tests/integration/test_adapter_contracts.py`.
+The suites share the A2A response checks in `tests/e2e/contracts.py`.
+None tests compatibility with an installed agent. Only use
 `verify-live` when a person explicitly asks for a live run.
 
 ## Read the output
