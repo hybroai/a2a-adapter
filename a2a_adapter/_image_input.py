@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 from a2a.types import Message, Part
 
+from .base_adapter import _finish_cleanup
 from .exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 
 if TYPE_CHECKING:
@@ -190,17 +191,13 @@ def image_content_blocks(image_input: ImageInput) -> tuple[dict[str, str], ...]:
     )
 
 
-def message_text_for_images(context: Any, fallback: str) -> str:
-    """Use the current message's text joining, not a separately passed prompt."""
-    get_input = getattr(context, "get_user_input", None)
-    if callable(get_input):
-        text = get_input()
-        if isinstance(text, str):
-            return text
-    message = getattr(context, "message", None)
-    if isinstance(message, Message):
-        return "\n".join(part.text for part in message.parts if part.HasField("text"))
-    return fallback
+def message_text_for_images(context: Any) -> str:
+    """Join this turn's text parts with the SDK's default separator."""
+    return "\n".join(
+        part.text
+        for part in context.message.parts
+        if isinstance(part, Part) and part.HasField("text")
+    )
 
 
 def starts_with_slash_command(text: str) -> bool:
@@ -231,12 +228,7 @@ async def await_image_worker(worker: asyncio.Future[_T]) -> _T:
     except asyncio.CancelledError:
         # The executor cannot stop running work. Keep its slot and any
         # temporary files until the actual worker returns, not just its waiter.
-        joined = asyncio.gather(worker, return_exceptions=True)
-        while not joined.done():
-            try:
-                await asyncio.shield(joined)
-            except asyncio.CancelledError:
-                continue
+        await _finish_cleanup(asyncio.gather(worker, return_exceptions=True))
         raise
 
 
@@ -277,7 +269,7 @@ class RpcTurnGate:
         if self._closed:
             raise RuntimeError("Adapter is closed")
         deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
-        text = message_text_for_images(context, text)
+        text = message_text_for_images(context)
         if starts_with_slash_command(text):
             raise UserFacingError("Image requests cannot start with a slash command.")
 

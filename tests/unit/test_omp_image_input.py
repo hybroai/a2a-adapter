@@ -410,6 +410,35 @@ async def test_image_cost_cap_redacts_native_detail(make, caplog, settled):
     assert detail not in caplog.text + str(error.value)
 
 
+@pytest.mark.parametrize("failure", ["parse", "reply", "warning", "malformed", "status"])
+async def test_image_mode_scrubs_omp_diagnostics_on_later_text_turn(make, caplog, failure):
+    marker = "PRIVATE_OMP_ECHO"
+    parse = {"frame": {"type": "response", "command": "parse", "success": False, "error": marker}}
+    actions = {
+        "parse": [parse],
+        "reply": [{"reply": {"success": False, "error": marker}}],
+        "warning": [{"reply": {}}, parse, {"delta": "ok"}, {"result": {}}],
+        "malformed": [{"raw": "not-json-" + marker}],
+        "status": [{"reply": {}}, {"result": {"status": marker}}],
+    }[failure]
+    _, adapter = make({"prompts": {"": _image_prompt_actions(), "later": actions}})
+    assert (
+        await adapter.invoke("", context=_ctx(Part(raw=_png(), media_type="image/png"))) == "seen"
+    )
+    with caplog.at_level(logging.DEBUG):
+        if failure == "warning":
+            assert await adapter.invoke("later") == "ok"
+            assert "could not parse a command" in caplog.text
+        else:
+            with pytest.raises(OmpRpcError) as error:
+                await adapter.invoke("later")
+            assert marker not in str(error.value)
+            if failure == "malformed":
+                assert "malformed JSONL" in str(error.value)
+                assert "line 1 column" not in str(error.value)
+    assert marker not in caplog.text
+
+
 async def test_image_mode_redacts_wakeup_error_on_following_text_turn(make, caplog):
     marker = "PRIVATE_WAKEUP_DIAGNOSTIC"
     scenario = {

@@ -93,6 +93,13 @@ async def test_empty_error_after_text_does_not_save_session(adapter, spawn, fiel
     assert not _paths(spawn.await_args.args)[0].parent.exists()
 
 
+async def test_duck_typed_image_only_message_cannot_borrow_a_prompt(adapter, spawn):
+    ctx = SimpleNamespace(task_id="image", message=SimpleNamespace(parts=[_picture()]))
+    with pytest.raises(UserFacingError, match="text prompt"):
+        await adapter.invoke("unrelated caller text", context=ctx)
+    spawn.assert_not_called()
+
+
 async def test_rejection_before_staging(adapter, spawn, tmp_path):
     disabled = CodexAdapter(str(tmp_path), session_store_path=str(tmp_path / "session.json"))
     with pytest.raises(UserFacingError, match="not enabled"):

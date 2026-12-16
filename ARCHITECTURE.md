@@ -182,7 +182,8 @@ Text remains a string. The same worker that runs the SDK validates images
 before opening a session, then builds one ordered list of text blocks and
 `{type: "image", data, mimeType}` blocks. A queued image cancellation never
 closes another turn's runtime. An active SDK cancellation interrupts the
-blocking subscription by closing the runtime. Only an idle exit detected
+blocking subscription by closing the runtime. Cancelling the caller while
+the runtime is closing does not interrupt that cleanup. Only an idle exit detected
 before submission allows relaunch. A non-completed or empty image result
 fails even after streamed text. Never report raw SDK errors from an image-enabled
 runtime: a later text failure can include earlier stderr.
@@ -207,10 +208,11 @@ responses after their deadline.
 Pi retires its RPC process on rejected image prompts because uncorrelated
 events can precede the acknowledgement. Its abort grace includes writing
 the abort itself. Image-mode capability checks omit upstream diagnostics.
-RPC startup uses the owned spawn helper, so a subprocess returned after a
-startup timeout or cancellation is killed and reaped before stdin is written.
-Startup and image capability checks run as an owned task; cancel stops that
-wait, releases the turn gate and sends no prompt.
+RPC startup uses the owned spawn helper: even repeated cancellation waits
+for a late child to be killed and reaped before releasing its group. Cancel
+and close join the in-flight startup or model check before returning; neither
+sends a prompt. Closing during the check reports shutdown, not a model error.
+Pi's deadline callback, prompt and shutdown join the same process teardown.
 
 `PiAdapter` and `OmpAdapter` apply the same shared MIME/count/bytes/decoder
 policy under the turn lock before starting the RPC process. Text comes
@@ -242,7 +244,9 @@ Pi also uses a 128 MiB stdout line limit in image mode (the default remains
 10 MiB). A rejected frame is never partially written and does not retire the
 process. The write lock re-checks task cancellation immediately before the
 first stdin write. Image-enabled processes drain stderr without storing a tail,
-so a later plain turn cannot surface an earlier image turn's stderr. Pi and
+so a later plain turn cannot surface an earlier image turn's stderr.
+omp also omits raw decoder, parse and prompt rejection diagnostics for
+the lifetime of an image-enabled process. Pi and
 omp do not replay accepted turns. Their paused streams release resources on
 close before the generator is resumed.
 

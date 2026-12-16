@@ -670,6 +670,7 @@ class _PayloadProjection:
     )
     _PREFIXES = frozenset(path[:index] for path in _TARGETS for index in range(len(path) + 1))
     _CONTAINERS = frozenset(path[:index] for path in _TARGETS for index in range(len(path))) | {()}
+    _STRING_DELIMITER = re.compile(r'["\\]')
     _MAX_STRING = 2048
     _MAX_KEY = 128
     _MAX_DEPTH = 128
@@ -865,53 +866,36 @@ class _PayloadProjection:
 
     def _consume_string(self, text: str, index: int) -> int:
         if not self._string_collect:
-            if self._skip_escape:
+            if self._skip_escape and index < len(text):
                 self._skip_escape = False
                 index += 1
-            while index < len(text):
-                quote = text.find('"', index)
-                slash = text.find("\\", index)
-                if quote < 0 and slash < 0:
-                    return len(text)
-                if slash >= 0 and (quote < 0 or slash < quote):
-                    if slash + 1 >= len(text):
-                        self._skip_escape = True
-                        return len(text)
-                    index = slash + 2
-                    continue
-                self._in_string = False
-                self._finish_string()
-                return quote + 1
-            return index
-        max_len = self._MAX_KEY if self._string_kind == "key" else self._MAX_STRING
-        while index < len(text):
-            if self._string_collect:
-                if self._skip_escape:
-                    self._string_parts.append(text[index])
-                    self._skip_escape = False
-                    max_len = self._MAX_KEY if self._string_kind == "key" else self._MAX_STRING
-                    if sum(len(part) for part in self._string_parts) >= max_len:
-                        self._string_collect = False
-                        self._string_truncated = True
-                    index += 1
-                    continue
-                char = text[index]
-                if char == "\\":
-                    self._string_parts.append(char)
-                    self._skip_escape = True
-                    index += 1
-                    continue
-                if char == '"':
+            # Search for one delimiter at a time. Looking for a distant
+            # closing quote again after each escape would rescan the suffix.
+            while match := self._STRING_DELIMITER.search(text, index):
+                index = match.end()
+                if match[0] == '"':
                     self._in_string = False
                     self._finish_string()
-                    return index + 1
-                self._string_parts.append(char)
-                if sum(len(part) for part in self._string_parts) >= max_len:
-                    self._string_collect = False
-                    self._string_truncated = True
+                    return index
+                if index == len(text):
+                    self._skip_escape = True
+                    break
                 index += 1
-                continue
-            return self._consume_string(text, index)
+            return len(text)
+        max_len = self._MAX_KEY if self._string_kind == "key" else self._MAX_STRING
+        while index < len(text):
+            char = text[index]
+            index += 1
+            if not self._skip_escape and char == '"':
+                self._in_string = False
+                self._finish_string()
+                return index
+            self._skip_escape = not self._skip_escape and char == "\\"
+            self._string_parts.append(char)
+            if len(self._string_parts) >= max_len:
+                self._string_collect = False
+                self._string_truncated = True
+                return self._consume_string(text, index)
         return index
 
     def _finish_string(self) -> None:

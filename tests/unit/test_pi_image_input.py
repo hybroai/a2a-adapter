@@ -827,6 +827,41 @@ async def test_pi_reader_limit_rejects_oversized_echo_and_recovers(tmp_path, cap
         assert "x" * 100 not in caplog.text
 
 
+async def test_image_deadline_and_close_join_one_reaper(tmp_path, monkeypatch):
+    process, rpc, _ = _factory(tmp_path)
+    adapter = _adapter(tmp_path, rpc, timeout=0.2)
+    entered, release = asyncio.Event(), asyncio.Event()
+    terminate = rpc._terminate_process
+    calls = 0
+
+    async def blocked_terminate():
+        nonlocal calls
+        calls += 1
+        entered.set()
+        await release.wait()
+        await terminate()
+
+    monkeypatch.setattr(rpc, "_terminate_process", blocked_terminate)
+    with patch(
+        "a2a_adapter.integrations.pi.create_subprocess_exec", AsyncMock(return_value=process)
+    ):
+        async with asyncio.timeout(3):
+            stream = adapter.stream("", context=_ctx(Part(raw=_png(), media_type="image/png")))
+            assert await anext(stream) == "seen"
+            await entered.wait()  # timer fires while the caller is paused at yield
+            closing = asyncio.create_task(adapter.close())
+            resume = asyncio.create_task(anext(stream))
+            try:
+                done, _ = await asyncio.wait({closing, resume}, timeout=0.05)
+                assert not done
+            finally:
+                release.set()
+            await closing
+            with pytest.raises(AgentTimeoutError):
+                await resume
+            assert calls == 1 and process.returncode is not None
+
+
 async def test_pi_paused_stream_can_close_and_release(tmp_path):
     process, rpc, _ = _factory(tmp_path)
     adapter = _adapter(tmp_path, rpc)

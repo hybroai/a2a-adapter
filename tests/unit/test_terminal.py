@@ -824,6 +824,20 @@ def test_large_sse_events_keep_error_and_task_state_without_payload(monkeypatch)
     assert "SECRET" not in stream.getvalue()
 
 
+@pytest.mark.parametrize("width", [127, 2054])
+def test_oversized_payload_skips_long_escaped_field_and_keeps_next_id(width):
+    from a2a_adapter.terminal import _PayloadProjection
+
+    projection = _PayloadProjection()
+    payload = json.dumps(
+        {"id": '"' * 2048, "params": {"message": {"messageId": 'm"1\\\\'}}}
+    ).encode()
+    for start in range(0, len(payload), width):
+        projection.feed(payload[start : start + width])
+    summary = projection.finish()
+    assert summary == {"params": {"message": {"messageId": 'm"1\\\\'}}}
+
+
 def test_payload_projection_bounds_depth_literals_and_json_types():
     from a2a_adapter import terminal
 

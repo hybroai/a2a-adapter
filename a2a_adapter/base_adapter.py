@@ -28,7 +28,7 @@ from asyncio import wait_for
 from asyncio.subprocess import DEVNULL, PIPE, Process, create_subprocess_exec
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, TypeVar
 
 from a2a.types import Part
 
@@ -144,6 +144,26 @@ async def _spawn_cli(factory, *args, sweep_descendants: bool = False, **kwargs) 
     return proc
 
 
+_T = TypeVar("_T")
+
+
+async def _finish_cleanup(task: asyncio.Future[_T]) -> _T:
+    """Join cleanup inside a cancellation handler, even on repeated cancel()."""
+    while not task.done():
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
+
+
+async def _cancel_and_wait(task: asyncio.Task) -> None:
+    """Cancel once; a concurrent cancellation may already be reaping resources."""
+    if not task.done() and not task.cancelling():
+        task.cancel()
+    await asyncio.wait({task})
+
+
 async def _spawn_owned(*args, _spawner: Callable = _spawn_cli, **kwargs) -> Process:
     """A cancelled owner must still reap a child returned late by the OS."""
     pending = asyncio.create_task(_spawner(*args, **kwargs))
@@ -152,13 +172,15 @@ async def _spawn_owned(*args, _spawner: Callable = _spawn_cli, **kwargs) -> Proc
     except asyncio.CancelledError:
         if not pending.cancelled():
             try:
-                proc = await pending
+                proc = await _finish_cleanup(pending)
             except OSError:
                 pass
             else:
-                _kill_process_tree(proc)
-                await _wait_reaped(proc)
-                _forget_own_group(proc)
+                try:
+                    _kill_process_tree(proc)
+                    await _finish_cleanup(asyncio.create_task(_wait_reaped(proc)))
+                finally:
+                    _forget_own_group(proc)
         raise
 
 

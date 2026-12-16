@@ -9,7 +9,8 @@ import pytest
 from a2a.types import Message, Part
 from PIL import Image
 
-from a2a_adapter.exceptions import AgentTimeoutError
+from a2a_adapter.base_adapter import _spawn_owned
+from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError
 from a2a_adapter.integrations.omp import OmpAdapter, OmpRpcProcess
 from a2a_adapter.integrations.pi import PiAdapter, PiRpcProcess
 
@@ -39,6 +40,93 @@ class _LateProcess:
 
     async def wait(self) -> int:
         return -9
+
+
+async def test_repeated_cancel_cannot_abandon_late_spawn_or_reap():
+    spawning, spawned = asyncio.Event(), asyncio.Event()
+    waiting, release = asyncio.Event(), asyncio.Event()
+    process = _LateProcess()
+    reaped = False
+
+    async def spawn(*args, **kwargs):
+        spawning.set()
+        await spawned.wait()
+        return process
+
+    async def wait():
+        nonlocal reaped
+        waiting.set()
+        await release.wait()
+        reaped = True
+        return -9
+
+    process.wait = wait
+    async with asyncio.timeout(3):
+        owner = asyncio.create_task(_spawn_owned(spawn))
+        await spawning.wait()
+        owner.cancel()
+        await asyncio.sleep(0)  # now joining the pending spawn
+        owner.cancel()
+        await asyncio.sleep(0)
+        spawned.set()
+        await waiting.wait()
+        assert process.killed
+        owner.cancel()
+        await asyncio.sleep(0)
+        assert not owner.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        assert reaped
+
+
+@pytest.mark.parametrize("adapter_type, module", [(PiAdapter, "pi"), (OmpAdapter, "omp")])
+@pytest.mark.parametrize("stop", ["cancel", "close"])
+async def test_stop_joins_inflight_image_startup(tmp_path, adapter_type, module, stop):
+    ctx = _ctx()
+    entered, release = asyncio.Event(), asyncio.Event()
+    process = _LateProcess()
+
+    async def spawn(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return process
+
+    adapter = adapter_type(
+        str(tmp_path),
+        image_input=True,
+        cli_args=["--no-extensions"],
+        session_dir=str(tmp_path / "sessions"),
+    )
+
+    async def stop_turn():
+        if stop == "cancel":
+            await adapter.cancel(context=ctx)
+        else:
+            await adapter.close()
+
+    target = f"a2a_adapter.integrations.{module}.create_subprocess_exec"
+    with patch(target, side_effect=spawn):
+        async with asyncio.timeout(3), adapter:
+            turn = asyncio.create_task(adapter.invoke("", context=ctx))
+            await entered.wait()
+            check = adapter._checking_request
+            assert check is not None
+            first = asyncio.create_task(stop_turn())
+            await asyncio.sleep(0)
+            second = asyncio.create_task(stop_turn())
+            await asyncio.sleep(0)
+            try:
+                assert check.cancelling() == 1
+                assert not first.done() and not second.done()
+            finally:
+                release.set()
+            await asyncio.gather(first, second)
+            assert process.killed
+            error = CancelledByAdapterError if stop == "cancel" else RuntimeError
+            with pytest.raises(error, match="cancelled" if stop == "cancel" else "closed"):
+                await turn
+            assert not adapter._cancelled_tasks and adapter._rpc is None
 
 
 @pytest.mark.parametrize("kind", ["pi", "omp"])

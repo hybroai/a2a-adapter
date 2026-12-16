@@ -435,6 +435,38 @@ class TestImageTurns:
             await running
         assert not sdk.harnesses
 
+    async def test_caller_cancel_during_image_teardown_waits_for_runtime(
+        self, vision, sdk, monkeypatch
+    ):
+        sdk.gates = [threading.Event()]
+        entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+        ctx = _image_context()
+        async with asyncio.timeout(5):
+            running = asyncio.create_task(vision.invoke("", "x", context=ctx))
+            await _wait_started(sdk)
+            original = sdk.harness.close
+
+            def close():
+                entered.set()
+                assert release.wait(4)
+                original()
+                closed.set()
+
+            monkeypatch.setattr(sdk.harness, "close", close)
+            cancellation = asyncio.create_task(vision.cancel(context=ctx))
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                running.cancel()
+                done, _ = await asyncio.wait({cancellation, running}, timeout=0.05)
+                assert not done, "caller cancellation detached a still-closing runtime"
+            finally:
+                release.set()
+            await cancellation
+            assert closed.is_set()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+            assert await vision.invoke("next", "x") == "hello world"
+
     async def test_cancel_during_image_resume_cannot_submit_prompt(self, vision, sdk):
         harness = await vision._ensure_harness()
         harness.launch_gate = threading.Event()

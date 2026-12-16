@@ -193,7 +193,7 @@ class CodexAdapter(BaseA2AAdapter):
         if has_attachments(context):
             if not self._image_policy.enabled:
                 raise UserFacingError("Attachment input is not enabled.")
-            text = message_text_for_images(context, user_input)
+            text = message_text_for_images(context)
             if not text.strip():
                 raise UserFacingError("Codex requires a text prompt alongside images.")
             owned = self._owned_stream(

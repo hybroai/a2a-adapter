@@ -31,7 +31,13 @@ from .._image_input import (
     extract_image_input,
     has_attachments,
 )
-from ..base_adapter import AdapterMetadata, BaseA2AAdapter, default_state_dir
+from ..base_adapter import (
+    AdapterMetadata,
+    BaseA2AAdapter,
+    _cancel_and_wait,
+    _finish_cleanup,
+    default_state_dir,
+)
 from ..exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 
 _Prompt = str | list[dict[str, str]]
@@ -233,9 +239,15 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         session_id = self._session_key(context_id)
         if has_attachments(context):
             deadline = asyncio.get_running_loop().time() + self.timeout
-            result = await asyncio.create_task(
+            turn = asyncio.create_task(
                 self._image_turn(context, session_id, bool(context_id), deadline)
             )
+            turn.add_done_callback(_consume_result)
+            try:
+                result = await asyncio.shield(turn)
+            except asyncio.CancelledError:
+                await _cancel_and_wait(turn)
+                raise
             return result.final_response
         result = await self._turn(task_id, session_id, user_input, bool(context_id))
         return self._check_result(result, session_id)
@@ -310,10 +322,7 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
                 getter.cancel()
             if not turn.done():
                 # The consumer went away: cancelling the turn closes the runtime.
-                # wait() lets a cancellation of this task propagate.
-                if not turn.cancelling():
-                    turn.cancel()
-                await asyncio.wait({turn})
+                await _cancel_and_wait(turn)
 
     def _check_image_deadline(self, deadline: float | None) -> None:
         if deadline is not None:
@@ -437,11 +446,8 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         self._cancelled_tasks.add(task_id)
         owner = self._image_turns.get(task_id)
         if owner is not None:
-            if not owner.cancelling():
-                owner.cancel()
-            # Finish detaching an in-flight runtime before acknowledging cancellation.
-            # A job still opening the session sees the retired mark before run().
-            await asyncio.wait({owner})
+            # Finish detaching the runtime before acknowledging cancellation.
+            await _cancel_and_wait(owner)
             return
         harness = self._harness
         if task_id == self._active_task_id and harness is not None:
@@ -482,7 +488,7 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         if harness is not None:
             await self._close_harness(harness)
         if owners:
-            await asyncio.gather(*owners, return_exceptions=True)
+            await asyncio.wait(owners)
         if self._image_policy.enabled:
             await asyncio.to_thread(self._executor.shutdown, wait=True, cancel_futures=True)
         else:
@@ -629,7 +635,7 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         except asyncio.CancelledError:
             # The caller went away. Closing the runtime releases the worker.
             future.add_done_callback(_consume_result)
-            await self._drop_harness(harness)
+            await _finish_cleanup(asyncio.create_task(self._drop_harness(harness)))
             raise
         if not done:
             future.add_done_callback(_consume_result)

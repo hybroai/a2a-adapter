@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import json
 import logging
 
 import httpx
@@ -86,6 +87,37 @@ async def test_legacy_file_conversion_preserves_the_attachment(diagnostics):
         response = await client.post("/", json=rpc("message/send", params))
     assert response.json()["result"]["status"]["state"] == "completed"
     assert adapter.images == [_MARKER.encode()]
+
+
+async def test_legacy_stream_preserves_non_json_control_events():
+    from a2a_adapter._sdk_privacy import _legacy_events
+
+    async def events():
+        yield {"comment": "keepalive"}
+        yield {"event": "ping", "data": b"ping"}
+
+    assert [event async for event in _legacy_events(events(), rpc=True)] == [
+        {"comment": "keepalive"},
+        {"event": "ping", "data": b"ping"},
+    ]
+
+
+async def test_legacy_stream_attachment_conversion_failure_is_sanitized(diagnostics):
+    rail, _ = diagnostics
+    # Valid v0.3 envelope; conversion fails inside the iterator, after SSE headers.
+    part = {"kind": "file", "file": {"bytes": "A", "name": _MARKER, "mimeType": "image/png"}}
+    params = {"message": {"role": "user", "messageId": "m", "parts": [part]}}
+    body = rpc("message/stream", params)
+    adapter = _Reader()
+    async with _client(adapter, rail) as client:
+        response = await client.post("/", json=body)
+    assert response.headers["content-type"].startswith("text/event-stream")
+    (event,) = [
+        json.loads(line[5:]) for line in response.text.splitlines() if line.startswith("data:")
+    ]
+    assert event["id"] == body["id"]
+    assert event["error"] == {"code": -32603, "message": "Internal error"}
+    assert _MARKER not in response.text and not adapter.images
 
 
 @pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage", "message/send"])

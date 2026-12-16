@@ -38,6 +38,7 @@ from .._image_input import (
 from ..base_adapter import (
     AdapterMetadata,
     BaseA2AAdapter,
+    _cancel_and_wait,
     _child_env,
     _forget_own_group,
     _forget_own_group_if_empty,
@@ -184,7 +185,6 @@ class _Turn:
         self.detached = False  # no generator reads the text any more
         self.emitted = False  # any text was queued
         self.images_expected = 0
-        self.deadline_set = False
 
     @property
     def done(self) -> bool:
@@ -242,7 +242,8 @@ def _result_outcome(result: dict[str, Any] | None, *, image_mode: bool) -> BaseE
             logger.warning("omp stopped at its cost cap: %s", message or "limit reached")
             return OmpCostCapError("omp stopped at its cost cap")
         return OmpTurnError(f"omp turn failed: {message}" if message else "omp turn failed")
-    return OmpTurnError(f"omp ended the turn with an unknown status {status!r}")
+    detail = "" if image_mode else f" {status!r}"
+    return OmpTurnError(f"omp ended the turn with an unknown status{detail}")
 
 
 def _run_outcome(messages: Any) -> BaseException | None:
@@ -893,14 +894,14 @@ class OmpRpcProcess:
                 try:
                     line = await process.stdout.readline()
                 except ValueError as error:  # a line over the limit
-                    self._protocol_failure(f"omp emitted an oversized JSONL line: {error}")
+                    self._protocol_failure("omp emitted an oversized JSONL line", error)
                     return
                 if not line:
                     return
                 try:
                     value = json.loads(line.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                    self._protocol_failure(f"omp emitted malformed JSONL: {error}")
+                    self._protocol_failure("omp emitted malformed JSONL", error)
                     return
                 if not isinstance(value, dict):
                     self._protocol_failure("omp emitted a JSONL record that was not an object")
@@ -909,9 +910,11 @@ class OmpRpcProcess:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            self._protocol_failure(f"omp stdout reader failed: {error}")
+            self._protocol_failure("omp stdout reader failed", error)
 
-    def _protocol_failure(self, message: str) -> None:
+    def _protocol_failure(self, message: str, error: Exception | None = None) -> None:
+        if error is not None and not self.image_mode:
+            message = f"{message}: {error}"
         self._signal_failure(OmpProtocolError(message))
         self._kill_once()
 
@@ -926,11 +929,12 @@ class OmpRpcProcess:
                 text = str(frame.get("message") or "")
                 if frame.get("level") == "error" and text:
                     self._startup_notice = text
-                else:
+                elif not self.image_mode:
                     logger.info("omp notice before ready: %s", text)
             else:
+                detail = "unexpected" if self.image_mode else repr(kind)
                 ready.set_exception(
-                    OmpProtocolError(f"omp's first frame was {kind!r}, not 'ready'")
+                    OmpProtocolError(f"omp's first frame was {detail}, not 'ready'")
                 )
             return
 
@@ -968,19 +972,25 @@ class OmpRpcProcess:
         """
         if frame.get("command") != "parse" or frame.get("success", True):
             return
-        error = frame.get("error") or "unknown error"
+        detail = self._command_detail(frame)
         turn = self._active
         if turn is not None and turn.state is _State.SENT:
-            turn.finish(OmpCommandError(f"omp could not read the prompt: {error}"))
+            turn.finish(OmpCommandError(f"omp could not read the prompt{detail}"))
         else:
-            logger.warning("omp could not parse a command: %s", error)
+            logger.warning("omp could not parse a command%s", detail)
+
+    def _command_detail(self, frame: dict[str, Any]) -> str:
+        # The same process handles later text turns; diagnostics may echo
+        # bytes from a previous image turn, even without a correlated id.
+        if self.image_mode:
+            return ""
+        return f": {frame.get('error') or 'unknown error'}"
 
     def _on_prompt_reply(self, turn: _Turn, frame: dict[str, Any]) -> None:
         if turn.state not in (_State.NEW, _State.SENT):
             return
         if not frame.get("success", False):
-            error = frame.get("error") or "unknown error"
-            turn.finish(OmpCommandError(f"omp rejected the prompt: {error}"))
+            turn.finish(OmpCommandError(f"omp rejected the prompt{self._command_detail(frame)}"))
             return
         data = frame.get("data")
         invoked = data.get("agentInvoked") if isinstance(data, dict) else None
@@ -1066,7 +1076,10 @@ class OmpRpcProcess:
         except Exception as error:
             # While omp exits, frames it wrote are still dispatched: keep reading.
             log = logger.warning if self.is_running else logger.debug
-            log("Could not answer omp's %s request: %s", method, error)
+            if self.image_mode:
+                log("Could not answer omp's extension UI request")
+            else:
+                log("Could not answer omp's %s request: %s", method, error)
 
     async def _read_stderr(self) -> None:
         process = self._process
@@ -1365,6 +1378,8 @@ class OmpAdapter(BaseA2AAdapter):
                     if task_id in self._cancelled_tasks:
                         self._cancelled_tasks.discard(task_id)
                         raise CancelledByAdapterError(f"Task {task_id} was cancelled") from None
+                    if self._closed:
+                        raise RuntimeError("OmpAdapter is closed") from None
                     raise
                 finally:
                     self._checking_request = None
@@ -1373,6 +1388,8 @@ class OmpAdapter(BaseA2AAdapter):
                 rpc = await self._ensure_started()
             # A cancel during startup marked the task but found no turn.
             self._raise_if_cancelled(task_id)
+            if self._closed:
+                raise RuntimeError("OmpAdapter is closed")
             self._active_task_id = task_id
 
             def can_send() -> None:
@@ -1443,8 +1460,7 @@ class OmpAdapter(BaseA2AAdapter):
             return
         self._cancelled_tasks.add(task_id)
         if task_id == self._checking_task_id and self._checking_request is not None:
-            if not self._checking_request.done():
-                self._checking_request.cancel()
+            await _cancel_and_wait(self._checking_request)
             return
 
         if task_id == self._active_task_id and self._rpc is not None:
@@ -1460,9 +1476,9 @@ class OmpAdapter(BaseA2AAdapter):
                 rpc.kill_now()
 
     async def close(self) -> None:
-        if self._closed:
-            return
         self._closed = True
+        if self._checking_request is not None:
+            await _cancel_and_wait(self._checking_request)
         await self._turn_gate.close()
         starting = self._starting_rpc
         if starting is not None:
@@ -1565,6 +1581,8 @@ class OmpAdapter(BaseA2AAdapter):
                 self._rpc = None
             raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds") from None
         except (OmpRpcError, OSError):
+            if self._closed:
+                raise RuntimeError("OmpAdapter is closed") from None
             raise UserFacingError("omp could not verify image input support.") from None
 
     def _bind_context(self, context_id: str | None) -> None:

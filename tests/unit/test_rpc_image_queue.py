@@ -9,7 +9,9 @@ import pytest
 from a2a.types import Message, Part
 
 from a2a_adapter import OmpAdapter, PiAdapter, _image_input
-from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError
+from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
+from a2a_adapter.integrations.omp import OmpRpcError
+from a2a_adapter.integrations.pi import PiRpcError
 
 
 def _request(task):
@@ -28,6 +30,50 @@ async def adapter(request, tmp_path):
         str(tmp_path), cli_args=["--no-extensions"], image_input=True, _rpc_factory=lambda: rpc
     ) as instance:
         yield instance
+
+
+@pytest.mark.parametrize("rpc_error", [False, True])
+async def test_close_interrupts_model_check_without_reporting_a_capability_error(
+    adapter, monkeypatch, rpc_error
+):
+    checking, stopped = asyncio.Event(), asyncio.Event()
+    rpc = adapter._rpc_factory()
+    error_type = PiRpcError if isinstance(adapter, PiAdapter) else OmpRpcError
+
+    async def state(*args, **kwargs):
+        checking.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            if rpc_error:
+                raise error_type("closed during get_state") from None
+            raise
+        finally:
+            stopped.set()
+
+    rpc.request = state
+    rpc.prompt = AsyncMock()
+    monkeypatch.setattr(
+        _image_input,
+        "extract_image_input",
+        lambda *_: _image_input.ImageInput((_image_input.InlineImage(b"test", "image/png"),)),
+    )
+    async with asyncio.timeout(3):
+        pending = asyncio.create_task(adapter.invoke("", context=_request("checking")))
+        await checking.wait()
+        await adapter.close()
+        assert stopped.is_set()
+        with pytest.raises(RuntimeError, match="closed") as error:
+            await pending
+        assert not isinstance(error.value, UserFacingError)
+        rpc.prompt.assert_not_called()
+
+
+async def test_duck_typed_message_cannot_hide_slash_command(adapter):
+    ctx = _request("slash")
+    ctx.message = SimpleNamespace(parts=[Part(text=" /new"), *ctx.message.parts])
+    with pytest.raises(UserFacingError, match="slash"):
+        await adapter.invoke("safe-looking separate text", context=ctx)
 
 
 async def test_waiters_finish_independently_of_suspended_stream(adapter):

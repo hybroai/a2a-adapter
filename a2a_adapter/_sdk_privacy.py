@@ -123,11 +123,10 @@ async def _legacy_events(events: AsyncIterator, *, rpc: bool) -> AsyncIterator:
     # errors out of the iterator (and into the ASGI server's traceback).
     try:
         async for event in events:
-            if rpc and isinstance(event, dict):
-                text = event["data"]
+            if rpc and isinstance(event, dict) and isinstance(text := event.get("data"), str):
                 if '"error":' in text and '"result":' not in text:
                     data = json.loads(text)
-                    if _rpc_error(data, attachment=True):
+                    if isinstance(data, dict) and _rpc_error(data, attachment=True):
                         event = {**event, "data": json.dumps(data)}
             yield event
     except (ParseError, ValueError):
@@ -175,7 +174,10 @@ def _private_endpoint(route: Route) -> Callable:
                     error.pop("details", None)
                     return JSONResponse(data, status_code=response.status_code)
         elif route.path == "/v1/message:stream" or (
-            rpc and body.get("method") == "message/stream" and has_attachment(body)
+            rpc
+            and isinstance(body, dict)
+            and body.get("method") == "message/stream"
+            and has_attachment(body)
         ):
             response.body_iterator = _legacy_events(response.body_iterator, rpc=rpc)
         return response
