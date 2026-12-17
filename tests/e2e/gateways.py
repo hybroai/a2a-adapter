@@ -45,9 +45,14 @@ async def _sessions(client: httpx.AsyncClient) -> None:
     await expect_reply(client, "next", "previous: --help\n你好\n\nnext", context_id="Team")
 
 
-async def _expect_media(client: httpx.AsyncClient, prompt: str, expected: list[dict]) -> None:
+async def _expect_media(
+    client: httpx.AsyncClient,
+    prompt: str,
+    expected: list[dict],
+    accepted_output_modes: list[str] | None = None,
+) -> None:
     # The SendMessage reply and the stored task (GetTask) carry the same parts.
-    task = await send(client, prompt)
+    task = await send(client, prompt, accepted_output_modes=accepted_output_modes)
     stored = await call(client, "GetTask", {"id": task["id"]})
     for result in (task, stored):
         state = result["status"]["state"]
@@ -115,6 +120,19 @@ async def scenario_openclaw(ws: Workspace) -> None:
             await _expect_stored_failure(client, failed)
         async with check("openclaw: a reported error outranks media"):
             await _expect_stored_failure(client, await expect_failure(client, "media-fail"))
+        async with check("openclaw: media outside acceptedOutputModes is not sent"):
+            text_only = [{"text": "chart:"}, {"text": "done"}]
+            await _expect_media(client, "media-mixed", text_only, ["text/plain"])
+            await _expect_media(
+                client, "media-mixed", [{"text": "chart:"}, png, {"text": "done"}], ["image/*"]
+            )
+            failed = await expect_user_error(
+                client,
+                "media-only",
+                "The agent's response has no parts in the accepted output modes.",
+                accepted_output_modes=["text"],
+            )
+            await _expect_stored_failure(client, failed)
 
 
 def dsh_env() -> dict[str, str]:

@@ -301,14 +301,23 @@ def rpc(method: str, params: dict) -> dict:
 Prompt = str | list[dict]
 
 
-def message(text: Prompt, *, task_id: str | None = None, context_id: str | None = None) -> dict:
+def message(
+    text: Prompt,
+    *,
+    task_id: str | None = None,
+    context_id: str | None = None,
+    accepted_output_modes: list[str] | None = None,
+) -> dict:
     parts = [{"text": text}] if isinstance(text, str) else text
     msg = {"role": "ROLE_USER", "messageId": uuid.uuid4().hex, "parts": parts}
     if task_id:
         msg["taskId"] = task_id
     if context_id:
         msg["contextId"] = context_id
-    return {"message": msg}
+    params = {"message": msg}
+    if accepted_output_modes is not None:
+        params["configuration"] = {"acceptedOutputModes": accepted_output_modes}
+    return params
 
 
 def status_text(status: dict) -> str:
