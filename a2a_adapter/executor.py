@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import logging
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
@@ -39,6 +40,91 @@ logger = logging.getLogger(__name__)
 # the wait for a terminal-state enqueue that a cancellation interrupted.
 # Longer than base_adapter._POST_KILL_WAIT, so a killed CLI can be reaped.
 _CANCEL_SETTLE_TIMEOUT = 10.0
+
+# Failure text when the client's acceptedOutputModes rule out every part.
+_NO_ACCEPTED_PARTS = "The agent's response has no parts in the accepted output modes."
+# Part content variants filtered by acceptedOutputModes; text always passes.
+_FILTERED_VARIANTS = frozenset({"url", "raw", "data"})
+
+
+def _accepted_output_modes(context: RequestContext) -> tuple[str, ...]:
+    """The client's acceptedOutputModes, normalised; empty means no filtering.
+
+    MIME parameters are dropped and entries lowercased. A bare token
+    without ``/`` (the Agent Card's ``text``) means ``token/*``, and ``*``
+    means ``*/*``. Blank and non-string entries are ignored.
+    """
+    config = context.configuration
+    if config is None:
+        return ()
+    modes: list[str] = []
+    for entry in config.accepted_output_modes:
+        if not isinstance(entry, str):
+            continue
+        mode = entry.split(";", 1)[0].strip().lower()
+        if not mode:
+            continue
+        if mode == "*":
+            mode = "*/*"
+        elif "/" not in mode:
+            mode += "/*"
+        modes.append(mode)
+    return tuple(modes)
+
+
+def _part_type(part: Part) -> str:
+    """A part's media type without parameters, lowercased; "" when untyped.
+
+    An untyped data part is JSON. Types are never guessed from filenames
+    or URLs.
+    """
+    media_type = part.media_type.split(";", 1)[0].strip().lower()
+    if not media_type and part.WhichOneof("content") == "data":
+        return "application/json"
+    return media_type
+
+
+def _chunk_accepted(chunk: str | Part, modes: tuple[str, ...]) -> bool:
+    """Whether ``chunk`` may be sent to a client accepting ``modes``.
+
+    Only url, raw and data parts are checked: text (a str or a text part)
+    always passes, and other types keep failing where they do today. A
+    part matches an entry that is ``*/*``, its exact type, or its major
+    type's ``type/*``; an untyped part matches only ``*/*``.
+    """
+    if not modes or not isinstance(chunk, Part):
+        return True
+    if chunk.WhichOneof("content") not in _FILTERED_VARIANTS:
+        return True
+    media_type = _part_type(chunk)
+    if not media_type:
+        return "*/*" in modes
+    major_wildcard = media_type.split("/", 1)[0] + "/*"
+    return any(mode in ("*/*", media_type, major_wildcard) for mode in modes)
+
+
+def _drop_unaccepted(parts: list, modes: tuple[str, ...], dropped: Counter[str]) -> list:
+    """``parts`` without those ``_chunk_accepted`` rejects, counted in ``dropped``."""
+    if not modes:
+        return parts
+    kept = []
+    for part in parts:
+        if _chunk_accepted(part, modes):
+            kept.append(part)
+        else:
+            dropped[_part_type(part) or "untyped"] += 1
+    return kept
+
+
+def _log_dropped(task_id: str, dropped: Counter[str]) -> None:
+    """Log how many parts acceptedOutputModes withheld from the client, by type only."""
+    if dropped:
+        logger.warning(
+            "Task %s: parts outside the client's accepted output modes were not sent "
+            "(count by media type): %s",
+            task_id,
+            dict(sorted(dropped.items())),
+        )
 
 
 @dataclass
@@ -345,6 +431,11 @@ class AdapterAgentExecutor(AgentExecutor):
 
         # Match the streaming path: Parts with no content serialize to {}.
         parts = [p for p in parts if not self._is_empty_chunk(p)]
+        dropped: Counter[str] = Counter()
+        parts = _drop_unaccepted(parts, _accepted_output_modes(context), dropped)
+        _log_dropped(context.task_id, dropped)
+        if dropped and not parts:
+            raise UserFacingError(_NO_ACCEPTED_PARTS)
         if parts:
             await updater.add_artifact(parts, name="response")
         if self._drop_late_result(context, run):
@@ -397,11 +488,17 @@ class AdapterAgentExecutor(AgentExecutor):
 
         An ``InputRequired`` item ends the stream: nothing after it is read,
         the artifact is closed and the task ends in input-required.
+
+        A part outside the client's acceptedOutputModes is dropped like an
+        empty chunk, so it is never sent. A stream whose every non-empty
+        chunk was dropped fails before any artifact event is sent.
         """
         chunks: list[str | Part] = []
         paused: InputRequired | None = None
         prev_chunk: str | Part | None = None
         artifact_id = uuid.uuid4().hex
+        modes = _accepted_output_modes(context)
+        dropped: Counter[str] = Counter()
 
         stream = self._adapter.stream(user_input, context.context_id, context=context)
         # Close the generator before returning, also when cancelled, so its
@@ -421,6 +518,9 @@ class AdapterAgentExecutor(AgentExecutor):
                         paused = chunk
                         break
                     if self._is_empty_chunk(chunk):
+                        continue
+                    if not _chunk_accepted(chunk, modes):
+                        dropped[_part_type(chunk) or "untyped"] += 1
                         continue
 
                     if prev_chunk is not None:
@@ -449,9 +549,14 @@ class AdapterAgentExecutor(AgentExecutor):
                     last_chunk=True,
                 )
             raise
+        finally:
+            _log_dropped(context.task_id, dropped)
 
         if self._drop_late_result(context, run):
             return
+        if paused is None and prev_chunk is None and dropped:
+            # Nothing reached add_artifact: only prev_chunk is ever sent.
+            raise UserFacingError(_NO_ACCEPTED_PARTS)
         if prev_chunk is not None:
             chunks.append(prev_chunk)
 
@@ -495,6 +600,9 @@ class AdapterAgentExecutor(AgentExecutor):
         message = request.message
         items = [message] if isinstance(message, (str, Part)) else list(message)
         parts = [p for item in items for p in self._to_parts(item) if not self._is_empty_chunk(p)]
+        dropped: Counter[str] = Counter()
+        parts = _drop_unaccepted(parts, _accepted_output_modes(context), dropped)
+        _log_dropped(context.task_id, dropped)
         if not parts:
             parts = [Part(text="[Input required]")]
         text = self._extract_text_from_parts(parts)

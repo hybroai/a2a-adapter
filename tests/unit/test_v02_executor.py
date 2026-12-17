@@ -10,11 +10,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from a2a.server.tasks.task_updater import TaskUpdater
-from a2a.types import Part, Task, TaskState, TaskStatus
+from a2a.types import Part, SendMessageConfiguration, Task, TaskState, TaskStatus
 
 from a2a_adapter.base_adapter import BaseA2AAdapter, InputRequired
 from a2a_adapter.exceptions import CancelledByAdapterError
-from a2a_adapter.executor import AdapterAgentExecutor
+from a2a_adapter.executor import (
+    AdapterAgentExecutor,
+    _accepted_output_modes,
+    _chunk_accepted,
+)
 
 
 # ──── Helpers: Minimal Adapter Implementations ────
@@ -710,3 +714,101 @@ async def test_input_required_metadata_goes_on_the_status_message():
     )
 
     assert updater.new_agent_message.call_args.kwargs["metadata"] == {"interrupt_id": "i1"}
+
+
+# ──── Test: acceptedOutputModes filtering ────
+
+
+def _modes_context(modes):
+    ctx = make_mock_context()
+    ctx.configuration = (
+        None if modes is None else SendMessageConfiguration(accepted_output_modes=modes)
+    )
+    return ctx
+
+
+@pytest.mark.parametrize(
+    ("accepted", "expected"),
+    [
+        (None, ()),
+        ([], ()),
+        (["", "  ", ";q=1"], ()),
+        (["text"], ("text/*",)),
+        (["TEXT/Plain; charset=utf-8"], ("text/plain",)),
+        (["*"], ("*/*",)),
+        ([" image ", "image/PNG"], ("image/*", "image/png")),
+    ],
+)
+def test_accepted_output_modes_are_normalised(accepted, expected):
+    assert _accepted_output_modes(_modes_context(accepted)) == expected
+
+
+def test_accepted_output_modes_ignore_non_string_entries():
+    ctx = make_mock_context()
+    ctx.configuration = MagicMock(accepted_output_modes=["text", 3, None])
+    assert _accepted_output_modes(ctx) == ("text/*",)
+
+
+_PNG = Part(url="https://x/a.png", media_type="image/png")
+_PDF = Part(url="https://x/b.pdf", media_type="application/pdf")
+_UNTYPED = Part(url="https://x/c", filename="c.png")
+_DATA = Part(data={"string_value": "x"})
+_CSV_DATA = Part(data={"string_value": "a,b"}, media_type="text/csv")
+_TYPED_IMAGE = Part(raw=b"x", media_type="image")
+_HTML_FILE = Part(raw=b"<p>", media_type="text/html")
+_MARKDOWN = Part(text="# hi", media_type="text/markdown")
+
+
+@pytest.mark.parametrize(
+    ("accepted", "chunk", "kept"),
+    [
+        ([], _PNG, True),
+        ([], _UNTYPED, True),
+        (["text"], "plain text", True),
+        (["text"], Part(text="t"), True),
+        (["image/*"], _MARKDOWN, True),
+        (["text"], _PNG, False),
+        (["text/plain"], _PNG, False),
+        (["text"], _HTML_FILE, True),
+        (["text/plain"], _HTML_FILE, False),
+        (["image/*"], _PNG, True),
+        (["IMAGE/PNG; q=0"], _PNG, True),
+        (["image"], _PNG, True),
+        (["image/*"], _PDF, False),
+        (["image/*"], _UNTYPED, False),
+        (["*/*"], _UNTYPED, True),
+        (["*"], _UNTYPED, True),
+        (["application/json"], _DATA, True),
+        (["text"], _DATA, False),
+        (["application/json"], _CSV_DATA, False),
+        (["text"], _CSV_DATA, True),
+        (["image/*"], _TYPED_IMAGE, True),
+        (["image"], _TYPED_IMAGE, True),
+        (["image/png"], _TYPED_IMAGE, False),
+        (["*/png"], _PNG, False),
+        (["text/plain, image/png"], _PNG, False),
+    ],
+)
+def test_chunk_accepted_matching(accepted, chunk, kept):
+    modes = _accepted_output_modes(_modes_context(accepted))
+    assert _chunk_accepted(chunk, modes) is kept
+
+
+@pytest.mark.asyncio
+async def test_dropped_parts_are_logged_by_type_only(caplog):
+    class Adapter(BaseA2AAdapter):
+        async def invoke(self, user_input, context_id=None, **kwargs):
+            return [Part(text="t"), Part(url="https://secret.example/x.png", filename="x.png")]
+
+    executor = AdapterAgentExecutor(Adapter())
+    with patch("a2a_adapter.executor.TaskUpdater") as MockUpdater:
+        updater = AsyncMock(spec=TaskUpdater)
+        updater.new_agent_message = MagicMock(return_value="msg")
+        MockUpdater.return_value = updater
+        await executor.execute(_modes_context(["text"]), make_mock_event_queue())
+
+    assert updater.add_artifact.call_args.args[0] == [Part(text="t")]
+    [record] = [r for r in caplog.records if r.name == "a2a_adapter.executor"]
+    assert record.args[-1] == {"untyped": 1}
+    assert "secret.example" not in caplog.text
+    assert "x.png" not in caplog.text

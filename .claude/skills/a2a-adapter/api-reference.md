@@ -562,6 +562,8 @@ class MultimodalAdapter(BaseA2AAdapter):
 - `invoke()` -> `str` (text only) or `list[Part]` (multimodal)
 - `stream()` yields `str` (text chunks) or `Part` (multimodal chunks)
 
+When the client sends `acceptedOutputModes`, the executor drops `url`, `raw` and `data` parts whose media type is not in the list; text always passes. Entries match exactly, as `type/*` or as `*/*`; a bare `text` means `text/*` (so a raw `text/html` or `text/csv` file part passes `["text"]`); MIME parameters such as `q=0` are ignored, and a comma-joined entry matches nothing. Set `media_type` on non-text parts: an untyped one is sent only for `*/*` (an untyped data part counts as `application/json`). If nothing is left, the task fails with a `UserFacingError`; streamed chunks are filtered before they are sent, and input-required messages fall back to `[Input required]`. An adapter can read `kwargs["context"].configuration.accepted_output_modes` to avoid producing parts that would be dropped.
+
 ## Config-Driven Loading
 
 ```python
@@ -660,6 +662,7 @@ The `AdapterAgentExecutor` bridge handles:
 - Extracting user text from `RequestContext` via `context.get_user_input()`
 - Routing to `stream()` when `adapter.supports_streaming()`, else `invoke()`
 - Converting text/multimodal responses to A2A events via `TaskUpdater`
+- Filtering non-text parts by the client's `acceptedOutputModes` (text always passes; a response left with nothing fails)
 - Error handling (exception -> Task with state=failed; the client gets a generic message with the task id and the exception goes to the server log, unless it is a `UserFacingError` or `expose_error_details=True`)
 - Cancellation (`adapter.cancel()` -> Task with state=canceled; if `adapter.cancel()` raises -> Task with state=failed, a "Cancel failed" message, and the cancel request returns that failed task; both hold when `adapter.cancel()` awaits)
 
@@ -673,6 +676,7 @@ HTTP POST / (JSON-RPC) -> DefaultRequestHandler
     -> enqueue Task(submitted)
     -> TaskUpdater.start_work()
     -> adapter.invoke(user_input, context_id, context=ctx)
+    -> drop non-text parts outside acceptedOutputModes (fail if none is left)
     -> TaskUpdater.add_artifact(result)
     -> TaskUpdater.complete()
   -> returns the Task
@@ -686,6 +690,7 @@ HTTP POST / (JSON-RPC) -> DefaultRequestHandler
     -> enqueue Task(submitted)
     -> TaskUpdater.start_work()
     -> adapter.stream(user_input, context_id, context=ctx)
+      -> a chunk outside acceptedOutputModes is skipped, never sent
       -> each chunk -> TaskUpdater.add_artifact(chunk, artifact_id=<one id>, append=<not first chunk>)
          (one chunk is held back so the last can be marked last_chunk=True)
     -> TaskUpdater.complete()

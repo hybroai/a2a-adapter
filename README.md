@@ -75,6 +75,18 @@ goes to the checked address; pushes do not use `HTTP(S)_PROXY` unless
 `allow_private_push_urls=True`. Without `auth_token`, any
 client can make the server send requests.
 
+A client can limit what it receives with `acceptedOutputModes` in its send
+request. URL, file and data parts whose media type is not in that list are not
+sent; text always is. An entry matches a type exactly, as `image/*`, or as
+`*/*`; a bare token such as `text` means `text/*` (so a `text/html` or
+`text/csv` file part passes `["text"]`), and MIME parameters (including
+`q=0`) are ignored. A part with no media type is sent only for
+`*/*` (a data part without one counts as `application/json`). If filtering
+leaves nothing, the task fails with "The agent's response has no parts in the
+accepted output modes." after the agent has run. With no list, every part is
+sent, as before. Each entry is one type: `"text/plain, image/png"` matches
+nothing.
+
 ### Supported SDK Adapters
 
 | Framework or agent | Adapter | Streaming | Example |
