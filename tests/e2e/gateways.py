@@ -48,8 +48,11 @@ async def _sessions(client: httpx.AsyncClient) -> None:
 async def _expect_media(client: httpx.AsyncClient, prompt: str, expected: list[dict]) -> None:
     # The SendMessage reply and the stored task (GetTask) carry the same parts.
     task = await send(client, prompt)
-    expect_parts(task, expected)
-    expect_parts(await call(client, "GetTask", {"id": task["id"]}), expected)
+    stored = await call(client, "GetTask", {"id": task["id"]})
+    for result in (task, stored):
+        state = result["status"]["state"]
+        expect(state == "TASK_STATE_COMPLETED", f"state {result['status']}")
+        expect_parts(result, expected)
 
 
 async def _expect_stored_failure(client: httpx.AsyncClient, task: dict) -> None:

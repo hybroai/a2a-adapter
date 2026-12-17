@@ -283,7 +283,8 @@ URL part next to the text, in reply order and once per reference, and the Agent
 Card lists the media types. The adapter never fetches or reads the media. Local
 paths (`/workspace/out.png`, `~/...`, `file:`, `media://inbound/...`), `http:` and
 `data:` URLs, URLs with credentials, and hosts on the client's own machine or
-network (localhost, `*.local`, `*.internal`, private and loopback IPs) are not
+network (single-label names such as `localhost`, `*.local`, `*.internal`,
+`*.localdomain`, `*.home.arpa`, private and loopback IPs) are not
 sent; the server log counts them without showing them. A reply that has text
 keeps it. A reply whose only content is media that could not be sent fails: if
 OpenClaw gave a `message`, it goes to the server log and the client gets the

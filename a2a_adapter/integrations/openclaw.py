@@ -110,10 +110,10 @@ _MEDIA_TYPES = {
 }
 _DEFAULT_MEDIA_TYPE = "application/octet-stream"
 _MEDIA_OUTPUT_MODES = ["text", *sorted(set(_MEDIA_TYPES.values())), _DEFAULT_MEDIA_TYPE]
-# Hosts a client would reach on its own machine or network (as OpenClaw's
-# own SSRF checks list them), never a public attachment URL.
-_PRIVATE_MEDIA_HOSTS = frozenset({"localhost", "localhost.localdomain", "metadata.google.internal"})
-_PRIVATE_MEDIA_HOST_SUFFIXES = (".localhost", ".local", ".internal")
+# Domains a client would reach on its own machine or network, never a public
+# attachment URL. Single-label names (localhost, metadata, ...) are rejected
+# separately.
+_PRIVATE_MEDIA_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".localdomain", ".home.arpa")
 # A host whose last label is a number is parsed as IPv4 by URL clients
 # (WHATWG "ends in a number"), e.g. 2130706433, 0x7f000001 or 127.1.
 _IPV4_NUMBER_LABEL_RE = re.compile(r"[0-9]+|0x[0-9a-f]*")
@@ -160,23 +160,27 @@ def _media_skip_reason(ref: str) -> str | None:
         url.port  # raises ValueError for a malformed or out-of-range port
     except ValueError:
         return "invalid"
-    # Normalise as a client would; the URL itself is sent unchanged.
-    host = url.hostname.removesuffix(".")
-    if not host or host.endswith("."):  # an empty label: not a public name
-        return "host"
+    # Normalise the host before checking it (the URL itself is sent unchanged).
+    # httpx applies strict IDNA 2008: Unicode dots such as U+3002 become ".",
+    # and characters URL clients would map or drop (fullwidth forms, U+2064)
+    # are rejected, so the host checked is the host a client would reach.
     try:
-        host = host.encode("idna").decode("ascii")
-    except UnicodeError:
+        host = httpx.URL(ref).raw_host.decode("ascii").removesuffix(".")
+    except (httpx.InvalidURL, UnicodeDecodeError):
+        return "host"
+    if not host or not all(host.split(".")):  # an empty label: not a public name
         return "host"
     if "%" in host:  # clients percent-decode hosts: %6c%6fcalhost is localhost
         return "host"
-    if host in _PRIVATE_MEDIA_HOSTS or host.endswith(_PRIVATE_MEDIA_HOST_SUFFIXES):
+    if host.endswith(_PRIVATE_MEDIA_HOST_SUFFIXES):
         return "host"
     try:
         return None if is_public_ip(host) else "host"
     except ValueError:
         pass
     if _IPV4_NUMBER_LABEL_RE.fullmatch(host.rpartition(".")[2]):
+        return "host"
+    if "." not in host:  # resolves only through /etc/hosts or a DNS search domain
         return "host"
     return None
 
