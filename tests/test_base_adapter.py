@@ -158,6 +158,22 @@ class SleepingCliAdapter(BaseA2AAdapter):
         return ParseResult(text=stdout_text)
 
 
+class PartsCliAdapter(SleepingCliAdapter):
+    """CLI adapter whose parser returns a multimodal response."""
+
+    def _build_command(self, message: str, context_key: str) -> CommandResult:
+        return CommandResult(args=["sh", "-c", "echo out"], used_resume=False)
+
+    def _parse_invoke_output(self, stdout_text: str, context_key: str) -> ParseResult:
+        parts = (Part(text=stdout_text.strip()), Part(url="https://example.com/a.png"))
+        return ParseResult(text="ignored", parts=parts)
+
+
+async def test_run_subprocess_returns_parse_result_parts(tmp_path):
+    result = await PartsCliAdapter(tmp_path).invoke("hi")
+    assert result == [Part(text="out"), Part(url="https://example.com/a.png")]
+
+
 class TestRunSubprocessCancellation:
     async def test_cancelled_task_kills_subprocess(self, tmp_path):
         """Cancelling the asyncio task running _run_subprocess must kill the

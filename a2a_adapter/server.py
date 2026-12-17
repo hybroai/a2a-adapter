@@ -69,6 +69,7 @@ from starlette.middleware import Middleware
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from ._net import is_public_ip
 from ._sdk_privacy import SDKLogScope, protect_sdk_routes
 from .base_adapter import BaseA2AAdapter
 from .executor import AdapterAgentExecutor
@@ -86,14 +87,6 @@ _INTERRUPT_SIGNALS = frozenset(
 
 
 _RESOLVE_TIMEOUT = 5.0
-# IPv6 forms that embed an IPv4 address in their last 32 bits; several
-# report is_global even when the embedded address is private.
-_EMBEDS_IPV4 = (
-    ipaddress.ip_network("64:ff9b::/96"),  # NAT64
-    ipaddress.ip_network("::/96"),  # deprecated IPv4-compatible
-    ipaddress.ip_network("::ffff:0:0:0/96"),  # IPv4-translated (SIIT)
-)
-_SITE_LOCAL = ipaddress.ip_network("fec0::/10")  # deprecated; is_global says True
 _PUSH_URL_REJECTED = "Rejected push notification URL: only public http(s) URLs are allowed"
 _MAX_FINISHED_TASKS = 1000
 _TERMINAL_STATES = frozenset(
@@ -111,20 +104,6 @@ async def _resolve(host: str, port: int) -> list[str]:
     loop = asyncio.get_running_loop()
     infos = await asyncio.wait_for(loop.getaddrinfo(host, port), _RESOLVE_TIMEOUT)
     return [info[4][0] for info in infos]
-
-
-def _public_ip(text: str) -> bool:
-    ip = ipaddress.ip_address(text.split("%", 1)[0])  # drop an IPv6 zone id
-    if isinstance(ip, ipaddress.IPv6Address):
-        if ip in _SITE_LOCAL:
-            return False
-        if ip.ipv4_mapped is not None:
-            ip = ip.ipv4_mapped
-        elif any(ip in net for net in _EMBEDS_IPV4):
-            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)  # :: and ::1 map to 0.0.0.x
-    # is_global is False for loopback, RFC 1918, link-local (cloud metadata),
-    # CGNAT, unique-local, unspecified and reserved; multicast can be global.
-    return ip.is_global and not ip.is_multicast
 
 
 async def _validate_push_url(url: str, allow_private: bool) -> None:
@@ -175,7 +154,7 @@ async def _push_addresses(host: str, port: int) -> list[str]:
     else:
         addresses = [host]
     for address in addresses:
-        if not _public_ip(address):
+        if not is_public_ip(address):
             raise ValueError(f"push URL host {host!r} is not public ({address})")
     return addresses
 

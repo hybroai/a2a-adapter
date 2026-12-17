@@ -6,16 +6,30 @@ from pathlib import Path
 
 import httpx
 
-from .contracts import expect_card, expect_failure, expect_reply, expect_stream
+from .contracts import (
+    expect_card,
+    expect_failure,
+    expect_parts,
+    expect_reply,
+    expect_stream,
+    expect_user_error,
+)
 from .harness import (
     Server,
     Workspace,
+    call,
     cancel_mid_run,
     cancel_mid_stream,
     check,
     cli_args,
     client_for,
+    expect,
+    send,
 )
+
+# The media URLs the fake OpenClaw (fake_gateway.MEDIA_OUTPUTS) replies with.
+PNG = "https://cdn.example.com/chart.png"
+PDF = "https://cdn.example.com/report.pdf"
 
 
 def _executable(ws: Workspace, agent: str) -> Path:
@@ -31,26 +45,73 @@ async def _sessions(client: httpx.AsyncClient) -> None:
     await expect_reply(client, "next", "previous: --help\n你好\n\nnext", context_id="Team")
 
 
+async def _expect_media(client: httpx.AsyncClient, prompt: str, expected: list[dict]) -> None:
+    # The SendMessage reply and the stored task (GetTask) carry the same parts.
+    task = await send(client, prompt)
+    expect_parts(task, expected)
+    expect_parts(await call(client, "GetTask", {"id": task["id"]}), expected)
+
+
+async def _expect_stored_failure(client: httpx.AsyncClient, task: dict) -> None:
+    stored = await call(client, "GetTask", {"id": task["id"]})
+    expect(stored["status"]["state"] == "TASK_STATE_FAILED", f"stored {stored['status']}")
+    expect(not stored.get("artifacts"), f"stored artifacts {stored.get('artifacts')}")
+
+
 async def scenario_openclaw(ws: Workspace) -> None:
-    args = cli_args(
-        "openclaw",
-        ws,
-        "--session-id",
-        "verify",
-        "--agent-id",
-        "reviewer",
-        "--thinking",
-        "medium",
-        executable=_executable(ws, "openclaw"),
-    )
-    async with Server(ws, args) as server, client_for(server) as client:
+    def args(*extra: str) -> list[str]:
+        return cli_args(
+            "openclaw",
+            ws,
+            "--session-id",
+            "verify",
+            "--agent-id",
+            "reviewer",
+            "--thinking",
+            "medium",
+            *extra,
+            executable=_executable(ws, "openclaw"),
+        )
+
+    async with Server(ws, args()) as server, client_for(server) as client:
         async with check("openclaw: JSON payloads preserve prompt and separate sessions"):
-            await expect_card(client, streaming=False)
+            modes = (await expect_card(client, streaming=False))["defaultOutputModes"]
+            expect(modes == ["text"], f"output modes {modes}")
             await _sessions(client)
+        async with check("openclaw: media is not returned unless --media-output is set"):
+            expect_parts(await send(client, "media-mixed"), [{"text": "chart:\n\ndone"}])
         async with check("openclaw: an error in a successful exit overrides visible payloads"):
             await expect_failure(client, "fail")
         async with check("openclaw: cancel stops the CLI and its child"):
             await cancel_mid_run(ws, client, "hang", tag="openclaw-cancel")
+
+    png = {"url": PNG, "mediaType": "image/png"}
+    async with Server(ws, args("--media-output")) as server, client_for(server) as client:
+        async with check("openclaw: --media-output lists media types in the card"):
+            modes = (await expect_card(client, streaming=False))["defaultOutputModes"]
+            expect(modes[0] == "text" and "image/png" in modes, f"output modes {modes}")
+        async with check("openclaw: media URLs keep payload order and are sent once"):
+            await _expect_media(
+                client,
+                "media-mixed",
+                [
+                    {"text": "chart:"},
+                    png,
+                    {"url": PDF, "mediaType": "application/pdf"},
+                    {"text": "done"},
+                ],
+            )
+            await _expect_media(client, "media-only", [png])
+        async with check("openclaw: local media paths are never sent to the client"):
+            await _expect_media(client, "media-local-with-text", [{"text": "saved"}])
+            failed = await expect_user_error(
+                client,
+                "media-local-only",
+                "OpenClaw returned media that A2A clients cannot access.",
+            )
+            await _expect_stored_failure(client, failed)
+        async with check("openclaw: a reported error outranks media"):
+            await _expect_stored_failure(client, await expect_failure(client, "media-fail"))
 
 
 def dsh_env() -> dict[str, str]:

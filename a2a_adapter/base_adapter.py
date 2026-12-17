@@ -506,10 +506,16 @@ class CommandResult:
 
 @dataclass(frozen=True, slots=True)
 class ParseResult:
-    """Output of _parse_invoke_output() — response text + optional session ID."""
+    """Output of _parse_invoke_output() — response text + optional session ID.
+
+    ``parts`` carries a multimodal response (text and file parts in order).
+    When it is set, ``_run_subprocess`` returns it as ``list[Part]`` and
+    ignores ``text``; otherwise it returns ``text``.
+    """
 
     text: str
     session_id: str | None = None
+    parts: tuple[Part, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -785,7 +791,7 @@ class BaseA2AAdapter(ABC):
         build_command: Callable[[], CommandResult] | None = None,
         retry_if: Callable[[str, str], bool] | None = None,
         deadline: float | None = None,
-    ) -> str:
+    ) -> str | list[Part]:
         """Template: spawn CLI subprocess with full lifecycle management.
 
         Prepared turns run under ``_owned_stream``'s deadline. Their builder
@@ -934,11 +940,11 @@ class BaseA2AAdapter(ABC):
         if result.session_id:
             self._remember_session(context_key, result.session_id)
 
-        return result.text
+        return list(result.parts) if result.parts else result.text
 
     async def _retry_without_resume(
         self, context_key: str | None, task_id: str, user_input: str
-    ) -> str:
+    ) -> str | list[Part]:
         self._forget_stale_session(context_key)
         return await self._run_subprocess(
             context_key, task_id, user_input=user_input, allow_retry=False

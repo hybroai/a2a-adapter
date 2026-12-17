@@ -150,11 +150,14 @@ adapter = OpenClawAdapter(
     cli_args=None,            # Extra native CLI arguments
     working_directory=None,   # CWD for subprocess
     env_vars=None,            # Extra environment variables
+    media_output=False,       # Return attached media as A2A URL parts
 )
 serve_agent(adapter, host="127.0.0.1", port=9004)  # Supports cancel() via process kill
 ```
 
 The prompt goes to OpenClaw on stdin (`openclaw agent --message-file`), so it needs an OpenClaw release with that option.
+
+With `media_output=True`, `invoke()` returns `list[Part]` when the reply attaches media: text parts and `Part(url=..., media_type=...)` in reply order, each reference once. Only public `https` URLs are sent. Local paths, other schemes, URLs with credentials and local or private hosts are skipped and logged as counts. A reply with nothing but unsendable media fails: with OpenClaw's top-level `message` as a `RuntimeError` (generic error to the client), otherwise as a `UserFacingError`. The Agent Card adds the media types to its output modes only when this is enabled.
 
 ### Local coding-agent adapters
 
@@ -343,7 +346,7 @@ Run it from the project directory the agent should work in. Options before `--` 
 `-q`, `-v` and `--debug` are mutually exclusive. Once the server is listening, the CLI prints a startup card: the agent's name, its Agent Card, JSON-RPC and REST URLs, its capabilities and the backend command. After that it prints an activity log, with one row per A2A operation (`message/send`, `tasks/get`, ...) and per task state change, plus one-line previews of each prompt and reply. Output that isn't a terminal, or runs with `NO_COLOR` set, gets the same information as plain lines.
 
 Agent-specific options:
-- **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`).
+- **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
 - **`pi`:** `--session-id` (default `a2a-pi-agent`), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
 - **`omp`:** `--model`, `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`), `--session-dir`; `A2A_OMP_COMMAND` selects an omp source command. Session, mode, approval and provider flags after `--` are rejected (give `--model` as `provider/id`), as are a leading omp subcommand such as `acp` and a second `--`.
 - **`dsh`:** `--model`, `--provider`, `--profile`, `--dsh-home`, `--reasoning-effort`, `--max-tokens`, `--startup-timeout`. For images use `--provider deepseek-official --model deepseek-flash --image-input` and optionally repeat `--image-mime-type`.

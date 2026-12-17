@@ -276,6 +276,22 @@ a readable head plus a digest. A saved session whose context id was altered by e
 `--session-id` over 27 characters) starts fresh on its next message. The old
 history stays on disk, unused, because it may mix several conversations.
 
+OpenClaw replies can attach media (`mediaUrl` / `mediaUrls`). These are dropped
+unless you start the server with `--media-output` (`OpenClawAdapter(media_output=True)`).
+With it, each media reference that is a public `https` URL is returned as an A2A
+URL part next to the text, in reply order and once per reference, and the Agent
+Card lists the media types. The adapter never fetches or reads the media. Local
+paths (`/workspace/out.png`, `~/...`, `file:`, `media://inbound/...`), `http:` and
+`data:` URLs, URLs with credentials, and hosts on the client's own machine or
+network (localhost, `*.local`, `*.internal`, private and loopback IPs) are not
+sent; the server log counts them without showing them. A reply that has text
+keeps it. A reply whose only content is media that could not be sent fails: if
+OpenClaw gave a `message`, it goes to the server log and the client gets the
+generic error; otherwise the client gets "OpenClaw returned media that A2A
+clients cannot access." Without `--media-output` the same reply completes empty.
+Files ending in `.svg` are labelled `application/octet-stream`, since inline SVG
+can carry script.
+
 | Server option | Default | Purpose |
 |---|---|---|
 | `--cwd` | current directory | Directory the agent works in |

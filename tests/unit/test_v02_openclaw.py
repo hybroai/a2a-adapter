@@ -8,12 +8,14 @@ and integration with to_a2a / build_agent_card / load_adapter.
 
 import asyncio
 import json
+import logging
 import re
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from a2a_adapter.integrations.openclaw import (
     _extract_openclaw_failure_message,
+    _MEDIA_TYPES,
     OpenClawAdapter,
     OpenClawAgentAdapter,
     VALID_THINKING_LEVELS,
@@ -21,7 +23,7 @@ from a2a_adapter.integrations.openclaw import (
 )
 from a2a.types import TaskState
 
-from a2a_adapter.exceptions import CancelledByAdapterError
+from a2a_adapter.exceptions import CancelledByAdapterError, UserFacingError
 from a2a_adapter.server import build_agent_card, to_a2a
 from a2a_adapter.loader import load_adapter
 
@@ -308,6 +310,16 @@ def test_mime_type_unknown():
 
 def test_mime_type_case_insensitive():
     assert OpenClawAdapter._detect_mime_type("IMAGE.PNG") == "image/png"
+
+
+def test_mime_type_ignores_query_and_fragment():
+    url = "https://cdn.example.com/x.png?sig=a.pdf#frag.mp4"
+    assert OpenClawAdapter._detect_mime_type(url) == "image/png"
+
+
+def test_mime_type_svg_is_not_labelled_as_an_image():
+    url = "https://cdn.example.com/x.svg"
+    assert OpenClawAdapter._detect_mime_type(url) == "application/octet-stream"
 
 
 # ──── Test: Invoke with mocked subprocess ────
@@ -914,6 +926,251 @@ def test_load_adapter_openclaw():
     assert adapter.session_id == "test-session"
     assert adapter.thinking == "high"
     assert adapter.timeout == 120
+
+
+# ──── Test: Media output ────
+
+_PNG = "https://cdn.example.com/a.png"
+_PDF = "https://cdn.example.com/b.pdf"
+_MP4 = "https://cdn.example.com/c.mp4"
+
+
+async def _invoke_output(output: dict, *, media_output: bool = True):
+    adapter = OpenClawAdapter(session_id="test", media_output=media_output)
+    with patch(_SPAWN, AsyncMock(return_value=_finished(json.dumps(output).encode()))):
+        return await adapter.invoke("hi")
+
+
+def _shape(result) -> list[tuple]:
+    """Parts as ("text", text) or ("url", url, media_type), in order."""
+    assert isinstance(result, list)
+    return [
+        ("url", part.url, part.media_type) if part.url else ("text", part.text) for part in result
+    ]
+
+
+@pytest.mark.asyncio
+async def test_media_only_reply_returns_url_part():
+    result = await _invoke_output({"payloads": [{"text": "", "mediaUrl": _PNG}]})
+    assert _shape(result) == [("url", _PNG, "image/png")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payloads", "expected"),
+    [
+        ([{"text": "answer", "mediaUrl": _PNG}], "answer"),
+        ([{"mediaUrls": [_PNG]}], ""),
+    ],
+)
+async def test_media_output_disabled_returns_text_only(payloads, expected):
+    result = await _invoke_output({"payloads": payloads}, media_output=False)
+    assert result == expected
+
+
+@pytest.mark.asyncio
+async def test_media_keeps_payload_order_and_joins_adjacent_text():
+    output = {
+        "payloads": [
+            {"text": "A1"},
+            {"text": "A2", "mediaUrl": _PNG},
+            {"text": "B", "mediaUrls": [_PDF, _MP4]},
+            {"text": "C"},
+        ]
+    }
+    assert _shape(await _invoke_output(output)) == [
+        ("text", "A1\n\nA2"),
+        ("url", _PNG, "image/png"),
+        ("text", "B"),
+        ("url", _PDF, "application/pdf"),
+        ("url", _MP4, "video/mp4"),
+        ("text", "C"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payloads", "urls"),
+    [
+        ([{"mediaUrl": _PNG, "mediaUrls": [_PNG, _PDF]}], [_PNG, _PDF]),
+        ([{"mediaUrl": _PNG, "mediaUrls": [_PDF, _PNG]}], [_PDF, _PNG]),
+        ([{"mediaUrl": _MP4, "mediaUrls": [_PNG, _PDF]}], [_PNG, _PDF, _MP4]),
+        ([{"mediaUrl": _PNG}, {"text": "again", "mediaUrls": [_PNG]}], [_PNG]),
+        ([{"mediaUrls": [_PNG, f" {_PNG} "]}], [_PNG]),
+    ],
+)
+async def test_each_media_reference_is_sent_once(payloads, urls):
+    result = await _invoke_output({"payloads": payloads})
+    assert [part.url for part in result if part.url] == urls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("media", [{"mediaUrl": "  "}, {"mediaUrls": ["  "]}, {"mediaUrls": [""]}])
+async def test_blank_media_references_are_absent(media):
+    assert await _invoke_output({"payloads": [{"text": "answer", **media}]}) == "answer"
+    assert await _invoke_output({"payloads": [media]}) == ""
+
+
+_UNUSABLE_REFS = [
+    "/workspace/a.png",
+    "a.png",
+    "~/a.png",
+    "file:///x.png",
+    "C:\\x.png",
+    "C:/x.png",
+    "media://inbound/abc",
+    "MEDIA:/x.png",
+    "data:image/png;base64,AA",
+    "http://example.com/a.png",
+    "https://localhost/a.png",
+    "https://LOCALHOST./a.png",
+    "https://ｌｏｃａｌｈｏｓｔ/a.png",
+    "https://localhost.localdomain/a.png",
+    "https://x.local/a.png",
+    "https://x.internal/a.png",
+    "https://metadata.google.internal/a.png",
+    "https://127.0.0.1/a.png",
+    "https://１２７.０.０.１/a.png",
+    "https://localhost../a.png",
+    "https://127.0.0.1../a.png",
+    "https://10.0.0.1/a.png",
+    "https://169.254.169.254/a.png",
+    "https://[::1]/a.png",
+    "https://[::ffff:127.0.0.1]/a.png",
+    "https://2130706433/a.png",
+    "https://0x7f000001/a.png",
+    "https://127.1/a.png",
+    "https://0177.0.0.1/a.png",
+    "https://%6c%6fcalhost/a.png",
+    "https://127.0.0.%31/a.png",
+    "https://user:pw@example.com/a.png",
+    "https://@example.com/a.png",
+    "https://ex\tample.com/a.png",
+    "https://ex\u00a0ample.com/a.png",
+    "https://evil.com\\.good.com/a.png",
+    "https://example.com:99999/a.png",
+    "https://[::1/a.png",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ref", _UNUSABLE_REFS)
+async def test_unusable_media_reference_is_skipped(ref, caplog):
+    caplog.set_level(logging.DEBUG, logger="a2a_adapter.integrations.openclaw")
+    assert await _invoke_output({"payloads": [{"text": "answer", "mediaUrl": ref}]}) == "answer"
+
+    with pytest.raises(UserFacingError) as raised:
+        await _invoke_output({"payloads": [{"mediaUrls": [ref]}]})
+    assert str(raised.value) == "OpenClaw returned media that A2A clients cannot access."
+
+    assert "media not sent" in caplog.text
+    assert ref.strip() not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://1password.com/a.png",
+        "https://123.example.com/a.png",
+        "https://0xproject.com/a.png",
+        "https://8.8.8.8/a.png",
+        "https://CDN.Example.com./a.png",
+        "https://bücher.example/a.png",
+    ],
+)
+async def test_public_https_urls_are_sent(url):
+    result = await _invoke_output({"payloads": [{"mediaUrl": url}]})
+    assert [part.url for part in result] == [url]
+
+
+@pytest.mark.asyncio
+async def test_media_reference_is_sent_trimmed():
+    result = await _invoke_output({"payloads": [{"mediaUrls": [f"  {_PNG}\n"]}]})
+    assert [part.url for part in result] == [_PNG]
+
+
+@pytest.mark.asyncio
+async def test_text_only_reply_is_unchanged_with_media_output():
+    output = {"payloads": [{"text": "A"}, {"text": "  "}, {"text": "B"}]}
+    expected = await _invoke_output(output, media_output=False)
+    assert await _invoke_output(output) == expected == "A\n\n  \n\nB"
+
+
+@pytest.mark.asyncio
+async def test_unusable_media_only_reply_reports_openclaw_message():
+    output = {"message": "quota exceeded", "payloads": [{"mediaUrl": "/tmp/x.png"}]}
+    with pytest.raises(RuntimeError, match="quota exceeded") as raised:
+        await _invoke_output(output)
+    assert not isinstance(raised.value, UserFacingError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"mediaUrl": 123},
+        {"mediaUrls": "x"},
+        {"mediaUrls": [1]},
+        {"text": 5, "mediaUrl": _PNG},
+    ],
+)
+async def test_malformed_media_fields_raise(payload):
+    with pytest.raises(RuntimeError, match="unexpected JSON"):
+        await _invoke_output({"payloads": [{"text": "answer"}, payload]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output",
+    [
+        {"error": "boom", "payloads": [{"mediaUrl": _PNG}]},
+        {"meta": {"error": "boom"}, "payloads": [{"text": "x", "mediaUrl": _PNG}]},
+        {"payloads": [{"isError": True, "text": "boom", "mediaUrl": _PNG}]},
+    ],
+)
+async def test_reported_error_outranks_media(output):
+    with pytest.raises(RuntimeError, match="boom"):
+        await _invoke_output(output)
+
+
+@pytest.mark.asyncio
+async def test_media_on_an_error_payload_is_sent_like_its_text():
+    output = {"payloads": [{"text": "ok"}, {"isError": True, "text": "warn", "mediaUrl": _PNG}]}
+    assert _shape(await _invoke_output(output)) == [
+        ("text", "ok\n\nwarn"),
+        ("url", _PNG, "image/png"),
+    ]
+
+
+def test_media_output_modes_cover_every_emitted_type():
+    modes = build_agent_card(OpenClawAdapter(media_output=True)).default_output_modes
+    assert "text" in modes
+    assert {*_MEDIA_TYPES.values(), "application/octet-stream"} <= set(modes)
+    assert build_agent_card(OpenClawAdapter()).default_output_modes == ["text"]
+
+
+@pytest.mark.asyncio
+async def test_media_only_reply_through_executor_writes_url_artifact():
+    from a2a_adapter.executor import AdapterAgentExecutor
+
+    executor = AdapterAgentExecutor(OpenClawAdapter(media_output=True))
+    ctx = MagicMock()
+    ctx.task_id = "t-media"
+    ctx.context_id = "c-media"
+    ctx.current_task = None
+    ctx.get_user_input.return_value = "hi"
+    queue = AsyncMock()
+
+    output = {"payloads": [{"mediaUrl": _PNG}]}
+    with patch(_SPAWN, AsyncMock(return_value=_finished(json.dumps(output).encode()))):
+        await asyncio.wait_for(executor.execute(ctx, queue), 2)
+
+    events = [call.args[0] for call in queue.enqueue_event.call_args_list]
+    artifacts = [event.artifact for event in events if hasattr(event, "artifact")]
+    assert [(p.url, p.media_type) for a in artifacts for p in a.parts] == [(_PNG, "image/png")]
+    states = [event.status.state for event in events if hasattr(event, "status")]
+    assert states[-1] == TaskState.TASK_STATE_COMPLETED
 
 
 # ──── Test: Flat import ────

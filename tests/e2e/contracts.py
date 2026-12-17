@@ -44,6 +44,26 @@ async def expect_reply(client: httpx.AsyncClient, text: Prompt, expected: str, *
     return task
 
 
+def expect_parts(task: dict, expected: list[dict]) -> None:
+    """The task's artifact parts, keeping only text, url and mediaType, in order."""
+    keys = ("text", "url", "mediaType")
+    parts = [
+        {key: part[key] for key in keys if key in part}
+        for artifact in task.get("artifacts", [])
+        for part in artifact["parts"]
+    ]
+    expect(parts == expected, f"artifact parts {parts}, expected {expected}")
+
+
+async def expect_user_error(client: httpx.AsyncClient, text: str, message: str, **ids) -> dict:
+    """A failed task whose status carries a UserFacingError's own message."""
+    task = await send(client, text, **ids)
+    expect(task["status"]["state"] == "TASK_STATE_FAILED", f"state {task['status']}")
+    error = status_text(task["status"])
+    expect(error == f"Agent execution failed: {message}", f"unexpected error: {error!r}")
+    return task
+
+
 async def expect_failure(client: httpx.AsyncClient, text: str, **ids) -> dict:
     task = await send(client, text, **ids)
     expect(task["status"]["state"] == "TASK_STATE_FAILED", f"state {task['status']}")
