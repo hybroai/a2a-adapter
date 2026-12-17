@@ -361,6 +361,16 @@ def test_omp_cli_forwards_single_dash_words_that_start_with_managed_flags(tmp_pa
     assert serve.call_args.args[0].cli_args == [native_option]
 
 
+@pytest.mark.parametrize(("flags", "has_media"), [([], False), (["--media-output"], True)])
+def test_openclaw_cli_media_output_modes(tmp_path, flags, has_media):
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["openclaw", "--cwd", str(tmp_path), *flags])
+    modes = build_agent_card(serve.call_args.args[0]).default_output_modes
+    assert modes[0] == "text"
+    assert ("image/png" in modes) is has_media
+    assert ("application/octet-stream" in modes) is has_media
+
+
 def test_openclaw_cli_maps_owned_options_and_forwards_native_args(tmp_path):
     with patch("a2a_adapter.cli.serve_agent") as serve:
         main(

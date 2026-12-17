@@ -10,6 +10,23 @@ from pathlib import Path
 
 from .fake_agent import STATE, record_pids, start_child, write_json
 
+PNG = "https://cdn.example.com/chart.png"
+PDF = "https://cdn.example.com/report.pdf"
+# OpenClaw replies carrying media; none of them touches session state.
+MEDIA_OUTPUTS = {
+    "media-mixed": {
+        "payloads": [
+            {"text": "chart:"},
+            {"mediaUrl": PNG, "mediaUrls": [PNG, PDF]},
+            {"text": "done"},
+        ]
+    },
+    "media-only": {"payloads": [{"mediaUrls": [PNG]}]},
+    "media-local-with-text": {"payloads": [{"text": "saved", "mediaUrl": "/workspace/out.png"}]},
+    "media-local-only": {"payloads": [{"mediaUrl": "/workspace/out.png"}]},
+    "media-fail": {"error": "private error", "payloads": [{"mediaUrl": PNG}]},
+}
+
 
 def openclaw_session(argv: list[str]) -> Path:
     parser = argparse.ArgumentParser(allow_abbrev=False)
@@ -52,6 +69,8 @@ def main() -> int:
             print(f"headless: {prompt}")
     elif prompt == "fail":
         print(json.dumps({"meta": {"error": "private error"}, "payloads": [{"text": "partial"}]}))
+    elif prompt in MEDIA_OUTPUTS:
+        print(json.dumps(MEDIA_OUTPUTS[prompt]))
     else:
         previous = json.loads(session.read_text()) if session.exists() else "none"
         write_json(session, prompt)

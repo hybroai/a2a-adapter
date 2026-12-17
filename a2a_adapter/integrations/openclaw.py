@@ -20,9 +20,11 @@ import os
 import re
 import time
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from collections.abc import Sequence
 from typing import Any, Dict
+from urllib.parse import urlsplit
 
 import httpx
 from google.protobuf.json_format import MessageToDict
@@ -61,6 +63,7 @@ try:
 except ImportError:
     MessageSendParams = None  # type: ignore
 
+from .._net import is_public_ip
 from ..adapter import BaseAgentAdapter
 from ..base_adapter import (
     AdapterMetadata,
@@ -68,6 +71,7 @@ from ..base_adapter import (
     CommandResult,
     ParseResult,
 )
+from ..exceptions import UserFacingError
 
 # Lazy import for TaskStore to avoid hard dependency
 try:
@@ -88,6 +92,97 @@ VALID_THINKING_LEVELS = {"off", "minimal", "low", "medium", "high", "xhigh"}
 
 # Longest JSON rendering of a structured error value kept in a failure message.
 _ERROR_JSON_MAX_LEN = 500
+
+# Media types for the file extensions OpenClawAdapter labels; any other
+# extension is sent as application/octet-stream. SVG is left out: a client
+# that renders it inline could run the script it carries.
+_MEDIA_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".pdf": "application/pdf",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+}
+_DEFAULT_MEDIA_TYPE = "application/octet-stream"
+_MEDIA_OUTPUT_MODES = ["text", *sorted(set(_MEDIA_TYPES.values())), _DEFAULT_MEDIA_TYPE]
+# Domains a client would reach on its own machine or network, never a public
+# attachment URL. Single-label names (localhost, metadata, ...) are rejected
+# separately.
+_PRIVATE_MEDIA_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".localdomain", ".home.arpa")
+# A host whose last label is a number is parsed as IPv4 by URL clients
+# (WHATWG "ends in a number"), e.g. 2130706433, 0x7f000001 or 127.1.
+_IPV4_NUMBER_LABEL_RE = re.compile(r"[0-9]+|0x[0-9a-f]*")
+_MEDIA_UNAVAILABLE = "OpenClaw returned media that A2A clients cannot access."
+
+
+def _media_refs(payload: Dict[str, Any]) -> list[str] | None:
+    """A payload's media references: ``mediaUrls`` in order, then ``mediaUrl``.
+
+    References are trimmed and blank ones dropped. Returns None if either
+    field has the wrong type.
+    """
+    urls = payload.get("mediaUrls")
+    url = payload.get("mediaUrl")
+    if urls is None:
+        urls = []
+    if not isinstance(urls, list) or not all(isinstance(u, str) for u in urls):
+        return None
+    if url is not None and not isinstance(url, str):
+        return None
+    refs = (ref.strip() for ref in (*urls, url or ""))
+    return [ref for ref in refs if ref]
+
+
+def _media_skip_reason(ref: str) -> str | None:
+    """Why ``ref`` cannot be sent to A2A clients as a URL, or None if it can.
+
+    Only a public ``https`` URL qualifies. Nothing is fetched or resolved,
+    so the checks are on the text alone and fail closed: local paths,
+    other schemes, credentials, and hosts a client would resolve to its own
+    machine or network are all skipped.
+    """
+    if any(ch <= " " or "\x7f" <= ch <= "\x9f" or ch == "\\" or ch.isspace() for ch in ref):
+        return "invalid"
+    try:
+        url = urlsplit(ref)
+    except ValueError:
+        return "invalid"
+    if url.scheme != "https" or not url.hostname:
+        return "scheme"
+    if url.username is not None or url.password is not None:
+        return "credentials"
+    try:
+        url.port  # raises ValueError for a malformed or out-of-range port
+    except ValueError:
+        return "invalid"
+    # Normalise the host before checking it (the URL itself is sent unchanged).
+    # httpx applies strict IDNA 2008: Unicode dots such as U+3002 become ".",
+    # and characters URL clients would map or drop (fullwidth forms, U+2064)
+    # are rejected, so the host checked is the host a client would reach.
+    try:
+        host = httpx.URL(ref).raw_host.decode("ascii").removesuffix(".")
+    except (httpx.InvalidURL, UnicodeDecodeError):
+        return "host"
+    if not host or not all(host.split(".")):  # an empty label: not a public name
+        return "host"
+    if "%" in host:  # clients percent-decode hosts: %6c%6fcalhost is localhost
+        return "host"
+    if host.endswith(_PRIVATE_MEDIA_HOST_SUFFIXES):
+        return "host"
+    try:
+        return None if is_public_ip(host) else "host"
+    except ValueError:
+        pass
+    if _IPV4_NUMBER_LABEL_RE.fullmatch(host.rpartition(".")[2]):
+        return "host"
+    if "." not in host:  # resolves only through /etc/hosts or a DNS search domain
+        return "host"
+    return None
 
 
 def _extract_openclaw_status_hint(framework_output: Dict[str, Any]) -> str | None:
@@ -273,6 +368,12 @@ class OpenClawAdapter(BaseA2AAdapter):
     A run that reports an error in its JSON output ends the task as failed,
     even when the process exits with code 0.
 
+    With ``media_output=True`` the media OpenClaw attaches to its reply
+    (``mediaUrls`` / ``mediaUrl``) is returned as URL parts alongside the
+    text, in payload order. Only public ``https`` URLs are sent; local paths
+    and other references are skipped and logged as counts. A reply whose
+    only content is media that could not be sent fails.
+
     Each context ID gets its own OpenClaw session: ``<session_id>-<context_id>``
     when the context ID is valid as it is and the result fits in 64 characters,
     otherwise a readable head plus a digest. A verbatim ID keeps ``session_id``
@@ -306,6 +407,7 @@ class OpenClawAdapter(BaseA2AAdapter):
         provider: dict | None = None,
         documentation_url: str | None = None,
         icon_url: str | None = None,
+        media_output: bool = False,
     ) -> None:
         """Initialize the OpenClaw adapter.
 
@@ -327,6 +429,9 @@ class OpenClawAdapter(BaseA2AAdapter):
             provider: Optional dict with 'organization' and 'url' keys.
             documentation_url: Optional URL to the agent's documentation.
             icon_url: Optional URL to an icon for the agent.
+            media_output: Return media attached to OpenClaw's reply as A2A
+                URL parts and list the media types in the Agent Card's
+                output modes (default: False, text only).
         """
         if thinking not in VALID_THINKING_LEVELS:
             raise ValueError(
@@ -357,9 +462,12 @@ class OpenClawAdapter(BaseA2AAdapter):
         self._provider = provider
         self._documentation_url = documentation_url
         self._icon_url = icon_url
+        self.media_output = media_output
 
-    async def invoke(self, user_input: str, context_id: str | None = None, **kwargs) -> str:
-        """Execute the OpenClaw CLI and return the response text."""
+    async def invoke(
+        self, user_input: str, context_id: str | None = None, **kwargs
+    ) -> str | list[Part]:
+        """Execute the OpenClaw CLI and return the response text (or parts with media)."""
         context = kwargs.get("context")
         key = self._context_id_to_session_id(context_id)
         task_id = context.task_id if context else key
@@ -376,6 +484,7 @@ class OpenClawAdapter(BaseA2AAdapter):
             provider=self._provider,
             documentation_url=self._documentation_url,
             icon_url=self._icon_url,
+            output_modes=list(_MEDIA_OUTPUT_MODES) if self.media_output else ["text"],
         )
 
     # ──── Hooks ────
@@ -414,7 +523,54 @@ class OpenClawAdapter(BaseA2AAdapter):
         payloads = parsed.get("payloads", [])
         if not isinstance(payloads, list) or not all(isinstance(p, dict) for p in payloads):
             raise RuntimeError(f"OpenClaw returned unexpected JSON: {stdout_text[:200]}")
+        if self.media_output:
+            return self._parse_media_output(parsed, payloads, stdout_text)
         return ParseResult(text=self._extract_response_text(parsed))
+
+    def _parse_media_output(
+        self, parsed: Dict[str, Any], payloads: list[Dict[str, Any]], stdout_text: str
+    ) -> ParseResult:
+        """Text and usable media from the payloads, in order (see the class docstring)."""
+        parts: list[Part] = []
+        texts: list[str] = []  # every visible text, for ParseResult.text
+        pending: list[str] = []  # texts since the last emitted media part
+        seen: set[str] = set()
+        skipped: Counter[str] = Counter()
+        for payload in payloads:
+            text = payload.get("text")
+            refs = _media_refs(payload)
+            if refs is None or not (text is None or isinstance(text, str)):
+                raise RuntimeError(f"OpenClaw returned unexpected JSON: {stdout_text[:200]}")
+            if text and text.strip():
+                texts.append(text)
+                pending.append(text)
+            for ref in refs:
+                if ref in seen:
+                    continue
+                seen.add(ref)
+                reason = _media_skip_reason(ref)
+                if reason:
+                    skipped[reason] += 1
+                    continue
+                if pending:
+                    parts.append(Part(text="\n\n".join(pending)))
+                    pending = []
+                parts.append(Part(url=ref, media_type=self._detect_mime_type(ref)))
+        if skipped:
+            logger.warning(
+                "OpenClaw media not sent to the A2A client (references by reason): %s",
+                ", ".join(f"{reason}={count}" for reason, count in sorted(skipped.items())),
+            )
+        if not parts:  # a text part is only added before a media part
+            if seen and not texts:
+                message = parsed.get("message")
+                if isinstance(message, str) and message.strip():
+                    raise RuntimeError(f"OpenClaw reported a failure: {message.strip()}")
+                raise UserFacingError(_MEDIA_UNAVAILABLE)
+            return ParseResult(text=self._extract_response_text(parsed))
+        if pending:
+            parts.append(Part(text="\n\n".join(pending)))
+        return ParseResult(text="\n\n".join(texts), parts=tuple(parts))
 
     def _extract_error(self, stdout_text: str) -> str | None:
         try:
@@ -451,25 +607,9 @@ class OpenClawAdapter(BaseA2AAdapter):
 
     @staticmethod
     def _detect_mime_type(url: str) -> str:
-        """Detect MIME type from URL extension."""
-        url_lower = url.lower()
-        mime_map = {
-            ".png": "image/png",
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".gif": "image/gif",
-            ".webp": "image/webp",
-            ".svg": "image/svg+xml",
-            ".pdf": "application/pdf",
-            ".mp4": "video/mp4",
-            ".webm": "video/webm",
-            ".mp3": "audio/mpeg",
-            ".wav": "audio/wav",
-        }
-        for ext, mime in mime_map.items():
-            if url_lower.endswith(ext):
-                return mime
-        return "application/octet-stream"
+        """Media type for the URL path's file extension (query and fragment ignored)."""
+        extension = os.path.splitext(urlsplit(url).path.lower())[1]
+        return _MEDIA_TYPES.get(extension, _DEFAULT_MEDIA_TYPE)
 
 
 # ═══════════════════════════════════════════════════════════════

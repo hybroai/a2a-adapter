@@ -336,6 +336,11 @@ def _build_parser() -> argparse.ArgumentParser:
     openclaw_parser.add_argument("--session-id")
     openclaw_parser.add_argument("--agent-id")
     openclaw_parser.add_argument("--thinking", choices=sorted(VALID_THINKING_LEVELS), default="low")
+    openclaw_parser.add_argument(
+        "--media-output",
+        action="store_true",
+        help="Return media attached to OpenClaw's replies as A2A URL parts (public https only)",
+    )
 
     dsh_parser = subparsers.add_parser(
         "dsh", help="Serve DeepSeek Harness over A2A", add_help=False
@@ -591,6 +596,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             name=name,
             description=description,
             skills=skills,
+            media_output=args.media_output,
         )
     elif args.agent == "dsh":
         # The SDK is imported on the first request; fail before serving instead.

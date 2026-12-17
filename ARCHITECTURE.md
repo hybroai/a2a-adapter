@@ -129,6 +129,10 @@ that keeps printing still stops at the deadline). The stale-session retry
 gets a fresh budget for ordinary text turns. Image turns instead share one
 deadline across validation, acquisition/startup, model checks, execution
 and any permitted retry.
+`_parse_invoke_output` returns a `ParseResult`. When its optional `parts`
+tuple is set, `_run_subprocess` returns those parts as `list[Part]` and
+ignores `text`. The executor then writes them to the response artifact in
+order. `OpenClawAdapter` with `media_output=True` uses this for media URLs.
 
 ### Claude Code inline images
 
@@ -388,7 +392,7 @@ Each adapter extends `BaseA2AAdapter` with framework-specific logic:
 | `ClaudeCodeAdapter` | `claude` subprocess + stream-json parsing and resume | Yes |
 | `CodexAdapter` | `codex exec --json` subprocess + thread resume | No |
 | `AntigravityAdapter` | `agy --output-format stream-json --print=<message>` subprocess + `--conversation` resume | Yes |
-| `OpenClawAdapter` | Subprocess exec + JSON parse + cancel (kill) | No |
+| `OpenClawAdapter` | Subprocess exec + JSON parse + cancel (kill); with `media_output`, public `https` media references become URL parts | No |
 | `HermesAdapter` | Gateway pattern: `SessionDB` + `AIAgent.run_conversation()` in a thread pool; requires Hermes on `PYTHONPATH`. A canceled run keeps its conversation's lock until its thread ends, so the next message waits, with no limit, for a tool call that has not returned | Yes (callback → queue) |
 | `OllamaAdapter` | Wraps `OllamaClient` HTTP client (`/api/chat`) | Yes (NDJSON streaming) |
 | `PiAdapter` | One persistent `pi --mode rpc` process and session | Yes (JSONL events) |
