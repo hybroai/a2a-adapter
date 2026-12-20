@@ -17,6 +17,16 @@ a2a-adapter openclaw --port 9008
 
 Use `a2a-adapter -help` for CLI usage. Hermes remains SDK-only in v1.
 
+### Remote Streamable HTTP MCP Agent (Keyless)
+
+```bash
+# Expose battle.training public Season 3 telemetry as an A2A server on port 9016
+python examples/battle_training_mcp_agent.py --port 9016
+
+# Run a quick read-only live probe (no API key required)
+python examples/battle_training_mcp_agent.py --probe
+```
+
 ## Prerequisites
 
 ```bash
