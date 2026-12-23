@@ -285,7 +285,10 @@ class PiRpcProcess:
                 if remaining <= 0:
                     raise asyncio.TimeoutError
                 limit = remaining if limit is None else min(limit, remaining)
-            response = await asyncio.wait_for(asyncio.shield(future), timeout=limit)
+            # Not wait_for(): on Python 3.11 it swallows a cancel (the caller's or
+            # abort()'s deadline) that lands just as the reply arrives.
+            async with asyncio.timeout(limit):
+                response = await asyncio.shield(future)
         except asyncio.TimeoutError:
             self._pending.pop(request_id, None)
             future.cancel()

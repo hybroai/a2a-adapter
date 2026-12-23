@@ -503,7 +503,10 @@ class N8nAdapter(BaseA2AAdapter):
     async def _fetch_url(self, url: str) -> bytes:
         """Download a client-supplied URL, capped at max_file_bytes and timeout."""
         try:
-            return await asyncio.wait_for(self._download(url), self.timeout)
+            # Not wait_for(): on Python 3.11 it swallows a cancel that lands just
+            # as the download ends, and the workflow would still be posted.
+            async with asyncio.timeout(self.timeout):
+                return await self._download(url)
         except asyncio.TimeoutError as e:
             raise ValueError(f"Fetching file {url} timed out after {self.timeout}s") from e
 

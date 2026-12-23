@@ -190,6 +190,37 @@ class TestFetchFileUrls:
                 "check this", "ctx-1", self._ctx("http://example.com/doc.pdf")
             )
 
+    async def test_cancel_racing_the_end_of_a_download_posts_nothing(self, adapter):
+        """A posted workflow cannot be stopped, so a cancel must not be lost."""
+        import asyncio
+
+        downloading = asyncio.Event()
+        finish = asyncio.Event()
+        posts = []
+
+        async def body():
+            yield b"pdf-bytes"
+            downloading.set()
+            await finish.wait()
+
+        def handler(request):
+            if request.method == "POST":
+                posts.append(request)
+                return httpx.Response(200, json={"output": "ok"})
+            return httpx.Response(200, content=body())
+
+        adapter._client = _client_for(handler)
+        ctx = self._ctx("http://example.com/doc.pdf")
+        run = asyncio.create_task(adapter.invoke("check this", "ctx-1", context=ctx))
+        await asyncio.wait_for(downloading.wait(), 2)
+
+        finish.set()
+        run.cancel()
+        await asyncio.wait({run}, timeout=2)
+
+        assert run.cancelled()
+        assert posts == []
+
     async def test_invalid_url_raises_value_error(self, adapter):
         adapter._client = _client_for(_fail_if_called)
 
