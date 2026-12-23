@@ -29,7 +29,7 @@ from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
 from a2a.types import Part, Task, TaskState, TaskStatus
 
-from ._image_input import has_attachments
+from ._image_input import NO_ATTACHMENTS, has_attachments
 from .base_adapter import BaseA2AAdapter, InputRequired
 from .exceptions import CancelledByAdapterError, UserFacingError
 
@@ -320,6 +320,9 @@ class AdapterAgentExecutor(AgentExecutor):
             )
             await updater.start_work()
             self._notify("task_working", context.task_id, context.context_id)
+
+            if self._adapter._rejects_attachments and has_attachments(context):
+                raise UserFacingError(NO_ATTACHMENTS)
 
             if self._adapter.supports_streaming():
                 await self._execute_streaming(updater, user_input, context, run)

@@ -15,6 +15,8 @@ pytest.importorskip("langgraph")
 
 from a2a_adapter import to_a2a  # noqa: E402
 from a2a_adapter.integrations.langgraph import LangGraphAdapter  # noqa: E402
+from tests.e2e.contracts import raw_part  # noqa: E402
+from tests.e2e.harness import final_status, send, stream  # noqa: E402
 from tests.langgraph_graphs import approval_graph  # noqa: E402
 
 V1 = {"A2A-Version": "1.0"}
@@ -209,6 +211,31 @@ async def test_reply_to_a_task_superseded_in_its_context(client_for, streaming):
     assert "superseded" in _text(reply_a["status"])
     assert reply_b["status"]["state"] == "TASK_STATE_COMPLETED"
     assert _text(reply_b["status"]) == "approved='yes-for-B'"
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["send", "stream"])
+async def test_reply_with_a_file_fails_without_resuming(client_for, monkeypatch, streaming):
+    client = await client_for()
+    paused = await _send(client, "write a draft", "m1")
+    ids = {"task_id": paused["id"], "context_id": paused["contextId"]}
+
+    async def resume(*args, **kwargs):
+        raise AssertionError("the graph was resumed")
+        yield
+
+    monkeypatch.setattr(LangGraphAdapter, "stream", resume)
+    reply = [{"text": "yes"}, raw_part(b"%PDF-1.4", "application/pdf")]
+    if streaming:
+        events = []
+        await stream(client, reply, events, **ids)
+        states = [e["statusUpdate"]["status"]["state"] for _, e in events if "statusUpdate" in e]
+        assert states.count("TASK_STATE_FAILED") == 1
+        status = final_status(events)
+    else:
+        status = (await send(client, reply, **ids))["status"]
+
+    assert status["state"] == "TASK_STATE_FAILED"
+    assert _text(status) == "Agent execution failed: Attachment input is not enabled."
 
 
 class _SlowStateGraph:

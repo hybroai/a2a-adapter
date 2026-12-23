@@ -205,6 +205,8 @@ class OllamaAdapter(BaseA2AAdapter):
         )
     """
 
+    _rejects_attachments = True
+
     def __init__(
         self,
         client: OllamaClient | None = None,

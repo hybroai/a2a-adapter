@@ -72,7 +72,7 @@ adapter = N8nAdapter(
 serve_agent(adapter, port=9000)
 ```
 
-Multimodal mode adds `file_field`, `image_field`, `encode_files_base64`, `fetch_file_urls`, `max_file_bytes`, `supported_input_types` and `supported_output_types`. In multimodal mode the adapter returns multimodal responses when the workflow returns structured content.
+With `multimodal_mode=False`, a message with a file fails before the webhook is called. Multimodal mode adds `file_field`, `image_field`, `encode_files_base64`, `fetch_file_urls`, `max_file_bytes`, `supported_input_types` and `supported_output_types`. In multimodal mode the adapter returns multimodal responses when the workflow returns structured content.
 
 ### LangChainAdapter -- LangChain Runnable (auto-streaming)
 
@@ -557,6 +557,8 @@ class MultimodalAdapter(BaseA2AAdapter):
         yield "Generating chart..."
         yield Part(url="http://example.com/chart.png", filename="chart.png", media_type="image/png")
 ```
+
+**File input:** `user_input` is only the text. An adapter written directly on `BaseA2AAdapter` can read client files from `kwargs["context"].message.parts`; the built-in text-only adapters fail such messages before the agent runs.
 
 **Return types:**
 - `invoke()` -> `str` (text only) or `list[Part]` (multimodal)

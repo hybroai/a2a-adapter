@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 
 _FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP", "image/gif": "GIF"}
+NO_ATTACHMENTS = "Attachment input is not enabled."
 _INVALID_IMAGE = "Invalid, truncated, or incorrectly labeled image."
 _DECODING = ContextVar("a2a_decoding_image", default=False)
 
@@ -142,7 +143,7 @@ def extract_image_input(
     if not has_attachments(context):
         return None
     if not policy.enabled:
-        raise UserFacingError("Attachment input is not enabled.")
+        raise UserFacingError(NO_ATTACHMENTS)
 
     assert context is not None and context.message is not None
     parts: list[str | InlineImage] = []
@@ -265,7 +266,7 @@ class RpcTurnGate:
                 yield text, (), None
             return
         if not policy.enabled:
-            raise UserFacingError("Attachment input is not enabled.")
+            raise UserFacingError(NO_ATTACHMENTS)
         if self._closed:
             raise RuntimeError("Adapter is closed")
         deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout

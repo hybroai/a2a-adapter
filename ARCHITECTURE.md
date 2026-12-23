@@ -53,6 +53,7 @@ A2A Client → HTTP POST /
       → asyncio.create_task(executor.execute(ctx, queue))
         → AdapterAgentExecutor.execute()
           → TaskUpdater.start_work()
+          → fail if the message has files the adapter can't read
           → adapter.invoke(user_input, context_id)
           → drop non-text parts outside acceptedOutputModes (fail if none is left)
           → TaskUpdater.add_artifact(text)
@@ -296,6 +297,7 @@ counts as work started, so invoke and stream cannot drift apart.
 Bridge between `BaseA2AAdapter` and A2A SDK's `AgentExecutor`:
 
 - Extracts `user_input` from `RequestContext.get_user_input()`
+- Fails a message with `raw` or `url` parts (the `UserFacingError` "Attachment input is not enabled.") before calling the adapter when `adapter._rejects_attachments` is set. The built-in adapters that pass the agent only text set it, `N8nAdapter` unless `multimodal_mode` is on. Adapters with image input check their own attachments. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of a text-only built-in that reads them must set it to `False`
 - Calls `adapter.invoke()` or `adapter.stream()`
 - Converts results to A2A events via `TaskUpdater`
 - Honours the client's `SendMessageConfiguration.accepted_output_modes` (both wire versions). With no list, or only blank entries, nothing is filtered. Otherwise `url`, `raw` and `data` parts are kept only if an entry is `*/*`, their exact media type, or their major type's `type/*`; text (a `str` or a text part) always passes. Entries are lowercased with MIME parameters dropped; a bare token means `token/*` (`text` → `text/*`, so a raw `text/html` or `text/csv` file part passes `["text"]`) and `*` means `*/*`; parameters such as `q=0` are ignored; a comma-joined entry matches nothing. A part's type is its `media_type` without parameters; an untyped data part counts as `application/json`, and an untyped `url`/`raw` part matches only `*/*`. On `invoke()` the filter runs after empty parts are dropped; if it removes every part, the run fails with the `UserFacingError` "The agent's response has no parts in the accepted output modes." (the adapter has already run). On `stream()` a rejected chunk is skipped like an empty chunk, so it is never sent; if every non-empty chunk was rejected (and the stream did not pause), the run fails the same way before any artifact event. An `InputRequired` message is filtered too, falling back to `[Input required]`. Dropped parts are logged as counts by media type, never URLs, filenames or bytes. Requests are never rejected up front against the Agent Card

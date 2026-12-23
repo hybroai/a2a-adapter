@@ -186,6 +186,10 @@ class N8nAdapter(BaseA2AAdapter):
         )
     """
 
+    @property
+    def _rejects_attachments(self) -> bool:
+        return not self.multimodal_mode
+
     def __init__(
         self,
         webhook_url: str,

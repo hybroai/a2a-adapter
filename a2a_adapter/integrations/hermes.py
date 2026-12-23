@@ -133,6 +133,8 @@ class HermesAdapter(BaseA2AAdapter):
         serve_agent(adapter, port=9010)
     """
 
+    _rejects_attachments = True
+
     def __init__(
         self,
         model: str | None = None,
