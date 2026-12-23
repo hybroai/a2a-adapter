@@ -114,6 +114,41 @@ async def test_file_fails_the_task_before_the_agent_runs(serve, monkeypatch, tmp
     assert runs == ["hello", "Summarise this"]
 
 
+@pytest.mark.parametrize(
+    ("parts", "error"),
+    [
+        ([TEXT, URL], "URL attachments are not supported. Send inline files instead."),
+        ([TEXT, RAW], "Missing or unsupported file MIME type."),
+        (
+            [TEXT, raw_part(b"x" * (3 * 1024 * 1024 + 1), "text/plain")],
+            "Each file is limited to 3145728 bytes.",
+        ),
+        (
+            [raw_part(b"hello", "text/plain")],
+            "Antigravity requires a text prompt alongside files.",
+        ),
+    ],
+    ids=["url", "type", "oversized", "file only"],
+)
+async def test_enabled_antigravity_tells_the_client_why(serve, monkeypatch, tmp_path, parts, error):
+    spawns = []
+
+    async def spawn(*argv, **kwargs):
+        spawns.append(argv)
+        raise OSError("no agent here")
+
+    monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", spawn)
+    adapter = AntigravityAdapter(
+        str(tmp_path), session_store_path=f"{tmp_path}/sessions.json", file_input=True
+    )
+    client = await serve(adapter)
+    for streaming in (False, True):
+        status = await _final(client, parts, streaming)
+        assert status["state"] == "TASK_STATE_FAILED"
+        assert status_text(status) == f"Agent execution failed: {error}"
+    assert spawns == [] and list(tmp_path.iterdir()) == []
+
+
 def test_every_builtin_adapter_is_covered():
     """A new built-in must reject files (add it above) or handle them itself."""
     handles_files = {"claude-code", "codex", "deepseek-harness", "omp", "pi"}

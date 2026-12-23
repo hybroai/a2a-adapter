@@ -172,7 +172,8 @@ from a2a_adapter import (
 claude = ClaudeCodeAdapter(working_dir="/path/to/project")  # claude_path, cli_args, skip_permissions
 codex = CodexAdapter(working_dir="/path/to/project")        # codex_path, cli_args, bypass_approvals,
                                                             # skip_git_check (needed outside a git repo), env_vars
-agy = AntigravityAdapter(working_dir="/path/to/project")    # agy_path, cli_args, skip_permissions, env_vars
+agy = AntigravityAdapter(working_dir="/path/to/project")    # agy_path, cli_args, skip_permissions, env_vars,
+                                                            # file_input, file_mime_types
 pi = PiAdapter(working_dir="/path/to/project")              # pi_command, model, model_provider,
                                                             # session_id, session_dir, enforce_single_context
 omp = OmpAdapter(working_dir="/path/to/project")            # omp_command, cli_args, model, approval_mode,
@@ -194,6 +195,21 @@ images in order before the joined text, on new and resumed turns. The adapter
 uses task-private files in the system temp directory (no commas), not client
 filenames. Don't pass `-i`, `--image` or remote options in this mode. The same
 count, dimension and raw byte limits apply as for Claude. No streaming.
+
+**Antigravity text files**: `AntigravityAdapter(working_dir=".", file_input=True,
+file_mime_types=["text/csv"])` or `a2a-adapter antigravity --file-input
+--file-mime-type text/csv`. Omit the subset for all supported types:
+`text/plain`, `text/markdown`, `text/csv`, `application/json`, `text/x-log`,
+`text/x-diff` and `text/x-patch`. Send inline `Part(raw=..., media_type=...)`
+plus nonblank text; for direct calls pass `context=ctx`. Limits: 10 files,
+3 MiB each, 16 MiB in total, valid UTF-8 without NUL bytes. URLs and other types
+fail the message before a turn. Files are saved in a private, git-ignored
+`.a2a-files-<random>` directory in the working directory, which must be
+writable, and removed when the turn ends; a crash can leave one behind. Client
+filenames are not passed on, so refer to files by order. Enable it only for
+trusted clients, since a file can hold instructions the agent follows. It does
+not work with agy's `strict` tool permission, and a file agy skips is not
+detected.
 
 **Native image input** (optional `a2a-adapter[images]`) is available in
 `ClaudeCodeAdapter`, `CodexAdapter`, `PiAdapter`, `OmpAdapter` and
@@ -347,6 +363,7 @@ Run it from the project directory the agent should work in. Options before `--` 
 
 Agent-specific options:
 - **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
+- **`antigravity`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
 - **`pi`:** `--session-id` (default `a2a-pi-agent`), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
 - **`omp`:** `--model`, `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`), `--session-dir`; `A2A_OMP_COMMAND` selects an omp source command. Session, mode, approval and provider flags after `--` are rejected (give `--model` as `provider/id`), as are a leading omp subcommand such as `acp` and a second `--`.
 - **`dsh`:** `--model`, `--provider`, `--profile`, `--dsh-home`, `--reasoning-effort`, `--max-tokens`, `--startup-timeout`. For images use `--provider deepseek-official --model deepseek-flash --image-input` and optionally repeat `--image-mime-type`.

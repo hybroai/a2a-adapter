@@ -33,6 +33,7 @@ a2a-adapter omp --image-input -- --no-extensions
 a2a-adapter dsh --provider deepseek-official --model deepseek-flash --image-input
 a2a-adapter codex --port 9011
 a2a-adapter antigravity --port 9014
+a2a-adapter antigravity --file-input --file-mime-type text/csv  # inline text files, text required
 a2a-adapter pi --port 9012
 a2a-adapter omp --port 9015
 a2a-adapter dsh --port 9013    # needs [deepseek-harness] and DEEPSEEK_API_KEY
@@ -65,6 +66,7 @@ serve_agent(adapter, host="127.0.0.1", port=9000) # Start A2A server
 | Codex CLI | `CodexAdapter(working_dir=...)` |
 | Codex with inline images | `CodexAdapter(working_dir=..., image_input=True)` with `[images]`, a local vision-capable Codex and a nonblank text prompt |
 | Antigravity CLI (agy) | `AntigravityAdapter(working_dir=...)` |
+| Antigravity with inline text files | `AntigravityAdapter(working_dir=..., file_input=True)`, trusted clients and a nonblank text prompt |
 | Pi coding agent | `PiAdapter(working_dir=...)` |
 | omp (oh-my-pi) coding agent | `OmpAdapter(working_dir=...)` |
 | DeepSeek Harness (dsh) | `DeepSeekHarnessAdapter(working_dir=...)` |

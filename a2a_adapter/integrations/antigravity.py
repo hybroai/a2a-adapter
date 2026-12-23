@@ -9,13 +9,17 @@ context and passed back with ``--conversation`` on the next message.
 
 import json
 import logging
+import math
 import os
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
+from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, cast
 
+from .._file_input import FILE_SUFFIXES, prompt_with_files, read_files, staged_files
+from .._image_input import allowed_types, has_attachments, message_text_for_images
 from ..base_adapter import (
     AdapterMetadata,
     BaseA2AAdapter,
@@ -24,6 +28,7 @@ from ..base_adapter import (
     StreamEvent,
     default_state_dir,
 )
+from ..exceptions import CancelledByAdapterError, UserFacingError
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +82,14 @@ class AntigravityAdapter(BaseA2AAdapter):
             the ``A2A_ANTIGRAVITY_SKIP_PERMISSIONS`` env var (``1`` or
             ``true`` to enable). **Security risk**: only enable in
             sandboxed, trusted environments.
+        file_input: Accept inline text files next to a text prompt. Each
+            turn's files are saved in a private, git-ignored directory in
+            ``working_dir`` for ``agy`` to read, and removed when the turn
+            ends. A file can hold instructions the agent follows, so enable
+            it only for clients you trust.
+        file_mime_types: Optional subset of the supported types: plain text,
+            Markdown, CSV, JSON, ``text/x-log``, ``text/x-diff`` and
+            ``text/x-patch``. Requires ``file_input=True``.
 
     Example::
 
@@ -86,7 +99,9 @@ class AntigravityAdapter(BaseA2AAdapter):
         serve_agent(adapter, port=9014)
     """
 
-    _rejects_attachments = True
+    @property
+    def _rejects_attachments(self) -> bool:
+        return not self._file_types
 
     # agy starts each terminal-tool command in a session of its own: without
     # this, cancel, timeout and shutdown kill agy but leave those running.
@@ -107,11 +122,15 @@ class AntigravityAdapter(BaseA2AAdapter):
         documentation_url: str | None = None,
         icon_url: str | None = None,
         skip_permissions: bool | None = None,
+        *,
+        file_input: bool = False,
+        file_mime_types: Sequence[str] | None = None,
     ) -> None:
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
         if "--" in (cli_args or []):
             raise ValueError("cli_args must not contain '--'")
+        self._file_types = allowed_types("file", file_input, file_mime_types, FILE_SUFFIXES)
         super().__init__(
             working_dir=working_dir,
             timeout=timeout,
@@ -143,6 +162,8 @@ class AntigravityAdapter(BaseA2AAdapter):
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
         context = kwargs.get("context")
+        if self._file_types and has_attachments(context):
+            return "".join([chunk async for chunk in self.stream(user_input, context_id, **kwargs)])
         # As in ClaudeCodeAdapter: the transient key serves only the lock
         # and the task-id fallback; context_id=None resumes nothing and
         # stores nothing (including the empty-output save in
@@ -160,6 +181,15 @@ class AntigravityAdapter(BaseA2AAdapter):
         context = kwargs.get("context")
         transient_key = context_id if context_id is not None else uuid.uuid4().hex
         task_id = context.task_id if context else transient_key
+        if self._file_types and has_attachments(context):
+            turn = self._owned_stream(
+                task_id,
+                lambda _deadline: self._file_turn(context, context_id, transient_key, task_id),
+            )
+            async with aclosing(turn):
+                async for chunk in turn:
+                    yield chunk
+            return
         async with self._get_context_lock(transient_key):
             run = _StreamRun()
             inner = cast(
@@ -186,10 +216,64 @@ class AntigravityAdapter(BaseA2AAdapter):
             if not run.result_seen:
                 raise RuntimeError("Antigravity run ended without a result event")
 
+    async def _file_turn(
+        self,
+        context: Any,
+        context_id: str | None,
+        transient_key: str,
+        task_id: str,
+    ) -> AsyncGenerator[str, None]:
+        # Checked before the lock: a bad message fails without waiting its turn.
+        text = message_text_for_images(context)
+        if not text.strip():
+            raise UserFacingError("Antigravity requires a text prompt alongside files.")
+        files = read_files(context, self._file_types)
+        run = _StreamRun()
+        replied = False
+        # Leaving these in order kills and reaps agy, removes the files, then
+        # lets the context's next turn start.
+        async with (
+            self._get_context_lock(transient_key),
+            staged_files(files, self.working_dir) as paths,
+        ):
+            prompt = prompt_with_files(text, paths)
+            token = _stream_run.set(run)
+            try:
+                inner = self._run_subprocess_streaming(
+                    context_id,
+                    task_id,
+                    user_input="",
+                    build_command=lambda: self._build_command(prompt, context_id),
+                    # Only _owned_stream times this turn. If the base runtime did
+                    # too, it could notice the deadline first and kill agy, and
+                    # _owned_stream's timer would then cancel its wait for the
+                    # exit: the files would be removed before agy is reaped.
+                    deadline=math.inf,
+                )
+                async with aclosing(inner):
+                    async for chunk in inner:
+                        replied = replied or bool(chunk.strip())
+                        yield chunk
+            except (CancelledByAdapterError, UserFacingError):
+                raise
+            except Exception as error:
+                # agy's own text, or an OSError, can quote a path or file content.
+                raise RuntimeError(
+                    f"Antigravity file request failed ({type(error).__name__})"
+                ) from None
+            finally:
+                _stream_run.reset(token)
+            if not run.result_seen:
+                raise RuntimeError("Antigravity run ended without a result event")
+            # agy ends each step with a "\n" delta, which the base counts as output.
+            if not replied:
+                raise RuntimeError("Antigravity returned no output")
+
     def get_metadata(self) -> AdapterMetadata:
         return AdapterMetadata(
             name=self._name or "Antigravity",
             description=self._description or "Google Antigravity coding agent",
+            input_modes=["text", *self._file_types],
             streaming=True,
             skills=self._skills,
             provider=self._provider,

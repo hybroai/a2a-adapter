@@ -129,9 +129,9 @@ have both finished, so unconsumed markers do not pile up. Adapters that keep
 their own per-task cancel markers (Pi, omp, DeepSeek Harness) override it.
 `timeout` bounds the whole run for both invoke and stream (a streaming CLI
 that keeps printing still stops at the deadline). The stale-session retry
-gets a fresh budget for ordinary text turns. Image turns instead share one
-deadline across validation, acquisition/startup, model checks, execution
-and any permitted retry.
+gets a fresh budget for ordinary text turns. Image and file turns instead
+share one deadline across validation, acquisition/startup, model checks,
+execution and any permitted retry.
 `_parse_invoke_output` returns a `ParseResult`. When its optional `parts`
 tuple is set, `_run_subprocess` returns those parts as `list[Part]` and
 ignores `text`. The executor then writes them to the response artifact in
@@ -181,6 +181,59 @@ The command is rebuilt with the same paths. The turn owner waits for
 in-flight writes and late spawns, reaps a cancelled process group, and
 removes the directory before returning. The cleanup boundary is the
 adapter's temporary directory, not Codex's session store or crash recovery.
+
+### Antigravity text files
+
+With `file_input=True`, `AntigravityAdapter` accepts inline text files next to
+a text prompt. `_file_input.py` checks every part before anything is written,
+saves the files and builds the prompt; the options share their checks with
+image input (`allowed_types` in `_image_input.py`). Both `invoke` and `stream`
+run one streaming path, `_file_turn`, inside `_owned_stream`, so cancel,
+timeout and close can stop it while a caller holds a chunk. Text-only turns
+keep their own path.
+
+Each turn has a directory of its own, directly in the working directory:
+
+```
+<working_dir>/.a2a-files-<random>/   0700, tempfile.TemporaryDirectory
+    .gitignore                       "*", so Git ignores the directory and this file
+    0.md  1.csv ...                  0600, O_CREAT | O_EXCL
+```
+
+There is no shared parent directory: a new random name never adopts or follows
+something already there. The prompt is the message's text, then the relative
+paths in message order. Client filenames are not used. `agy` 1.5.13 (macOS)
+read a git-ignored file with its `read_file` tool in a live check of this
+layout and prompt; other versions are not checked.
+
+A turn ends in this order: kill `agy` if it still runs, wait until it is
+reaped, remove the directory, release the context lock. Writes and removal run
+in a worker thread that a cancel waits for, and a queued turn writes nothing
+until it holds the lock. The wait for the process can be cut short in two
+cases: `_wait_reaped` gives up after 5 seconds, and a cancel or the turn's
+deadline that arrives while an `agy` error is already being reaped skips the
+rest of the wait. Only `_owned_stream` times the turn; the base runtime gets no
+deadline, since two timers could interrupt each other's cleanup. After `agy`
+exits by itself, a tool it left running is not killed. A failed removal
+logs a warning and keeps the turn's result, because the reply is already sent.
+A crash or `kill -9` leaves the directory behind. Nothing sweeps old
+directories at startup, since a second server may use the same working
+directory.
+
+The turn passes `build_command` to the base runtime, so the command is not
+logged, a late process start is joined and killed, and a silent failure is not
+retried. The adapter's own errors and log lines never hold a file's path or
+content; the agent's reply, which may quote either, is sent and logged as in
+any turn. A failure while saving the files or running `agy` is reported by
+exception type only, so a missing `agy` shows as `(FileNotFoundError)`, a prompt
+over the argument limit as `(ValueError)` and a run that printed no text at all
+as `(RuntimeError)`. Two fixed messages stay readable in the log: a run that
+printed text but no `result` event, and a run whose text is blank.
+
+The adapter does not detect a file that `agy` skipped. The run still exits 0
+and prints a notice on stderr, but its wording is undocumented and covers every
+tool, the agent may have read the file another way, and by then the reply is
+already streamed. The prompt asks the agent to say when it cannot read a file.
 
 ### DeepSeek Harness SDK inline images
 
@@ -297,7 +350,7 @@ counts as work started, so invoke and stream cannot drift apart.
 Bridge between `BaseA2AAdapter` and A2A SDK's `AgentExecutor`:
 
 - Extracts `user_input` from `RequestContext.get_user_input()`
-- Fails a message with `raw` or `url` parts (the `UserFacingError` "Attachment input is not enabled.") before calling the adapter when `adapter._rejects_attachments` is set. The built-in adapters that pass the agent only text set it, `N8nAdapter` unless `multimodal_mode` is on. Adapters with image input check their own attachments. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of a text-only built-in that reads them must set it to `False`
+- Fails a message with `raw` or `url` parts (the `UserFacingError` "Attachment input is not enabled.") before calling the adapter when `adapter._rejects_attachments` is set. The built-in adapters that pass the agent only text set it, `N8nAdapter` unless `multimodal_mode` is on and `AntigravityAdapter` unless `file_input` is on. Adapters with image or file input check their own attachments. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of a text-only built-in that reads them must set it to `False`
 - Calls `adapter.invoke()` or `adapter.stream()`
 - Converts results to A2A events via `TaskUpdater`
 - Honours the client's `SendMessageConfiguration.accepted_output_modes` (both wire versions). With no list, or only blank entries, nothing is filtered. Otherwise `url`, `raw` and `data` parts are kept only if an entry is `*/*`, their exact media type, or their major type's `type/*`; text (a `str` or a text part) always passes. Entries are lowercased with MIME parameters dropped; a bare token means `token/*` (`text` → `text/*`, so a raw `text/html` or `text/csv` file part passes `["text"]`) and `*` means `*/*`; parameters such as `q=0` are ignored; a comma-joined entry matches nothing. A part's type is its `media_type` without parameters; an untyped data part counts as `application/json`, and an untyped `url`/`raw` part matches only `*/*`. On `invoke()` the filter runs after empty parts are dropped; if it removes every part, the run fails with the `UserFacingError` "The agent's response has no parts in the accepted output modes." (the adapter has already run). On `stream()` a rejected chunk is skipped like an empty chunk, so it is never sent; if every non-empty chunk was rejected (and the stream did not pause), the run fails the same way before any artifact event. An `InputRequired` message is filtered too, falling back to `[Input required]`. Dropped parts are logged as counts by media type, never URLs, filenames or bytes. Requests are never rejected up front against the Agent Card
@@ -433,6 +486,8 @@ a2a_adapter/
 ├── loader.py            # load_adapter() / register_adapter()
 ├── adapter.py           # [deprecated] v0.1 BaseAgentAdapter
 ├── client.py            # [deprecated] v0.1 server helpers
+├── _image_input.py      # Inline image checks and the shared attachment helpers
+├── _file_input.py       # Text file checks, private storage and prompt (Antigravity)
 └── integrations/
     ├── __init__.py      # Lazy exports for all adapters
     ├── n8n.py           # N8nAdapter (v0.2) + N8nAgentAdapter (v0.1)

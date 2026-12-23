@@ -558,7 +558,8 @@ class BaseA2AAdapter(ABC):
     _kill_detached_descendants = False
 
     # Fail a message with raw or url parts before invoke() or stream() runs.
-    # Set by the built-in adapters that pass the agent only the text. Off here:
+    # Set by the built-in adapters that pass the agent only the text (n8n and
+    # Antigravity: unless their option for files is on). Off here:
     # a custom adapter can read the parts from kwargs["context"].message.
     _rejects_attachments = False
 
