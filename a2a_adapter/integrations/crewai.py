@@ -213,6 +213,8 @@ class CrewAIAdapter(BaseA2AAdapter):
         serve_agent(adapter, port=9004)
     """
 
+    _rejects_attachments = True
+
     def __init__(
         self,
         crew: Any,

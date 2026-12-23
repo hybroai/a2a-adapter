@@ -391,6 +391,8 @@ class OpenClawAdapter(BaseA2AAdapter):
         serve_agent(adapter, port=9005)
     """
 
+    _rejects_attachments = True
+
     def __init__(
         self,
         session_id: str | None = None,

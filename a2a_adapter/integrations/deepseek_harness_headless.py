@@ -42,6 +42,8 @@ class DeepSeekHarnessHeadlessAdapter(BaseA2AAdapter):
         serve_agent(adapter, host="127.0.0.1", port=9014)
     """
 
+    _rejects_attachments = True
+
     def __init__(
         self,
         working_dir: str,

@@ -55,7 +55,7 @@ def expect_parts(task: dict, expected: list[dict]) -> None:
     expect(parts == expected, f"artifact parts {parts}, expected {expected}")
 
 
-async def expect_user_error(client: httpx.AsyncClient, text: str, message: str, **ids) -> dict:
+async def expect_user_error(client: httpx.AsyncClient, text: Prompt, message: str, **ids) -> dict:
     """A failed task whose status carries a UserFacingError's own message."""
     task = await send(client, text, **ids)
     expect(task["status"]["state"] == "TASK_STATE_FAILED", f"state {task['status']}")

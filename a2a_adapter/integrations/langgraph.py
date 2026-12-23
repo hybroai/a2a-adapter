@@ -90,7 +90,8 @@ class LangGraphAdapter(BaseA2AAdapter):
     kept in the status message metadata (``langgraph_interrupt_id``), so a
     reply resumes only the pause its own task reported. A new task in the
     same context starts the graph afresh, which drops the pause; a reply to
-    the older, superseded task then fails with a clear message. The graph needs a checkpointer; one
+    the older, superseded task then fails with a clear message. A reply with
+    a file fails the paused task without resuming the graph. The graph needs a checkpointer; one
     interrupt at a time is supported, and a graph without a checkpointer
     or with several pending interrupts fails the task with a clear message.
     Static breakpoints (``interrupt_before`` / ``interrupt_after``) are not
@@ -110,6 +111,8 @@ class LangGraphAdapter(BaseA2AAdapter):
         adapter = LangGraphAdapter(graph=graph)
         serve_agent(adapter, port=9003)
     """
+
+    _rejects_attachments = True
 
     def __init__(
         self,

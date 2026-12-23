@@ -86,6 +86,8 @@ class AntigravityAdapter(BaseA2AAdapter):
         serve_agent(adapter, port=9014)
     """
 
+    _rejects_attachments = True
+
     # agy starts each terminal-tool command in a session of its own: without
     # this, cancel, timeout and shutdown kill agy but leave those running.
     _kill_detached_descendants = True

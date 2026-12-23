@@ -80,6 +80,8 @@ class CallableAdapter(BaseA2AAdapter):
         serve_agent(adapter, port=9000)
     """
 
+    _rejects_attachments = True
+
     def __init__(
         self,
         func: Callable,

@@ -78,6 +78,8 @@ class LangChainAdapter(BaseA2AAdapter):
         # Automatically supports both message/send AND message/stream!
     """
 
+    _rejects_attachments = True
+
     def __init__(
         self,
         runnable: Any,

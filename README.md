@@ -87,6 +87,13 @@ accepted output modes." after the agent has run. With no list, every part is
 sent, as before. Each entry is one type: `"text/plain, image/png"` matches
 nothing.
 
+Most built-in adapters read only text. If a message to one of them has a file
+(a `raw` or `url` part), the task fails with "Attachment input is not
+enabled." before the agent runs, even when the message also has text. Some
+adapters can accept images (see below), and `N8nAdapter(multimodal_mode=True)`
+accepts files. An adapter you write directly on `BaseA2AAdapter` receives
+every message and can read the files from `kwargs["context"].message.parts`.
+
 ### Supported SDK Adapters
 
 | Framework or agent | Adapter | Streaming | Example |
