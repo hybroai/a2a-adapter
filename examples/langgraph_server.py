@@ -19,7 +19,6 @@ from typing import Annotated, TypedDict
 from langgraph.graph import StateGraph, END
 from a2a_adapter import LangGraphAdapter, serve_agent
 
-
 # ── Demo version: no LLM required ──
 
 

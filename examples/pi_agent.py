@@ -16,7 +16,6 @@ import sys
 
 from a2a_adapter import PiAdapter, serve_agent
 
-
 working_dir = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
 pi_command = shlex.split(os.getenv("A2A_PI_COMMAND", "pi"))
 

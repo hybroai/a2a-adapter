@@ -25,7 +25,6 @@ from a2a_adapter.server import (
 
 from .conftest import StubAdapter, StreamingStubAdapter
 
-
 # ── build_agent_card ─────────────────────────────────────────
 
 

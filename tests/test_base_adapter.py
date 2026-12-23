@@ -22,7 +22,6 @@ from a2a_adapter.base_adapter import (
 )
 from a2a_adapter.exceptions import AgentTimeoutError
 
-
 # ── AdapterMetadata defaults ─────────────────────────────────
 
 

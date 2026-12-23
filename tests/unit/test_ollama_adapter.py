@@ -8,7 +8,6 @@ import pytest
 
 from a2a_adapter.integrations.ollama import OllamaAdapter, OllamaClient
 
-
 # ══════════════════════════════════════════════════════════════
 # OllamaClient tests
 # ══════════════════════════════════════════════════════════════

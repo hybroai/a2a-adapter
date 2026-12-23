@@ -20,7 +20,6 @@ from a2a_adapter.executor import (
     _chunk_accepted,
 )
 
-
 # ──── Helpers: Minimal Adapter Implementations ────
 
 

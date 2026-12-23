@@ -22,7 +22,6 @@ from .integrations.pi import PiAdapter
 from .server import serve_agent
 from .terminal import BackendInfo, TerminalDisplay, Verbosity
 
-
 _PI_MANAGED_OPTIONS = {
     "--mode",
     "--print",

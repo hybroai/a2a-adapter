@@ -17,7 +17,6 @@ from a2a_adapter.executor import AdapterAgentExecutor
 from a2a_adapter.integrations.hermes import HermesAdapter
 from a2a_adapter.server import build_agent_card
 
-
 # ══════════════════════════════════════════════════════════════
 # Fixtures
 # ══════════════════════════════════════════════════════════════
