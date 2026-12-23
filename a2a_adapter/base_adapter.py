@@ -24,7 +24,6 @@ import subprocess
 import tempfile
 import weakref
 from abc import ABC, abstractmethod
-from asyncio import wait_for
 from asyncio.subprocess import DEVNULL, PIPE, Process, create_subprocess_exec
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
@@ -376,7 +375,9 @@ async def _wait_reaped(proc: Process, timeout: float = _POST_KILL_WAIT) -> None:
     block it forever. The leader is dead either way.
     """
     try:
-        await asyncio.wait_for(proc.wait(), timeout)
+        # Not wait_for(): see _run_subprocess_streaming.
+        async with asyncio.timeout(timeout):
+            await proc.wait()
     except asyncio.TimeoutError:
         logger.warning(
             "Process %s was killed but its pipes are still open after %ss; moving on",
@@ -559,7 +560,8 @@ class BaseA2AAdapter(ABC):
     _kill_detached_descendants = False
 
     # Fail a message with raw or url parts before invoke() or stream() runs.
-    # Set by the built-in adapters that pass the agent only the text. Off here:
+    # Set by the built-in adapters that pass the agent only the text (n8n and
+    # Antigravity: unless their option for files is on). Off here:
     # a custom adapter can read the parts from kwargs["context"].message.
     _rejects_attachments = False
 
@@ -857,7 +859,9 @@ class BaseA2AAdapter(ABC):
                     else proc.communicate()
                 )
                 if deadline is None:
-                    stdout_bytes, stderr_bytes = await wait_for(communicate, timeout=self.timeout)
+                    # Not wait_for(): see _run_subprocess_streaming.
+                    async with asyncio.timeout(self.timeout):
+                        stdout_bytes, stderr_bytes = await communicate
                 else:
                     stdout_bytes, stderr_bytes = await communicate
             except asyncio.TimeoutError:
@@ -1091,6 +1095,8 @@ class BaseA2AAdapter(ABC):
         # the loop, which would fire while the generator is suspended at
         # ``yield`` and cancel the consumer at an unrelated await. Time the
         # consumer spends between chunks counts toward the deadline.
+        # Not wait_for(): on Python 3.11 it swallows a cancel that lands just as
+        # its awaitable finishes, so the run would go on after the stop.
         loop = asyncio.get_running_loop()
         if deadline is None:
             deadline = loop.time() + self.timeout
@@ -1138,7 +1144,8 @@ class BaseA2AAdapter(ABC):
         try:
             assert proc.stdout is not None
             while True:
-                line = await asyncio.wait_for(proc.stdout.readline(), timeout=_remaining())
+                async with asyncio.timeout(_remaining()):
+                    line = await proc.stdout.readline()
                 if not line:
                     break
                 text = line.decode("utf-8", errors="replace").strip()
@@ -1192,12 +1199,10 @@ class BaseA2AAdapter(ABC):
                     # stdout closed; the CLI (or a child holding stderr) may
                     # still run, so the tail is bounded by the same deadline.
                     try:
-                        await asyncio.wait_for(
-                            asyncio.gather(proc.wait(), *helpers),
-                            # A floor, so output that ended right at the
-                            # deadline isn't reported as a timeout.
-                            timeout=max(deadline - loop.time(), _MIN_TAIL_WAIT),
-                        )
+                        # A floor, so output that ended right at the deadline
+                        # isn't reported as a timeout.
+                        async with asyncio.timeout(max(deadline - loop.time(), _MIN_TAIL_WAIT)):
+                            await asyncio.gather(proc.wait(), *helpers)
                     except asyncio.TimeoutError:
                         tail_timed_out = True
                         _kill_process_tree(proc)

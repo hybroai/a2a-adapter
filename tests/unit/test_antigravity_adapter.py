@@ -2,7 +2,8 @@
 
 Covers: _build_command, _parse_invoke_output, _handle_stream_line, the
 error hooks, invoke and stream with a mocked subprocess, resuming a
-conversation, session persistence, metadata, loader and flat import.
+conversation, session persistence, metadata, loader, flat import, and text
+file input (options, prompt, cleanup order on every way a turn can end).
 
 The event shapes follow what agy 1.5.13 printed in live runs, trimmed: the
 helpers omit the "\n" delta each agent step ends with, except in the
@@ -16,11 +17,21 @@ event, ``step_update`` events (agent text in ``text_delta`` of
 import asyncio
 import json
 import os
+import re
+import shutil
+import tempfile
+import threading
+import traceback
+from contextlib import aclosing
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from a2a.types import Message, Part
 
 from a2a_adapter.base_adapter import default_state_dir
+from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 from a2a_adapter.integrations.antigravity import AntigravityAdapter
 from a2a_adapter.loader import load_adapter
 from a2a_adapter.server import build_agent_card
@@ -964,3 +975,539 @@ class TestSessionsAndMetadata:
         from a2a_adapter.integrations import AntigravityAdapter as Pkg
 
         assert Flat is Pkg is AntigravityAdapter
+
+
+# ──── Text file input ────
+
+FILE_TYPES = [
+    "text/plain",
+    "text/markdown",
+    "text/csv",
+    "application/json",
+    "text/x-log",
+    "text/x-diff",
+    "text/x-patch",
+]
+SECRET = "private-content-7c1e"
+FOLDER = re.compile(r"\.a2a-files-[^/\s]+")
+OK = [_init(), _delta("done"), _result("done")]
+
+
+def _file(data=SECRET.encode(), media_type="text/plain"):
+    return Part(raw=data, media_type=media_type, filename="../private-name.txt")
+
+
+def _file_context(*parts, task_id="task-1"):
+    parts = parts or (Part(text="Read it"), _file())
+    return SimpleNamespace(task_id=task_id, message=Message(parts=parts))
+
+
+class FakeAgy:
+    """Stands in for create_subprocess_exec and records when the files exist.
+
+    ``log`` holds ``(event, files still exist)`` for every spawn, kill() and
+    finished wait(), so an interrupted wait is missing from it. Tests check it in their own body: an assert raised in here would be
+    swallowed by the cleanup code under test.
+    """
+
+    def __init__(self, workdir: Path) -> None:
+        self.workdir = workdir
+        self.before: list[dict] = []  # printed at once
+        self.after: list[dict] = OK  # printed when the gate opens
+        self.gate = asyncio.Event()
+        self.gate.set()
+        self.burst = 0.0  # seconds of tool steps already in the pipe, read without a pause
+        self.lingers = False  # close stdout, then keep running until killed
+        self.lingering = asyncio.Event()
+        self.code = 0
+        self.stderr = ""
+        self.prepare = None  # called with "<path>: <content>" before the process is built
+        self.spawning = None  # coroutine function awaited before the process is returned
+        self.running = asyncio.Event()  # agy printed ``before`` and is now working
+        self.argvs: list[tuple[str, ...]] = []
+        self.contents: list[list[bytes]] = []
+        self.log: list[tuple[str, bool]] = []
+
+    @property
+    def prompts(self) -> list[str]:
+        return [argv[-1] for argv in self.argvs]
+
+    async def __call__(self, *argv, **kwargs):
+        self.argvs.append(argv)
+        paths = [self.workdir / line[2:] for line in argv[-1].splitlines() if FOLDER.search(line)]
+        self.contents.append([path.read_bytes() for path in paths])
+        if self.prepare is not None:
+            self.prepare(f"{paths[0]}: {SECRET}")
+        process = _FakeProcess(self, paths)
+        process.note("spawn")
+        if self.spawning is not None:
+            await self.spawning()
+        return process
+
+
+class _FakeProcess:
+    pid = 4444
+
+    def __init__(self, fake: FakeAgy, paths: list[Path]) -> None:
+        self._fake, self._paths = fake, paths
+        self._before, self._after = list(fake.before), list(fake.after)
+        self._killed = asyncio.Event()
+        self._burst_end = asyncio.get_running_loop().time() + fake.burst
+        self.returncode: int | None = None
+        self.stdout = self
+        self.stderr = AsyncChunkReader(fake.stderr.encode())
+
+    def note(self, event: str) -> None:
+        self._fake.log.append((event, bool(self._paths) and all(p.exists() for p in self._paths)))
+
+    async def readline(self) -> bytes:
+        if asyncio.get_running_loop().time() < self._burst_end:
+            return _json_line(_tool_step("busy"))
+        await asyncio.sleep(0)
+        if self._before:
+            return _json_line(self._before.pop(0))
+        self._fake.running.set()
+        await self._fake.gate.wait()
+        return _json_line(self._after.pop(0)) if self._after else b""
+
+    def kill(self) -> None:
+        self.note("kill")
+        self._killed.set()
+        self.returncode = -9
+
+    async def wait(self) -> int:
+        if self._fake.lingers:
+            self._fake.lingering.set()
+            await self._killed.wait()
+        await asyncio.sleep(0.01)
+        self.note("wait")
+        if self.returncode is None:
+            self.returncode = self._fake.code
+        return self.returncode
+
+
+@pytest.fixture
+def workdir(tmp_path):
+    path = tmp_path / "project"
+    path.mkdir()
+    return path
+
+
+@pytest.fixture
+def make_adapter(tmp_path, workdir):
+    def make(**options):
+        store = str(tmp_path / "sessions.json")
+        options = {"file_input": True, **options}
+        return AntigravityAdapter(working_dir=str(workdir), session_store_path=store, **options)
+
+    return make
+
+
+@pytest.fixture
+async def agy(workdir, monkeypatch):
+    fake = FakeAgy(workdir)
+    monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", fake)
+    return fake
+
+
+async def _run(adapter, mode, context=None, context_id="ctx", text="ignored"):
+    context = context or _file_context()
+    if mode == "invoke":
+        return await adapter.invoke(text, context_id, context=context)
+    return "".join([c async for c in adapter.stream(text, context_id, context=context)])
+
+
+def _shown(error: BaseException, caplog) -> str:
+    return "".join(traceback.format_exception(error)) + caplog.text
+
+
+def _expect_private(shown: str, workdir: Path) -> None:
+    """No path, file content or command line in an error or the log."""
+    for private in (SECRET, ".a2a-files-", str(workdir), "--print=", "Read it"):
+        assert private not in shown
+
+
+class TestFileOptions:
+    def test_off_by_default(self, make_adapter):
+        off = make_adapter(file_input=False)
+        assert off.get_metadata().input_modes == ["text"]
+        assert off._rejects_attachments is True
+
+    def test_on_lists_the_types_on_the_card(self, make_adapter):
+        on = make_adapter()
+        assert list(build_agent_card(on).default_input_modes) == ["text", *FILE_TYPES]
+        assert on._rejects_attachments is False
+        some = make_adapter(file_mime_types=["text/csv", "TEXT/Plain", "text/csv"])
+        assert some.get_metadata().input_modes == ["text", "text/plain", "text/csv"]
+
+    @pytest.mark.parametrize(
+        ("options", "error"),
+        [
+            ({"file_input": "yes"}, "file_input must be a boolean."),
+            ({"file_input": False, "file_mime_types": ["text/csv"]}, "requires file_input=True."),
+            ({"file_mime_types": []}, "file_mime_types must be a non-empty sequence"),
+            ({"file_mime_types": "text/csv"}, "file_mime_types must be a non-empty sequence"),
+            ({"file_mime_types": ["application/pdf"]}, "only supported file types."),
+        ],
+    )
+    def test_bad_options_fail_at_startup(self, make_adapter, options, error):
+        with pytest.raises(ValueError, match=re.escape(error)):
+            make_adapter(**options)
+
+    def test_options_are_keyword_only(self, workdir):
+        with pytest.raises(TypeError):
+            AntigravityAdapter(str(workdir), 600, "agy", *[None] * 10, True)
+
+    def test_loader(self, workdir):
+        config = {"adapter": "antigravity", "working_dir": str(workdir), "file_input": True}
+        loaded = load_adapter({**config, "file_mime_types": ["text/x-log"]})
+        assert loaded.get_metadata().input_modes == ["text", "text/x-log"]
+
+    @pytest.mark.parametrize("working_dir", ["", None])
+    def test_files_need_a_working_directory(self, working_dir):
+        # A blank YAML value loads as None: the files would go to the system's
+        # temp directory, where the paths in the prompt lead nowhere.
+        config = {"adapter": "antigravity", "working_dir": working_dir}
+        with pytest.raises(ValueError, match="file_input requires a working_dir."):
+            load_adapter({**config, "file_input": True})
+        load_adapter(config)  # text only: unchanged
+
+    def test_subclass_can_still_read_files_itself(self, workdir):
+        class Reader(AntigravityAdapter):
+            _rejects_attachments = False
+
+        assert Reader(str(workdir))._rejects_attachments is False
+
+
+@pytest.mark.parametrize("mode", ["invoke", "stream"])
+class TestFileTurn:
+    @pytest.mark.parametrize("resumed", [False, True])
+    async def test_prompt_files_and_reply(self, make_adapter, agy, workdir, mode, resumed):
+        adapter = make_adapter()
+        if resumed:
+            adapter._sessions["ctx"] = CONV
+        agy.after = [_init(), _delta("a "), _delta("\n"), _delta("b"), _result("a \nb")]
+        parts = [Part(text="Compare"), _file(b"# x", "text/markdown"), Part(text="now"), _file()]
+
+        assert await _run(adapter, mode, _file_context(*parts)) == "a \nb"
+
+        (argv,) = agy.argvs
+        folder = FOLDER.search(argv[-1]).group()
+        assert argv[-1] == (
+            "--print=Compare\nnow\n\n"
+            "The user attached these files, in this order. They exist only for this message. "
+            "Read them before answering. If you cannot read one, say so instead of guessing:\n"
+            f"- {folder}/0.md\n- {folder}/1.txt"
+        )
+        assert argv[:-1] == tuple(adapter._build_command("", "ctx" if resumed else None).args[:-1])
+        assert ("--conversation" in argv) is resumed
+        assert agy.contents == [[b"# x", SECRET.encode()]]
+        assert agy.log == [("spawn", True), ("wait", True)]
+        assert list(workdir.iterdir()) == []
+        assert adapter._sessions["ctx"] == CONV
+
+    async def test_text_only_turn_is_unchanged(self, make_adapter, workdir, mode):
+        off = make_adapter(file_input=False)
+        expected = tuple(off._build_command("hello", "ctx").args)
+        proc = _invoke_proc(_stdout(*OK)) if mode == "invoke" else _stream_proc(OK)
+        with patch("a2a_adapter.base_adapter.create_subprocess_exec", return_value=proc) as spawn:
+            context = _file_context(Part(text="hello"))
+            assert await _run(make_adapter(), mode, context, text="hello") == "done"
+        assert spawn.call_args.args == expected
+        assert list(workdir.iterdir()) == []
+
+    async def test_file_list_counts_toward_the_argument_limit(
+        self, make_adapter, agy, workdir, mode, caplog
+    ):
+        adapter = make_adapter()
+        text = "x" * (128 * 1024 - 1 - len("--print="))
+        adapter._build_command(text, None)  # the text alone still fits
+        with caplog.at_level("DEBUG"), pytest.raises(RuntimeError) as caught:
+            await _run(adapter, mode, _file_context(Part(text=text), _file()))
+        assert str(caught.value) == "Antigravity file request failed (ValueError)"
+        assert agy.argvs == [] and list(workdir.iterdir()) == []
+        _expect_private(_shown(caught.value, caplog), workdir)
+
+    async def test_blank_reply_fails(self, make_adapter, agy, workdir, mode):
+        agy.after = [_init(), _delta("\n"), _result("")]
+        with pytest.raises(RuntimeError, match="^Antigravity returned no output$"):
+            await _run(make_adapter(), mode)
+        assert list(workdir.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        ("parts", "error"),
+        [
+            ([_file()], "Antigravity requires a text prompt alongside files."),
+            ([Part(text=" \n"), _file()], "Antigravity requires a text prompt alongside files."),
+            ([Part(text="hi"), _file(), _file(b"\0")], "Files must be valid UTF-8 text"),
+            ([Part(text="hi"), Part(url="")], "URL attachments are not supported."),
+        ],
+    )
+    async def test_bad_message_fails_without_waiting_for_its_turn(
+        self, make_adapter, agy, workdir, mode, parts, error
+    ):
+        adapter = make_adapter()
+        async with adapter._get_context_lock("ctx"), asyncio.timeout(5):
+            with pytest.raises(UserFacingError, match=re.escape(error)):
+                await _run(adapter, mode, _file_context(*parts), text="not a substitute")
+        assert agy.argvs == [] and list(workdir.iterdir()) == []
+
+    async def test_type_outside_the_subset_fails(self, make_adapter, agy, mode):
+        with pytest.raises(UserFacingError, match="MIME"):
+            await _run(make_adapter(file_mime_types=["text/csv"]), mode)
+        assert agy.argvs == []
+
+    @pytest.mark.parametrize("failure", ["spawn", "exit", "error", "no-result", "timeout"])
+    async def test_failures_clean_up_and_stay_private(
+        self, make_adapter, agy, workdir, mode, failure, caplog
+    ):
+        adapter = make_adapter(timeout=0.2 if failure == "timeout" else 30)
+        expected = "Antigravity file request failed (RuntimeError)"
+        log = [("spawn", True), ("wait", True)]
+        killed = [("spawn", True), ("kill", True), ("wait", True)]
+
+        def prepare(private):
+            agy.stderr = private
+            if failure == "spawn":
+                raise OSError(private)
+            if failure == "error":
+                agy.after = [_init(), _delta("part"), _result(status="ERROR", error=private)]
+
+        agy.prepare = prepare
+        agy.after = [_init(), _delta("part")]
+        if failure == "spawn":
+            log, expected = [], "Antigravity file request failed (OSError)"
+        elif failure == "exit":
+            agy.code = 3
+        elif failure == "error":
+            log = killed
+        elif failure == "no-result":
+            expected = "Antigravity run ended without a result event"
+        else:
+            log, expected = killed, "Command timed out after 0.2 seconds"
+            agy.before = agy.after
+            agy.gate.clear()
+
+        error = AgentTimeoutError if failure == "timeout" else RuntimeError
+        with caplog.at_level("DEBUG"), pytest.raises(error) as caught:
+            await _run(adapter, mode)
+        assert str(caught.value) == expected
+        assert len(agy.argvs) == 1 and agy.log == log
+        assert list(workdir.iterdir()) == []
+        assert "ctx" not in adapter._sessions and not adapter._active_processes
+        _expect_private(_shown(caught.value, caplog), workdir)
+
+    async def test_silent_failure_of_a_resumed_run_is_not_retried(
+        self, make_adapter, agy, workdir, mode
+    ):
+        # A text-only turn retries here. A file turn passes its own command
+        # builder, so the base runtime must not guess that the session is stale.
+        adapter = make_adapter()
+        adapter._sessions["ctx"] = CONV
+        agy.after, agy.code = [], 1
+        with pytest.raises(RuntimeError, match="file request failed"):
+            await _run(adapter, mode)
+        assert len(agy.argvs) == 1
+        assert adapter._sessions["ctx"] == CONV
+        assert list(workdir.iterdir()) == []
+
+    @pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs file modes")
+    async def test_unwritable_working_directory(self, make_adapter, agy, workdir, mode, caplog):
+        workdir.chmod(0o500)
+        try:
+            with caplog.at_level("DEBUG"), pytest.raises(RuntimeError) as caught:
+                await _run(make_adapter(), mode)
+        finally:
+            workdir.chmod(0o700)
+        assert str(caught.value) == "Could not save the files (PermissionError)"
+        assert agy.argvs == []
+        _expect_private(_shown(caught.value, caplog), workdir)
+
+
+def _block(monkeypatch, owner, name, applies, *, fail=False):
+    """Hold ``owner.name`` in its worker thread until released, then maybe fail."""
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    real = getattr(owner, name)
+
+    def blocking(*args, **kwargs):
+        if not applies(*args):
+            return real(*args, **kwargs)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        if fail:
+            raise PermissionError(13, "Permission denied", str(args[0]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, blocking)
+    return entered, release
+
+
+class TestStoppingFileTurns:
+    @pytest.mark.parametrize("action", ["cancel", "close"])
+    @pytest.mark.parametrize(
+        "when",
+        ["mkdtemp", "write", "failed-write", "spawn", "run", "linger", "removal", "failed-removal"],
+    )
+    async def test_stop_waits_for_the_cleanup(
+        self, make_adapter, agy, workdir, monkeypatch, caplog, when, action
+    ):
+        adapter = make_adapter()
+        context = _file_context()
+        entered, release = agy.running, threading.Event()
+        expected = [("spawn", True), ("kill", True), ("wait", True)]
+        if when == "mkdtemp":
+            entered, release = _block(monkeypatch, tempfile, "mkdtemp", lambda *_: True)
+            expected = []
+        elif when in ("write", "failed-write"):
+            entered, release = _block(
+                monkeypatch,
+                os,
+                "open",
+                lambda path, *_: str(path).endswith("0.txt"),
+                fail=when == "failed-write",
+            )
+            expected = []
+        elif when == "spawn":
+            entered, late = asyncio.Event(), asyncio.Event()
+
+            async def spawning():
+                entered.set()
+                await late.wait()
+
+            agy.spawning = spawning
+            release = late
+        elif when == "run":
+            agy.gate.clear()
+        elif when == "linger":
+            agy.lingers, entered = True, agy.lingering
+        else:
+            # Not TemporaryDirectory.cleanup: failing before it disarms its own
+            # finalizer would let the garbage collector remove the directory.
+            entered, release = _block(
+                monkeypatch,
+                shutil,
+                "rmtree",
+                lambda path, *_: ".a2a-files-" in str(path),
+                fail=when == "failed-removal",
+            )
+            expected = [("spawn", True), ("wait", True)]
+
+        async with asyncio.timeout(10):
+            with caplog.at_level("DEBUG"):
+                job = asyncio.create_task(_run(adapter, "stream", context))
+                await entered.wait()
+                assert when == "mkdtemp" or list(workdir.iterdir())
+                # Late, so a stop that does not wait returns before it.
+                asyncio.get_running_loop().call_later(0.05, release.set)
+                if action == "cancel":
+                    await adapter.cancel(context=context)
+                else:
+                    await adapter.close()
+                assert when in ("run", "linger") or release.is_set()
+                left = list(workdir.iterdir())
+                with pytest.raises(
+                    CancelledByAdapterError if action == "cancel" else RuntimeError
+                ) as caught:
+                    await job
+        assert agy.log == expected
+        assert not adapter._owned_turns and not adapter._active_processes
+        if when == "failed-removal":
+            assert len(left) == 1
+            (warning,) = [r for r in caplog.records if r.levelname == "WARNING"]
+            assert "PermissionError" in warning.getMessage()
+        else:
+            assert left == []
+        _expect_private(_shown(caught.value, caplog), workdir)
+
+    @pytest.mark.parametrize("action", ["cancel", "close", "aclose", "timeout"])
+    async def test_stop_while_the_consumer_is_paused(self, make_adapter, agy, workdir, action):
+        adapter = make_adapter(timeout=0.3 if action == "timeout" else 30)
+        context = _file_context()
+        agy.before = [_init(), _delta("first"), _delta("second")]
+        agy.gate.clear()
+        async with (
+            asyncio.timeout(10),
+            aclosing(adapter.stream("", "ctx", context=context)) as stream,
+        ):
+            assert await anext(stream) == "first"
+            assert len(list(workdir.iterdir())) == 1
+            if action == "cancel":
+                await adapter.cancel(context=context)
+            elif action == "close":
+                await adapter.close()
+            elif action == "aclose":
+                await stream.aclose()
+            else:
+                while adapter._owned_turns:
+                    await asyncio.sleep(0.01)
+            assert list(workdir.iterdir()) == []
+        assert agy.log == [("spawn", True), ("kill", True), ("wait", True)]
+
+    async def test_timeout_during_a_burst_of_output_reaps_agy_before_the_removal(
+        self, make_adapter, agy, workdir
+    ):
+        # Lines already in the pipe are read without returning to the event loop, so
+        # the deadline can pass before its timer runs. If the base runtime had a
+        # deadline too, it would start the kill, and the timer would then interrupt it.
+        agy.burst = 0.3
+        agy.gate.clear()
+        async with asyncio.timeout(10):
+            with pytest.raises(AgentTimeoutError, match="timed out after 0.2 seconds"):
+                await _run(make_adapter(timeout=0.2), "stream")
+        assert agy.log == [("spawn", True), ("kill", True), ("wait", True)]
+        assert list(workdir.iterdir()) == []
+
+    async def test_timeout_after_agy_closed_its_output(self, make_adapter, agy, workdir):
+        agy.lingers = True
+        async with asyncio.timeout(10):
+            with pytest.raises(AgentTimeoutError, match="timed out after 0.2 seconds"):
+                await _run(make_adapter(timeout=0.2), "stream")
+        assert agy.lingering.is_set()
+        assert agy.log == [("spawn", True), ("kill", True), ("wait", True)]
+        assert list(workdir.iterdir()) == []
+
+    async def test_cancelling_one_context_leaves_the_other_alone(self, make_adapter, agy, workdir):
+        adapter = make_adapter()
+        agy.gate.clear()
+        contexts = [
+            _file_context(Part(text=name), _file(name.encode()), task_id=name) for name in "ab"
+        ]
+        async with asyncio.timeout(10):
+            jobs = [
+                asyncio.create_task(_run(adapter, "stream", context, context.task_id))
+                for context in contexts
+            ]
+            while len(agy.argvs) < 2:
+                await asyncio.sleep(0.01)
+            kept = [prompt for prompt in agy.prompts if prompt.startswith("--print=b")]
+            assert len(list(workdir.iterdir())) == 2
+            await adapter.cancel(context=contexts[0])
+            with pytest.raises(CancelledByAdapterError):
+                await jobs[0]
+            (folder,) = workdir.iterdir()
+            assert folder.name == FOLDER.search(kept[0]).group()
+            assert (folder / "0.txt").read_bytes() == b"b"
+            agy.gate.set()
+            assert await jobs[1] == "done"
+        assert list(workdir.iterdir()) == []
+
+    async def test_queued_turn_writes_nothing_until_the_first_is_done(
+        self, make_adapter, agy, workdir
+    ):
+        adapter = make_adapter()
+        agy.gate.clear()
+        async with asyncio.timeout(10):
+            first = asyncio.create_task(_run(adapter, "stream", _file_context(task_id="one")))
+            await agy.running.wait()
+            before = list(workdir.iterdir())
+            second = asyncio.create_task(_run(adapter, "stream", _file_context(task_id="two")))
+            while len(adapter._owned_turns) < 2:
+                await asyncio.sleep(0)
+            await asyncio.sleep(0.05)
+            assert len(before) == 1 and list(workdir.iterdir()) == before
+            assert len(agy.argvs) == 1
+            agy.gate.set()
+            assert await first == await second == "done"
+        assert agy.log == [("spawn", True), ("wait", True)] * 2
+        assert list(workdir.iterdir()) == []

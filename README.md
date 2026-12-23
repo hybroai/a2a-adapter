@@ -90,8 +90,8 @@ nothing.
 Most built-in adapters read only text. If a message to one of them has a file
 (a `raw` or `url` part), the task fails with "Attachment input is not
 enabled." before the agent runs, even when the message also has text. Some
-adapters can accept images (see below), and `N8nAdapter(multimodal_mode=True)`
-accepts files. An adapter you write directly on `BaseA2AAdapter` receives
+adapters can accept images and Antigravity can accept text files (see below),
+and `N8nAdapter(multimodal_mode=True)` accepts files. An adapter you write directly on `BaseA2AAdapter` receives
 every message and can read the files from `kwargs["context"].message.parts`.
 
 ### Supported SDK Adapters
@@ -235,12 +235,69 @@ its task directory after success, error, cancellation or timeout. This does
 not remove Codex's own history or protect against a hard server kill.
 Codex remains non-streaming.
 
+**Send text files to Antigravity.** Off by default. With `--file-input`, a
+message can carry text files next to its text:
+
+```bash
+a2a-adapter antigravity --file-input
+a2a-adapter antigravity --file-input --file-mime-type text/markdown --file-mime-type text/csv
+```
+
+The same in Python, and the parts an A2A client would send:
+
+```python
+from pathlib import Path
+from a2a.types import Part
+from a2a_adapter import AntigravityAdapter
+
+agy = AntigravityAdapter(
+    working_dir=".", file_input=True, file_mime_types=["text/markdown", "text/csv"]
+)
+parts = [
+    Part(text="Does the second file match the plan in the first?"),
+    Part(raw=Path("plan.md").read_bytes(), media_type="text/markdown"),
+    Part(raw=Path("results.csv").read_bytes(), media_type="text/csv"),
+]
+```
+
+Without a type list, all supported types are accepted: `text/plain`,
+`text/markdown`, `text/csv`, `application/json`, `text/x-log`, `text/x-diff`
+and `text/x-patch`. The Agent Card lists the enabled ones. Send at most 10
+files, 3 MiB each and 16 MiB in total before base64, as valid UTF-8 without NUL
+bytes, and always with nonblank text. URLs, other types and invalid files fail
+the whole message before `agy` runs. The agent does not see your filenames, so
+refer to files by their order ("the second file").
+
+For each message the adapter saves the files in a new private directory,
+`.a2a-files-<random>`, in the working directory, adds their paths to the
+prompt, and removes the directory when the task ends, also after an error,
+cancellation or timeout. The working directory must be writable. Git ignores
+the directory, and your own `.gitignore` is not changed. Before you turn this
+on:
+
+- A file can hold instructions the agent follows. Enable it only for clients
+  you trust.
+- Tasks in the same working directory can read each other's files while they
+  run. Other local users can see the paths in the process list, not the files.
+- If the server crashes or is killed with `kill -9`, or the removal fails (the
+  log has a warning), the directory stays. With no server running there, delete
+  `.a2a-files-*` in the working directory.
+- agy's `strict` tool permission asks before every read, and a headless run
+  cannot answer, so files do not work with it. If agy skips a file for this or
+  another reason, the task still completes: the prompt asks the agent to say
+  when it cannot read a file, but the adapter does not detect it.
+- agy's saved conversation and the server's task history can keep the content
+  after the files are deleted.
+- The SDK parses the whole request before these limits apply. Set a request
+  size limit at your proxy.
+- An Agent Card you supply yourself is not checked against the enabled types.
+
 The adapters send each prompt to Codex and OpenClaw on stdin, so long prompts
 are not limited by the OS command-line length; OpenClaw itself rejects prompts over
 4 MiB. This needs an OpenClaw release that supports
 `openclaw agent --message-file`. The Antigravity CLI takes its headless prompt
 only as an argument (`agy --print=<prompt>`), so prompts over about 128 KiB
-(131,063 bytes) are rejected.
+(131,063 bytes, including the list of attached files) are rejected.
 
 The Antigravity CLI uses the credentials cached by an interactive `agy` login
 (run `agy` once to sign in), or its Gemini API key / ADC setup. Headless runs

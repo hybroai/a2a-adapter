@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import os
 import sys
 import uuid
@@ -10,7 +12,7 @@ from pathlib import Path
 
 from tests.omp_fake import FAKE_SCRIPT, FakeOmp
 
-from .contracts import expect_card, expect_failure, expect_reply, expect_stream
+from .contracts import expect_card, expect_failure, expect_reply, expect_stream, raw_part
 from .harness import (
     Server,
     Workspace,
@@ -154,3 +156,78 @@ async def scenario_antigravity(ws: Workspace) -> None:
             finally:
                 streaming.cancel()
                 await asyncio.gather(streaming, return_exceptions=True)
+
+    await _antigravity_files(ws, executable)
+
+
+async def _antigravity_files(ws: Workspace, executable: Path) -> None:
+    """Text file input; --debug and exposed errors are the most talkative settings."""
+    contents = [b"private-agy-notes-51c3\n", "private-agy-rows-51c3,\u503c\r\n".encode()]
+    parts = [raw_part(contents[0], "text/markdown"), raw_part(contents[1], "text/csv")]
+    digests = " ".join(hashlib.sha256(data).hexdigest() for data in contents)
+    record = ws.fake_state / "agy-file-dirs"
+
+    def expect_removed(turns: int) -> None:
+        """agy saw a directory of its own in every turn so far, and none is left."""
+        folders = record.read_text().splitlines()
+        expect(len(set(folders)) == len(folders) == turns, f"file directories: {folders}")
+        left = [folder for folder in folders if Path(folder).exists()]
+        expect(not left and not list(ws.cwd.glob(".a2a-files-*")), f"files left: {left}")
+
+    def prompt(text: str) -> list[dict]:
+        return [{"text": text}, *parts]
+
+    args = cli_args(
+        "antigravity",
+        ws,
+        "--file-input",
+        "--expose-error-details",
+        executable=executable,
+        debug=True,
+    )
+    async with Server(ws, args) as server, client_for(server) as client:
+        async with check("antigravity: files reach agy byte for byte and are removed"):
+            card = await expect_card(client, streaming=True)
+            modes = card["defaultInputModes"]
+            expect(modes[0] == "text" and len(modes) == 8, f"input modes: {modes}")
+            expect("text/markdown" in modes and "text/csv" in modes, f"input modes: {modes}")
+            first = await expect_reply(client, prompt("read"), f"new: {digests}")
+            expect_removed(1)
+            await expect_stream(
+                client, prompt("again"), f"resumed: {digests}", context_id=first["contextId"]
+            )
+            expect_removed(2)
+
+        async with check("antigravity: a failed file turn cleans up and hides agy's text"):
+            task = await send(client, prompt("agy-file-fail"))
+            expect(task["status"]["state"] == "TASK_STATE_FAILED", f"state {task['status']}")
+            error = status_text(task["status"])
+            expected = "Agent execution failed: Antigravity file request failed (RuntimeError)"
+            expect(error == expected, f"unexpected error: {error!r}")
+            expect_removed(3)
+
+        async with check("antigravity: cancel kills agy, then removes the files"):
+            tag = "agy-file-cancel"
+            await cancel_mid_stream(ws, client, prompt(tag), tag=tag)
+            expect_removed(4)
+
+        async with check("antigravity: shutdown kills agy, then removes the files"):
+            tag = "agy-file-shutdown"
+            streaming = asyncio.create_task(stream(client, prompt(tag), []))
+            try:
+                pids = await ws.pids(tag)
+                expect(await server.stop(), "server did not stop on SIGINT")
+                alive = await ws.wait_dead(pids)
+                expect(not alive, f"agy processes still alive after shutdown: {alive}")
+                expect_removed(5)
+            finally:
+                streaming.cancel()
+                await asyncio.gather(streaming, return_exceptions=True)
+
+        async with check("antigravity: the debug log holds no file path or content"):
+            log = server.log_path.read_text(errors="replace")
+            expect("agy-file-fail" in log, "the debug log is missing the prompts")
+            private = [".a2a-files-", "private-agy-notes-51c3", "private-agy-rows-51c3"]
+            private += [base64.b64encode(data).decode() for data in contents]
+            found = [value for value in private if value in log]
+            expect(not found, f"private data in the server log: {found}")

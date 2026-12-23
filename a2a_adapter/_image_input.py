@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, closing
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -70,6 +70,33 @@ def _require_decoders(mime_types: tuple[str, ...]) -> None:
         logging.getLogger(plugin.__name__).addFilter(_outside_decode)
 
 
+def allowed_types(
+    kind: str, enabled: bool, mime_types: Sequence[str] | None, supported: Mapping[str, str]
+) -> tuple[str, ...]:
+    """Check the ``<kind>_input`` and ``<kind>_mime_types`` options of an adapter.
+
+    Returns the enabled types in the order of ``supported``; empty means off.
+    """
+    if type(enabled) is not bool:
+        raise ValueError(f"{kind}_input must be a boolean.")
+    if mime_types is None:
+        return tuple(supported) if enabled else ()
+    if not enabled:
+        raise ValueError(f"{kind}_mime_types requires {kind}_input=True.")
+    if (
+        not isinstance(mime_types, Sequence)
+        or isinstance(mime_types, (str, bytes))
+        or not mime_types
+    ):
+        raise ValueError(f"{kind}_mime_types must be a non-empty sequence of MIME types.")
+    requested = set()
+    for mime in mime_types:
+        if not isinstance(mime, str) or (normalized := mime.lower()) not in supported:
+            raise ValueError(f"{kind}_mime_types must contain only supported {kind} types.")
+        requested.add(normalized)
+    return tuple(mime for mime in supported if mime in requested)
+
+
 @dataclass(frozen=True, slots=True)
 class ImageInputPolicy:
     """The advertised formats and admission limits, frozen at adapter startup."""
@@ -83,25 +110,7 @@ class ImageInputPolicy:
     max_pixels: ClassVar[int] = 16_000_000
 
     def __init__(self, enabled: bool = False, mime_types: Sequence[str] | None = None) -> None:
-        if type(enabled) is not bool:
-            raise ValueError("image_input must be a boolean.")
-        if mime_types is None:
-            allowed = tuple(_FORMATS) if enabled else ()
-        else:
-            if not enabled:
-                raise ValueError("image_mime_types requires image_input=True.")
-            if (
-                not isinstance(mime_types, Sequence)
-                or isinstance(mime_types, (str, bytes))
-                or not mime_types
-            ):
-                raise ValueError("image_mime_types must be a non-empty sequence of MIME types.")
-            requested = set()
-            for mime in mime_types:
-                if not isinstance(mime, str) or (normalized := mime.lower()) not in _FORMATS:
-                    raise ValueError("image_mime_types must contain only supported image types.")
-                requested.add(normalized)
-            allowed = tuple(mime for mime in _FORMATS if mime in requested)
+        allowed = allowed_types("image", enabled, mime_types, _FORMATS)
         if enabled:
             _require_decoders(allowed)
         object.__setattr__(self, "enabled", enabled)

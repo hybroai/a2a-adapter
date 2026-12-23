@@ -257,6 +257,64 @@ def test_pi_omp_cli_image_modes_require_disabled_extensions(tmp_path, agent, cap
     assert adapter.cli_args == ["--no-extensions"]
 
 
+@pytest.mark.parametrize(
+    ("flags", "modes"),
+    [
+        ([], ["text"]),
+        (
+            ["--file-input"],
+            [
+                "text",
+                "text/plain",
+                "text/markdown",
+                "text/csv",
+                "application/json",
+                "text/x-log",
+                "text/x-diff",
+                "text/x-patch",
+            ],
+        ),
+        (
+            ["--file-input", "--file-mime-type=TEXT/csv", "--file-mime-type", "text/plain"],
+            ["text", "text/plain", "text/csv"],
+        ),
+    ],
+)
+def test_antigravity_cli_file_modes(tmp_path, flags, modes):
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["antigravity", "--cwd", str(tmp_path), *flags, "--", "--model", "example"])
+    adapter = serve.call_args.args[0]
+    assert adapter.get_metadata().input_modes == modes
+    assert adapter.cli_args == ["--model", "example"]
+
+
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (["--file-mime-type=text/csv"], "file_mime_types requires file_input=True."),
+        (["--file-input", "--file-mime-type=application/pdf"], "only supported file types."),
+        (["--file-input", "--file-mime-type="], "only supported file types."),
+    ],
+)
+def test_antigravity_cli_reports_file_config_errors_before_serving(
+    tmp_path, flags, message, capsys
+):
+    with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
+        main(["antigravity", "--cwd", str(tmp_path), *flags])
+    serve.assert_not_called()
+    error = capsys.readouterr().err
+    assert message in error and "Traceback" not in error
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex", "pi", "omp", "openclaw", "dsh"])
+@pytest.mark.parametrize("flag", ["--file-input", "--file-mime-type=text/csv"])
+def test_other_agents_reject_file_flags(tmp_path, agent, flag, capsys):
+    with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
+        main([agent, "--cwd", str(tmp_path), flag])
+    serve.assert_not_called()
+    assert "unrecognized arguments" in capsys.readouterr().err
+
+
 def test_antigravity_cli_forwards_native_args(tmp_path):
     with patch("a2a_adapter.cli.serve_agent") as serve:
         main(

@@ -191,6 +191,85 @@ async def test_stop_paused_consumer(adapter, spawn, action):
     assert not adapter._active_processes
 
 
+@pytest.mark.parametrize("ticks", [0, 1])
+@pytest.mark.parametrize("action", ["cancel", "close"])
+async def test_stop_just_as_a_line_arrives_is_not_lost(adapter, spawn, action, ticks):
+    # Python 3.11's asyncio.wait_for swallows a cancel that lands after its
+    # inner read finished. The turn would then never stop, not even at its deadline.
+    proc = process(code=None)
+    proc.stdout = asyncio.StreamReader()
+    line = (json.dumps(assistant("text")) + "\n").encode()
+    proc.stdout.feed_data(line)
+    spawn.return_value = proc
+    ctx = request(picture())
+    stream = adapter.stream("", "ctx", context=ctx)
+    assert await anext(stream) == "text"
+    waiting = asyncio.create_task(anext(stream))
+    await asyncio.sleep(0.01)  # the turn is reading the next line
+    proc.stdout.feed_data(line)
+    for _ in range(ticks):
+        await asyncio.sleep(0)
+    stop = adapter.cancel(context=ctx) if action == "cancel" else adapter.close()
+    stopping = asyncio.create_task(stop)
+    done, _ = await asyncio.wait({stopping}, timeout=2)
+    assert done, "the stop was lost"
+    proc.kill.assert_called_once()
+    assert not adapter._owned_turns and not adapter._active_processes
+    # The line may still be delivered; what matters is that the turn has ended.
+    await asyncio.gather(waiting, return_exceptions=True)
+    await stream.aclose()
+
+
+@pytest.mark.parametrize("ticks", [0, 1])
+@pytest.mark.parametrize("action", ["cancel", "close"])
+async def test_stop_just_as_a_stale_run_exits_prevents_the_retry(adapter, spawn, action, ticks):
+    # The same Python 3.11 fault, in the wait for the process to exit.
+    adapter._sessions["ctx"] = "old"
+    exited = asyncio.Event()
+    stale = process(code=1, stderr=STALE)
+    stale.wait = AsyncMock(side_effect=exited.wait)
+    spawn.side_effect = [stale, process(assistant("must not run"))]
+    ctx = request(picture())
+    job = asyncio.create_task(adapter.invoke("", "ctx", context=ctx))
+    async with asyncio.timeout(5):
+        while not stale.wait.await_count:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.01)  # stderr is read; only the exit is missing
+        exited.set()
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        if action == "cancel":
+            await adapter.cancel(context=ctx)
+        else:
+            await adapter.close()
+        with pytest.raises(CancelledByAdapterError if action == "cancel" else RuntimeError):
+            await job
+    spawn.assert_awaited_once()
+
+
+@pytest.mark.parametrize("action", ["cancel", "close"])
+async def test_stop_just_as_a_failed_run_is_reaped_is_reported(adapter, spawn, action):
+    # The same Python 3.11 fault, in the reap after the CLI reported an error.
+    reaped = asyncio.Event()
+    proc = process({"type": "result", "is_error": True, "result": "private"}, code=None)
+    proc.wait = AsyncMock(side_effect=reaped.wait)
+    spawn.return_value = proc
+    ctx = request(picture())
+    job = asyncio.create_task(adapter.invoke("", "ctx", context=ctx))
+    async with asyncio.timeout(5):
+        while not proc.wait.await_count:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
+        reaped.set()
+        if action == "cancel":
+            await adapter.cancel(context=ctx)
+        else:
+            await adapter.close()
+        error = CancelledByAdapterError if action == "cancel" else RuntimeError
+        with pytest.raises(error, match="cancelled" if action == "cancel" else "closed"):
+            await job
+
+
 @pytest.mark.parametrize("action", ["cancel", "close"])
 async def test_stop_during_spawn_reaps_late_process_before_stdin(adapter, spawn, action):
     entered, release = asyncio.Event(), asyncio.Event()

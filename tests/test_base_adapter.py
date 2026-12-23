@@ -214,6 +214,22 @@ class TestRunSubprocessCancellation:
         assert proc.returncode is not None
         assert "t2" not in adapter._killed_tasks
 
+    async def test_cancel_just_as_a_failed_run_is_reaped_is_not_lost(self, tmp_path, monkeypatch):
+        # Python 3.11's asyncio.wait_for swallows a cancel that lands after its
+        # awaitable finished. The caller would then get the pipe error instead.
+        reaped = asyncio.Event()
+        proc = _invoke_proc(b"", b"", None)
+        proc.communicate.side_effect = BrokenPipeError
+        proc.wait.side_effect = reaped.wait
+        _spawning(monkeypatch, [proc])
+        job = asyncio.create_task(SleepingCliAdapter(tmp_path).invoke("hi"))
+        await asyncio.sleep(0.01)
+        assert proc.wait.await_count == 1
+        reaped.set()
+        job.cancel()
+        await asyncio.wait({job}, timeout=5)
+        assert job.cancelled()
+
 
 # ── Subprocess runtime: session store ────────────────────────
 
@@ -1269,6 +1285,46 @@ class TestStaleSessionHook:
             async for _ in adapter.stream("hi"):
                 pass
         assert len(adapter.commands) == 1
+
+    @pytest.mark.parametrize("ticks", [0, 1, 2])
+    async def test_cancel_just_as_a_stale_run_exits_is_not_lost(self, tmp_path, monkeypatch, ticks):
+        # Python 3.11's asyncio.wait_for swallows a cancel that lands after its
+        # awaitable finished. The retry would then run with nothing to stop it.
+        adapter = _stale_adapter(tmp_path)
+        exited = asyncio.Event()
+        stale, retry = _invoke_proc(b"", b"", 1), _invoke_proc(b"", b"", None)
+
+        async def stale_exits():
+            await exited.wait()
+            return b"", b""
+
+        async def spawn(*args, **kwargs):
+            if len(adapter.commands) == 1:
+                return stale
+            await asyncio.sleep(0.01)  # cancel() finds no process to kill yet
+            return retry
+
+        stale.communicate.side_effect = stale_exits
+        retry.communicate.side_effect = asyncio.Event().wait  # never finishes
+        monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", spawn)
+        job = asyncio.create_task(adapter.invoke("hi"))
+        await asyncio.sleep(0.01)
+        assert stale.communicate.await_count == 1
+        exited.set()
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        # The SDK's order: it cancels the running task, then asks the adapter.
+        job.cancel()
+        await asyncio.sleep(0)
+        await adapter.cancel(context=SimpleNamespace(task_id="task-1"))
+        done, _ = await asyncio.wait({job}, timeout=2)
+        if not done:
+            job.cancel()
+            await asyncio.wait({job})
+        assert done, "the cancel was lost"
+        assert job.cancelled()
+        if ticks == 0:  # later, the retry may have started before the cancel
+            assert len(adapter.commands) == 1
 
 
 async def _collect(stream):

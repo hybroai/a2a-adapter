@@ -11,6 +11,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from ._file_input import FILE_SUFFIXES
 from .integrations.antigravity import AntigravityAdapter
 from .integrations.claude_code import ClaudeCodeAdapter
 from .integrations.codex import CodexAdapter
@@ -288,6 +289,31 @@ def _image_options(args: argparse.Namespace) -> dict:
     return {"image_input": args.image_input, "image_mime_types": args.image_mime_types}
 
 
+def _add_file_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--file-input",
+        action="store_true",
+        help=(
+            "Accept inline text files next to a text prompt; enable only for clients you trust, "
+            "since a file can hold instructions the agent follows"
+        ),
+    )
+    parser.add_argument(
+        "--file-mime-type",
+        dest="file_mime_types",
+        action="append",
+        metavar="MIME",
+        help=(
+            f"Restrict --file-input to this MIME type (repeatable; default: "
+            f"{', '.join(FILE_SUFFIXES)})"
+        ),
+    )
+
+
+def _file_options(args: argparse.Namespace) -> dict:
+    return {"file_input": args.file_input, "file_mime_types": args.file_mime_types}
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="a2a-adapter",
@@ -316,6 +342,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "antigravity", help="Serve the Antigravity CLI (agy) over A2A", add_help=False
     )
     _add_server_options(antigravity_parser)
+    _add_file_options(antigravity_parser)
 
     omp_parser = subparsers.add_parser("omp", help="Serve omp (oh-my-pi) over A2A", add_help=False)
     _add_server_options(omp_parser)
@@ -554,15 +581,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(str(error))
     elif args.agent == "antigravity":
         command = shlex.join([args.executable or "agy", *agent_args])
-        adapter = AntigravityAdapter(
-            working_dir=working_dir,
-            agy_path=args.executable or "agy",
-            cli_args=agent_args,
-            timeout=args.timeout,
-            name=name,
-            description=description,
-            skills=skills,
-        )
+        try:
+            adapter = AntigravityAdapter(
+                working_dir=working_dir,
+                agy_path=args.executable or "agy",
+                cli_args=agent_args,
+                timeout=args.timeout,
+                name=name,
+                description=description,
+                skills=skills,
+                **_file_options(args),
+            )
+        except ValueError as error:
+            parser.error(str(error))
     elif args.agent == "omp":
         omp_command = _omp_command(parser, args.executable)
         command = shlex.join([*omp_command, *agent_args])
