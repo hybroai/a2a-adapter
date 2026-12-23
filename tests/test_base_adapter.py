@@ -214,6 +214,22 @@ class TestRunSubprocessCancellation:
         assert proc.returncode is not None
         assert "t2" not in adapter._killed_tasks
 
+    async def test_cancel_just_as_a_failed_run_is_reaped_is_not_lost(self, tmp_path, monkeypatch):
+        # Python 3.11's asyncio.wait_for swallows a cancel that lands after its
+        # awaitable finished. The caller would then get the pipe error instead.
+        reaped = asyncio.Event()
+        proc = _invoke_proc(b"", b"", None)
+        proc.communicate.side_effect = BrokenPipeError
+        proc.wait.side_effect = reaped.wait
+        _spawning(monkeypatch, [proc])
+        job = asyncio.create_task(SleepingCliAdapter(tmp_path).invoke("hi"))
+        await asyncio.sleep(0.01)
+        assert proc.wait.await_count == 1
+        reaped.set()
+        job.cancel()
+        await asyncio.wait({job}, timeout=5)
+        assert job.cancelled()
+
 
 # ── Subprocess runtime: session store ────────────────────────
 

@@ -248,6 +248,29 @@ async def test_stop_just_as_a_stale_run_exits_prevents_the_retry(adapter, spawn,
 
 
 @pytest.mark.parametrize("action", ["cancel", "close"])
+async def test_stop_just_as_a_failed_run_is_reaped_is_reported(adapter, spawn, action):
+    # The same Python 3.11 fault, in the reap after the CLI reported an error.
+    reaped = asyncio.Event()
+    proc = process({"type": "result", "is_error": True, "result": "private"}, code=None)
+    proc.wait = AsyncMock(side_effect=reaped.wait)
+    spawn.return_value = proc
+    ctx = request(picture())
+    job = asyncio.create_task(adapter.invoke("", "ctx", context=ctx))
+    async with asyncio.timeout(5):
+        while not proc.wait.await_count:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
+        reaped.set()
+        if action == "cancel":
+            await adapter.cancel(context=ctx)
+        else:
+            await adapter.close()
+        error = CancelledByAdapterError if action == "cancel" else RuntimeError
+        with pytest.raises(error, match="cancelled" if action == "cancel" else "closed"):
+            await job
+
+
+@pytest.mark.parametrize("action", ["cancel", "close"])
 async def test_stop_during_spawn_reaps_late_process_before_stdin(adapter, spawn, action):
     entered, release = asyncio.Event(), asyncio.Event()
     proc = process(code=None)

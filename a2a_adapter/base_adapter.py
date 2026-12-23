@@ -375,7 +375,9 @@ async def _wait_reaped(proc: Process, timeout: float = _POST_KILL_WAIT) -> None:
     block it forever. The leader is dead either way.
     """
     try:
-        await asyncio.wait_for(proc.wait(), timeout)
+        # Not wait_for(): see _run_subprocess_streaming.
+        async with asyncio.timeout(timeout):
+            await proc.wait()
     except asyncio.TimeoutError:
         logger.warning(
             "Process %s was killed but its pipes are still open after %ss; moving on",
