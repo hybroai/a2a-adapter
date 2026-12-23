@@ -8,7 +8,6 @@ import pytest
 
 from a2a_adapter.integrations.callable import CallableAdapter
 
-
 # ── Invoke ───────────────────────────────────────────────────
 
 

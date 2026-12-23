@@ -12,7 +12,6 @@ from a2a_adapter.base_adapter import BaseA2AAdapter, AdapterMetadata
 from a2a_adapter.server import build_agent_card, to_a2a, serve_agent
 from a2a_adapter.loader import load_adapter, register_adapter, _REGISTRY
 
-
 # ──── Helpers ────
 
 

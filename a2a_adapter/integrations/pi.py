@@ -35,7 +35,6 @@ from ..base_adapter import (
 )
 from ..exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 
-
 logger = logging.getLogger(__name__)
 
 _BLOCKING_EXTENSION_UI_METHODS = {"select", "confirm", "input", "editor"}

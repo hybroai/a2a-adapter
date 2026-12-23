@@ -15,7 +15,6 @@ import httpx
 
 from a2a_adapter import BaseA2AAdapter, AdapterMetadata, InputRequired, to_a2a, build_agent_card
 
-
 # ──── Test Adapters ────
 
 

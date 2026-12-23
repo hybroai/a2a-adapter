@@ -21,7 +21,6 @@ from a2a_adapter.exceptions import CancelledByAdapterError
 from a2a_adapter.loader import load_adapter
 from a2a_adapter.server import build_agent_card, to_a2a
 
-
 # ──── Helpers ────
 
 
