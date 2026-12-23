@@ -1163,6 +1163,15 @@ class TestFileOptions:
         loaded = load_adapter({**config, "file_mime_types": ["text/x-log"]})
         assert loaded.get_metadata().input_modes == ["text", "text/x-log"]
 
+    @pytest.mark.parametrize("working_dir", ["", None])
+    def test_files_need_a_working_directory(self, working_dir):
+        # A blank YAML value loads as None: the files would go to the system's
+        # temp directory, where the paths in the prompt lead nowhere.
+        config = {"adapter": "antigravity", "working_dir": working_dir}
+        with pytest.raises(ValueError, match="file_input requires a working_dir."):
+            load_adapter({**config, "file_input": True})
+        load_adapter(config)  # text only: unchanged
+
     def test_subclass_can_still_read_files_itself(self, workdir):
         class Reader(AntigravityAdapter):
             _rejects_attachments = False

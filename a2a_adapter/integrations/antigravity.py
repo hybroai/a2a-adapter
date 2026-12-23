@@ -85,8 +85,9 @@ class AntigravityAdapter(BaseA2AAdapter):
         file_input: Accept inline text files next to a text prompt. Each
             turn's files are saved in a private, git-ignored directory in
             ``working_dir`` for ``agy`` to read, and removed when the turn
-            ends. A file can hold instructions the agent follows, so enable
-            it only for clients you trust.
+            ends. Requires a non-empty ``working_dir``. A file can hold
+            instructions the agent follows, so enable it only for clients
+            you trust.
         file_mime_types: Optional subset of the supported types: plain text,
             Markdown, CSV, JSON, ``text/x-log``, ``text/x-diff`` and
             ``text/x-patch``. Requires ``file_input=True``.
@@ -131,6 +132,8 @@ class AntigravityAdapter(BaseA2AAdapter):
         if "--" in (cli_args or []):
             raise ValueError("cli_args must not contain '--'")
         self._file_types = allowed_types("file", file_input, file_mime_types, FILE_SUFFIXES)
+        if self._file_types and not working_dir:
+            raise ValueError("file_input requires a working_dir.")
         super().__init__(
             working_dir=working_dir,
             timeout=timeout,
