@@ -984,10 +984,11 @@ class BaseA2AAdapter(ABC):
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
         # 6. Stale retry. A resumed run that fails with no output at all is
-        # treated as a stale session; so is one whose output the adapter's
-        # _is_stale_session_error() hook recognises. Any other stderr is a
-        # real error (auth, env, CLI bug) and the session may still be valid.
+        # treated as a stale session; so is one whose output ``retry_if`` or,
+        # without it, the _is_stale_session_error() hook recognises. Any other
+        # stderr is a real error (auth, env, CLI bug): the session may be valid.
         retryable = allow_retry and cmd_result.used_resume
+        is_stale = retry_if or self._is_stale_session_error
         if retryable and build_command is not None:
             if (
                 proc.returncode is not None
@@ -1010,8 +1011,7 @@ class BaseA2AAdapter(ABC):
             and proc.returncode is not None
             and proc.returncode > 0
             and (
-                (not stdout_text.strip() and not stderr_text)
-                or self._is_stale_session_error(stdout_text, stderr_text)
+                (not stdout_text.strip() and not stderr_text) or is_stale(stdout_text, stderr_text)
             )
         ):
             return await self._retry_without_resume(context_key, task_id, user_input)
@@ -1032,7 +1032,7 @@ class BaseA2AAdapter(ABC):
         try:
             result = self._parse_invoke_output(output_text, context_key)
         except Exception:
-            if retryable and self._is_stale_session_error(stdout_text, stderr_text):
+            if retryable and is_stale(stdout_text, stderr_text):
                 return await self._retry_without_resume(context_key, task_id, user_input)
             raise
 

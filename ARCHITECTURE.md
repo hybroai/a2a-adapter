@@ -363,7 +363,9 @@ A resumed run whose session no longer exists is retried once without resume
 and the stored session is dropped. For text turns this is detected when the
 run failed with no output at all; an adapter can override
 `_is_stale_session_error(stdout_text, stderr_text)` to recognise its CLI's
-own message (Claude Code and Codex do). A streaming run is never retried after
+own message (Claude Code does), or pass `retry_if(stdout, stderr)` for one run.
+Codex does that: the message must name the resumed thread, and stdout may hold
+nothing but such errors, so a turn that had started is not run again. A streaming run is never retried after
 output reached the client, and a Claude Code invoke is never retried once its
 transcript shows work started (assistant text or tool activity), even when a
 zero-exit `is_error` result carries the stale-session message. Both paths

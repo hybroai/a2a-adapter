@@ -40,7 +40,6 @@ logger = logging.getLogger(__name__)
 
 # What Codex can print when `exec resume <id>` names an unknown thread. Codex
 # 0.162.1 prints the second one on stderr; the others are only in its binary.
-# Lowercase; matched against stdout and stderr.
 _STALE_SESSION_PATTERNS = (
     "no saved session found with id ",
     "no rollout found for thread id ",
@@ -211,7 +210,17 @@ class CodexAdapter(BaseA2AAdapter):
             async with aclosing(owned):
                 return await anext(owned)
         async with self._get_context_lock(transient_key):
-            return await self._run_subprocess(context_id, task_id, user_input=user_input)
+            return await self._run_subprocess(
+                context_id,
+                task_id,
+                user_input=user_input,
+                retry_if=self._thread_is_missing(context_id),
+            )
+
+    def _thread_is_missing(self, context_id: str | None) -> Callable[[str, str], bool]:
+        """Whether a run's (stdout, stderr) says that the thread saved now does not exist."""
+        thread_id = self._sessions.get(context_id) if context_id is not None else None
+        return lambda out, err: thread_id is not None and _missing_thread(out, err, thread_id)
 
     def _stage_images(self, context: Any, files: ExitStack) -> list[str]:
         message = extract_image_input(context, self._image_policy)
@@ -249,7 +258,6 @@ class CodexAdapter(BaseA2AAdapter):
                 try:
                     async with self._image_io:
                         paths = await _finish_io(lambda: self._stage_images(context, files))
-                    thread_id = self._sessions.get(context_id) if context_id is not None else None
 
                     def build() -> CommandResult:
                         command = self._build_command(text, context_id)
@@ -261,8 +269,7 @@ class CodexAdapter(BaseA2AAdapter):
                         task_id,
                         user_input=text,
                         build_command=build,
-                        retry_if=lambda out, err: thread_id is not None
-                        and _missing_thread(out, err, thread_id),
+                        retry_if=self._thread_is_missing(context_id),
                         deadline=deadline,
                     )
                 finally:
@@ -364,31 +371,6 @@ class CodexAdapter(BaseA2AAdapter):
             elif event.get("type") == "error" and error_msg is None:
                 error_msg = str(event.get("message") or "Codex reported an error")
         return self._unwrap_api_error(error_msg) if error_msg else None
-
-    def _is_stale_session_error(self, stdout_text: str, stderr_text: str) -> bool:
-        # Only Codex's own error events and stderr: the rest of stdout is the
-        # transcript, where agent text or command output may quote a pattern.
-        errors = [*self._error_records(stdout_text), stderr_text]
-        output = "\n".join(errors).lower()
-        return any(pattern in output for pattern in _STALE_SESSION_PATTERNS)
-
-    @staticmethod
-    def _error_records(stdout_text: str) -> list[str]:
-        """Messages of ``error`` and ``turn.failed`` events in ``--json`` output."""
-        records = []
-        for line in stdout_text.splitlines():
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            if event.get("type") == "error":
-                records.append(str(event.get("message", "")))
-            elif event.get("type") == "turn.failed":
-                error = event.get("error")
-                records.append(str(error.get("message", "") if isinstance(error, dict) else error))
-        return records
 
     def _binary_not_found_message(self) -> str:
         return (
