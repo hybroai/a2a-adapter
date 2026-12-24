@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from collections.abc import Callable
 from unittest.mock import patch
 
@@ -945,3 +946,88 @@ async def test_turn_without_timeout(tmp_path):
         await rpc.start()
         assert await asyncio.wait_for(_collect(rpc.prompt("work")), 2) == ["done"]
     await rpc.close()
+
+
+# ── Cancel or deadline that races a reply ────────────────────
+
+
+def _held_reply_process(held_type: str) -> tuple[FakeProcess, list[str], list[dict]]:
+    """A fake Pi that answers every command except ``held_type``, whose reply is
+    left for the test to send. Returns the process, the command types it got and
+    the held replies."""
+    process: FakeProcess
+    received: list[str] = []
+    held: list[dict] = []
+
+    def on_command(command: dict) -> None:
+        received.append(command["type"])
+        reply = {
+            "id": command["id"],
+            "type": "response",
+            "command": command["type"],
+            "success": True,
+        }
+        if command["type"] == "get_state":
+            reply["data"] = {"sessionId": "session-1"}
+        if command["type"] == held_type:
+            held.append(reply)
+        else:
+            process.stdout.feed_json(reply)
+
+    process = FakeProcess(on_command)
+    return process, received, held
+
+
+# The reply takes a few loop ticks to reach the waiting task; cancel at each.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ticks", range(5))
+async def test_cancel_racing_prompt_acceptance_stops_the_turn(tmp_path, ticks):
+    process, received, held = _held_reply_process("prompt")
+    rpc = _rpc(tmp_path, timeout=5)
+
+    with patch("a2a_adapter.integrations.pi.create_subprocess_exec", return_value=process):
+        await rpc.start()
+        turn = asyncio.create_task(_collect(rpc.prompt("work")))
+        try:
+            async with asyncio.timeout(2):
+                while not held:
+                    await asyncio.sleep(0)
+            process.stdout.feed_json(held[0])
+            for _ in range(ticks):
+                await asyncio.sleep(0)
+            turn.cancel()
+            await asyncio.wait({turn}, timeout=1)
+            assert turn.cancelled()
+            assert "abort" in received
+            assert process.returncode == -15
+        finally:
+            await rpc.close()
+            await asyncio.wait({turn})
+
+
+@pytest.mark.asyncio
+async def test_abort_reply_racing_the_grace_deadline_still_closes_pi(tmp_path):
+    """Pi acknowledges the abort just as the grace period ends and never settles."""
+    process, _, held = _held_reply_process("abort")
+    rpc = _rpc(tmp_path, timeout=5)
+    rpc.cancel_grace_timeout = 0.05
+
+    with patch("a2a_adapter.integrations.pi.create_subprocess_exec", return_value=process):
+        await rpc.start()
+        turn = asyncio.create_task(_collect(rpc.prompt("work")))
+        await asyncio.sleep(0.01)
+        abort = asyncio.create_task(rpc.abort())
+        try:
+            async with asyncio.timeout(2):
+                while not held:
+                    await asyncio.sleep(0)
+            # Block the loop past the deadline, so that the reply and the
+            # timeout are handled in the same loop pass.
+            process.stdout.feed_json(held[0])
+            time.sleep(0.1)
+            await asyncio.wait({abort}, timeout=1)
+            assert abort.done()
+            assert process.returncode == -15
+        finally:
+            await rpc.close()
+            await asyncio.gather(turn, abort, return_exceptions=True)
