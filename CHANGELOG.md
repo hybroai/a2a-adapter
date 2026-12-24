@@ -8,6 +8,53 @@ Conventional Commits. Earlier entries follow
 [Keep a Changelog](https://keepachangelog.com/). This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.10](https://github.com/hybroai/a2a-adapter/compare/v0.4.9...v0.4.10) (2026-12-24)
+
+
+### Features
+
+* **adapters:** add native inline image input ([b536d7d](https://github.com/hybroai/a2a-adapter/commit/b536d7d2d457615d4edba000ac29e56ae972a04b))
+* **adapters:** add native inline image input ([c7e57d9](https://github.com/hybroai/a2a-adapter/commit/c7e57d9f11cc5bb3781d5469a6e71120fc2d7b79)), closes [#130](https://github.com/hybroai/a2a-adapter/issues/130) [#129](https://github.com/hybroai/a2a-adapter/issues/129)
+* **antigravity:** accept text files ([2493ff2](https://github.com/hybroai/a2a-adapter/commit/2493ff25298d33095860ecb3893c5cf824b4bdb5))
+* **antigravity:** accept text files, and stop losing cancels on Python 3.11 ([fd87996](https://github.com/hybroai/a2a-adapter/commit/fd879962ff12ab87c1ceb0d8a6d6935ad3e4f0a8))
+* **executor:** honour accepted_output_modes for non-text parts ([32bdd80](https://github.com/hybroai/a2a-adapter/commit/32bdd807accc2e386142528b0532157a9e0e1922))
+* **executor:** honour accepted_output_modes for non-text parts ([8b9466b](https://github.com/hybroai/a2a-adapter/commit/8b9466bfccb5626a546ee0a04efe1e9cdeebd6a1)), closes [#138](https://github.com/hybroai/a2a-adapter/issues/138) [#129](https://github.com/hybroai/a2a-adapter/issues/129)
+* **openclaw:** return media references as A2A URL parts (opt-in) ([ab640a9](https://github.com/hybroai/a2a-adapter/commit/ab640a946eb72375d3983bc6bae88db7e9f1e5d0))
+* **openclaw:** return media references as A2A URL parts (opt-in) ([0778378](https://github.com/hybroai/a2a-adapter/commit/0778378f4dfbf1e16d3c8dffd10f81566c3940b1)), closes [#131](https://github.com/hybroai/a2a-adapter/issues/131) [#129](https://github.com/hybroai/a2a-adapter/issues/129)
+
+
+### Bug Fixes
+
+* **adapters:** join image turn cleanup and redact RPC diagnostics ([aeef0cc](https://github.com/hybroai/a2a-adapter/commit/aeef0cc030c4052de9af5bb4d1826cd184b0d13e)), closes [#130](https://github.com/hybroai/a2a-adapter/issues/130)
+* address PR review feedback ([7689ced](https://github.com/hybroai/a2a-adapter/commit/7689ced867678ed2d623c9eb029a07e92a208471))
+* address PR review feedback ([f4db646](https://github.com/hybroai/a2a-adapter/commit/f4db6466b4e977d1170868606acee60ffae264ee))
+* **antigravity:** require a working directory for file input ([2be5991](https://github.com/hybroai/a2a-adapter/commit/2be599138e6bd38e27e7d6c8db54086c2cd45d54))
+* **base:** keep context-free CLI runs out of the session store ([6c5570f](https://github.com/hybroai/a2a-adapter/commit/6c5570f9ec5b489e071b8e4357f47b15390372fc))
+* claude Code can return partial text as success when the ([#120](https://github.com/hybroai/a2a-adapter/issues/120)) ([fbeae41](https://github.com/hybroai/a2a-adapter/commit/fbeae41893cecaf72df3213221369c84f1a637a3))
+* claude Code may replay a resumed streaming turn after ([#119](https://github.com/hybroai/a2a-adapter/issues/119)) ([b90d417](https://github.com/hybroai/a2a-adapter/commit/b90d417aa5d27d148190635106f0dc86a29b47ba))
+* **claude-code:** deduplicate [#127](https://github.com/hybroai/a2a-adapter/issues/127) helpers and share work-started predicate ([244bfdd](https://github.com/hybroai/a2a-adapter/commit/244bfdd0bc1d20eb26951df6b383ba5eed478bbd))
+* **claude-code:** do not retry stale session after work started ([4af8567](https://github.com/hybroai/a2a-adapter/commit/4af856783b93018554f93c2925d42ddec616350a))
+* cLI adapters reuse a saved session for Python calls ([#121](https://github.com/hybroai/a2a-adapter/issues/121)) ([224eb10](https://github.com/hybroai/a2a-adapter/commit/224eb10c34d0b8a0eec3cd2cb82d753ba03fb140))
+* **crewai:** detect unified and agent memory before copying a crew ([1825055](https://github.com/hybroai/a2a-adapter/commit/18250559e915386da2a3889f7c365179b07dbaf3))
+* **crewai:** preserve agent memory and refresh locked CrewAI dependencies ([8e40be4](https://github.com/hybroai/a2a-adapter/commit/8e40be440cf1340424ceff5b3b207040ad7b6775))
+* **crewai:** preserve agent memory and refresh locked CrewAI dependencies ([d570ba4](https://github.com/hybroai/a2a-adapter/commit/d570ba4366b4188e380ef42c0424e4e9109325f8)), closes [#123](https://github.com/hybroai/a2a-adapter/issues/123)
+* **executor:** fail messages with files the adapter cannot read ([257f76f](https://github.com/hybroai/a2a-adapter/commit/257f76fc7cfd22e02fd57e2e2e3d7fe8998d85fd))
+* **executor:** fail messages with files the adapter cannot read ([7f21c3d](https://github.com/hybroai/a2a-adapter/commit/7f21c3d622808d3717d89df84c756b69f1624a99)), closes [#145](https://github.com/hybroai/a2a-adapter/issues/145)
+* **n8n,pi:** stop a run when a cancel races its download or reply ([fd2c03e](https://github.com/hybroai/a2a-adapter/commit/fd2c03e447d241183a715e7f8d1a50dab9c92b47))
+* **n8n,pi:** stop a run when a cancel races its download or reply ([44537e1](https://github.com/hybroai/a2a-adapter/commit/44537e1a88a57459b3f755540ddfcbd39a1c6a8e))
+* **n8n:** stop a run when a cancel races the webhook POST connect ([80ef78c](https://github.com/hybroai/a2a-adapter/commit/80ef78cffa7a0923a923d08601a24156c0bb51fd))
+* **n8n:** stop a run when a cancel races the webhook POST connect ([7e2c917](https://github.com/hybroai/a2a-adapter/commit/7e2c917f767b28f4ded25ec2c8c21796521f44e4))
+* **n8n:** stop a run when its download absorbs the cancel ([1c759a8](https://github.com/hybroai/a2a-adapter/commit/1c759a8e5add4948bb2c83b3db42ac689a796f34))
+* **openclaw:** normalise media hosts with IDNA 2008 and reject single-label names ([10e36fb](https://github.com/hybroai/a2a-adapter/commit/10e36fbab73f84e82babb744bc37a0843b80e5d4)), closes [#131](https://github.com/hybroai/a2a-adapter/issues/131)
+* refresh optional framework and development dependencies ([#123](https://github.com/hybroai/a2a-adapter/issues/123)) ([4debe87](https://github.com/hybroai/a2a-adapter/commit/4debe8707eea3697890d635716b4c334aa887420))
+* **runtime:** keep a cancel that lands as a failed run is reaped ([99b5c88](https://github.com/hybroai/a2a-adapter/commit/99b5c88cd81f346332df9f1deef220962f256a56))
+* **runtime:** stop a CLI run when a cancel races its output ([c7e88c4](https://github.com/hybroai/a2a-adapter/commit/c7e88c44bacf6d95dcb18fa504c87f539fdea0a4))
+
+
+### Documentation
+
+* add community collaboration guidelines for coding agents ([d4054ff](https://github.com/hybroai/a2a-adapter/commit/d4054ff3e93724f8f0f33848677ede33876c37d8))
+
 ## [0.4.9](https://github.com/hybroai/a2a-adapter/compare/v0.4.8...v0.4.9) (2026-12-12)
 
 
