@@ -61,24 +61,29 @@ the workspace. The driver never deletes that history.
 | `send` | `TASK_STATE_COMPLETED` with a real reply (`[Empty response]` fails) | `SendMessage` "Reply with the single word ok." |
 | `stream` | artifact chunks with 1..5 exactly once, in order; exactly one terminal status, last, `COMPLETED` | `SendStreamingMessage` "Count from 1 to 5…" |
 | `session` | a second message in the same context recalls a code word | two `SendMessage`s, one context |
-| `cancel` | `TASK_STATE_CANCELED`, and no process from the run alive afterwards | agent runs `sleep <unique>`; `CancelTask` once it is seen |
+| `cancel` | `TASK_STATE_CANCELED`, and no process from the run alive afterwards | agent runs `./job.sh` (`sleep <unique>`); `CancelTask` once the `sleep` is seen |
 | `session-restart` | the context still recalls the code word after a server restart | stop, start again, ask |
-| `timeout` | `TASK_STATE_FAILED` "timed out" near the limit; nothing left alive | server `--timeout 30`, agent runs `sleep <unique>` |
+| `timeout` | `TASK_STATE_FAILED` "timed out" near the limit; nothing left alive | server `--timeout 30`, agent runs `./job.sh` (`sleep <unique>`) |
 | `error-flag` | `TASK_STATE_FAILED` with a message within 45 s, not a timeout | native `--verify-live-no-such-flag`, server `--timeout 60` |
 | `error-model` | `TASK_STATE_FAILED` with a message within 45 s, not a timeout | `--model verify-live-no-such-model`, server `--timeout 60` |
 | `shutdown` | stopping each server stops every process it started | process tree before and after |
 
+The driver writes `job.sh`, which only becomes a `sleep` of a unique duration,
+into the workspace. The agent is not asked for a bare `sleep`: omp 19.8.3 runs
+that inside its own process, and claude 2.1.336 can refuse it. OpenClaw gets
+the script's full path, because its shell may not start in `--cwd`.
+
 The leftover check looks for the actual `sleep` executable and unique
 duration across all process groups, including detached and reparented tools.
-A prompt in `agy --print=...` does not count. For one-shot CLIs (claude,
-codex, antigravity, openclaw) it also requires that no new child of the
-server survives the cancel or timeout.
+A process that only names the command in an argument does not count. For
+one-shot CLIs (claude, codex, antigravity, openclaw) it also requires that no
+new child of the server survives the cancel or timeout.
 
 ### Per adapter
 
 | Adapter | Differences and skips (from the adapter code) |
 |---|---|
-| `claude` | streams; driver adds `--allowedTools=Bash(sleep:*)` so `claude -p` may run the `sleep` (nothing else is allowed) |
+| `claude` | streams; driver adds `--allowedTools=Bash(./job.sh:*)` so `claude -p` may run that script (nothing else is allowed) |
 | `codex` | `streaming=false`: `stream` passes when the server rejects it with `-32004`; `cancel` uses `SendMessage` with `returnImmediately` |
 | `antigravity` | streams; uses `agy` with native `--model`; a separate conversation per context. Headless auto mode can run shell commands and edit files without asking. Restrictive modes may prevent the sleep probe. |
 | `pi` | streams; a single context per server, with `--session-id` and a private `--session-dir`. A cancel stops the RPC process and the next message starts it again; only the `sleep` marker is checked, not the process. |
@@ -127,8 +132,8 @@ SKIP  error-model      no confirmed model flag for openclaw; not guessed
   server logs are at the `logs` path printed on top.
 - **SKIP**: the adapter does not support the flow, or it was not selected.
 - A `cancel` FAIL saying the command was never seen means the agent did not
-  run `sleep` (refused, or lacks shell permission); the cancel itself was still
-  checked. A `timeout` PASS noting the sleep had not started means the limit
+  run `./job.sh` (refused, or lacks shell permission); the cancel itself was
+  still checked. A `timeout` PASS noting the sleep had not started means the limit
   hit before the tool call; rerun with a larger `--short-timeout` to cover the
   process kill.
 - Model wording (for example not answering exactly "ok") is noted, not failed.

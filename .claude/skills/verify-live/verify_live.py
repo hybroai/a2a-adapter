@@ -40,6 +40,9 @@ import httpx
 REPO_ROOT = Path(__file__).resolve().parents[3]
 V1_HEADERS = {"A2A-Version": "1.0"}
 CARD_PATH = "/.well-known/agent-card.json"
+# Cancel and timeout ask for a script in the workspace, not a bare `sleep`: omp
+# (19.8.3) runs that inside its own process, and claude (2.1.336) can refuse it.
+JOB = "./job.sh"
 CHECKS = ("card", "send", "stream", "cancel", "timeout", "error", "session")
 
 # Server settings this driver must control: an inherited auth token would make
@@ -66,7 +69,7 @@ class Profile:
     model_flag: str | None = None
     # a2a-adapter option that selects a model (dsh takes no native args).
     model_option: str | None = None
-    # Native args that let the agent run the `sleep` used by cancel and timeout.
+    # Native args that let the agent run JOB, used by cancel and timeout.
     tool_args: tuple[str, ...] = ()
     # Pi and omp bind the server to the first context_id they see.
     single_context: bool = False
@@ -77,12 +80,12 @@ class Profile:
 
 
 PROFILES: dict[str, Profile] = {
-    # claude -p denies tools that need approval; allow only `sleep`.
+    # claude -p denies tools that need approval; allow only JOB.
     "claude": Profile(
         "claude",
         streaming=True,
         model_flag="--model",
-        tool_args=("--allowedTools=Bash(sleep:*)",),
+        tool_args=(f"--allowedTools=Bash({JOB}:*)",),
     ),
     "codex": Profile("codex", streaming=False, model_flag="--model"),
     "antigravity": Profile("agy", streaming=True, model_flag="--model"),
@@ -224,8 +227,8 @@ def marker_procs(marker: str) -> list[Proc]:
     Group- and parent-independent on purpose: a tool process that moved into
     its own session, or was reparented to init, is still found.
     """
-    # agy carries the prompt (including "sleep <marker>") in --print=...
-    # Matching inside argv would cancel before the tool even started.
+    # The whole command must match: a process that only names the command in
+    # an argument (a prompt, `sh -c ...`) is not the sleep itself.
     pattern = re.compile(rf"(?:\S*/)?sleep\s+{re.escape(marker)}")
     return [p for p in ps_table() if pattern.fullmatch(p.command.strip())]
 
@@ -239,13 +242,6 @@ def kill_pids(pids: list[int]) -> None:
 def new_marker() -> str:
     """A unique ``sleep`` duration: it lives in the real sleep process's argv."""
     return f"{secrets.randbelow(300) + 600}.{secrets.randbelow(9000) + 1000}"
-
-
-def sleep_prompt(marker: str) -> str:
-    return (
-        "Use your shell tool to run exactly this command and wait for it to finish: "
-        f"sleep {marker}\nWhen it finishes, reply with the single word done."
-    )
 
 
 def port_is_free(port: int) -> bool:
@@ -292,9 +288,22 @@ class Run:
         return f"verify-live-{name}-{self.tag}"
 
     def marker(self) -> str:
+        """A new marker, with JOB rewritten to become that ``sleep``."""
         marker = new_marker()
+        script = self.workspace / JOB
+        script.write_text(f"#!/bin/sh\nexec sleep {marker}\n")
+        script.chmod(0o755)
         self.markers.append(marker)
         return marker
+
+    def job_prompt(self) -> str:
+        # OpenClaw has a workspace setting of its own, so its shell may not
+        # start in the server's --cwd.
+        job = self.workspace / JOB if self.adapter == "openclaw" else JOB
+        return (
+            f"Use your shell tool to run {job} in the foreground and wait for it to finish; "
+            "it takes a few minutes. Then reply with the single word done."
+        )
 
     def env(self) -> dict[str, str]:
         """Keep the adapter's state and dsh sessions out of the owner's home."""
@@ -767,7 +776,6 @@ async def check_stream(run: Run, server: Server) -> Result:
 
 async def check_cancel(run: Run, server: Server) -> Result:
     marker = run.marker()
-    prompt = sleep_prompt(marker)
     context = run.context("cancel")
     baseline = {p.pid for p in descendants(server.pid)}
     events: list[dict] = []
@@ -775,7 +783,9 @@ async def check_cancel(run: Run, server: Server) -> Result:
     task_id: str | None = None
     if run.profile.streaming:
         stream_task = asyncio.create_task(
-            server.stream(prompt, context, timeout=server.timeout + 60, on_event=events.append)
+            server.stream(
+                run.job_prompt(), context, timeout=server.timeout + 60, on_event=events.append
+            )
         )
         for _ in range(120):
             task_id = next((event_task_id(e) for e in events if event_task_id(e)), None)
@@ -783,7 +793,7 @@ async def check_cancel(run: Run, server: Server) -> Result:
                 break
             await asyncio.sleep(0.25)
     else:
-        reply = await server.send(prompt, context, timeout=60, return_immediately=True)
+        reply = await server.send(run.job_prompt(), context, timeout=60, return_immediately=True)
         task_id = (task_of(reply) or {}).get("id")
     if not task_id:
         if stream_task:
@@ -839,7 +849,7 @@ async def check_cancel(run: Run, server: Server) -> Result:
     if not started:
         return failed(
             "cancel",
-            f"agent runs `sleep {marker}` so the leftover check means something",
+            f"agent runs {JOB} (`sleep {marker}`) so the leftover check means something",
             f"command not seen within {run.args.tool_wait:.0f}s; task was canceled",
             "agent refused or lacks shell permission; see tool_args in the profile",
         )
@@ -853,7 +863,7 @@ async def check_timeout(run: Run) -> Result:
         baseline = {p.pid for p in descendants(server.pid)}
         started = time.monotonic()
         send = asyncio.create_task(
-            server.send(sleep_prompt(marker), run.context("timeout"), timeout=limit + 90)
+            server.send(run.job_prompt(), run.context("timeout"), timeout=limit + 90)
         )
         ran = await wait_for_marker(marker, limit + 90, send.done)
         reply = await send
