@@ -1561,15 +1561,13 @@ class TestOmpCancelThroughHandler:
                 assert _describe(payloads[-1])[:2] == ("status", CANCELED)
                 assert states.count(("status", CANCELED)) == 1
             assert len(fake.received("abort")) == 1
-            if settles:
-                assert kills == []
-                assert process_helpers.is_alive(first_pid)
-            else:
-                assert kills == [first_pid]
-                assert await process_helpers.wait_dead(first_pid)
+            abort_replies = [f for f in fake.sent("response") if f["command"] == "abort"]
+            assert len(abort_replies) == settles  # the kill waits for omp to settle
+            assert kills == [first_pid]
+            assert await process_helpers.wait_dead(first_pid)
             context_id = stored.context_id
             assert await adapter.invoke("again", context_id=context_id) == "ok"
-            assert (fake.pid == first_pid) is settles
+            assert fake.pid != first_pid
         finally:
             await process_helpers.cancel_and_wait(stream)
             await adapter.close()

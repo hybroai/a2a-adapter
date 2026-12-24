@@ -126,6 +126,10 @@ on which it closes its MCP servers and kills each command's own process group
 (a process that a command moved into another group survives); the search covers
 the SIGKILL, on Ctrl+C or when Pi does not exit in time. omp is always killed with
 SIGKILL while it is alive, since the search finds nothing once omp has exited.
+A cancel of a turn whose prompt was sent kills it too, after the turn's `abort`
+has settled (no `abort` if omp had already ended the turn), because an `abort`
+leaves omp's background jobs running. The next turn starts omp again on its
+newest session.
 A cancel that finds no running CLI queues a per-task marker; the executor
 calls `_release_task(task_id)` once the task's `execute()` and `cancel()`
 have both finished, so unconsumed markers do not pile up. Adapters that keep
@@ -457,7 +461,7 @@ Each adapter extends `BaseA2AAdapter` with framework-specific logic:
 | `HermesAdapter` | Gateway pattern: `SessionDB` + `AIAgent.run_conversation()` in a thread pool; requires Hermes on `PYTHONPATH`. A canceled run keeps its conversation's lock until its thread ends, so the next message waits, with no limit, for a tool call that has not returned | Yes (callback → queue) |
 | `OllamaAdapter` | Wraps `OllamaClient` HTTP client (`/api/chat`) | Yes (NDJSON streaming) |
 | `PiAdapter` | One persistent `pi --mode rpc` process and session | Yes (JSONL events) |
-| `OmpAdapter` | One persistent `omp --mode rpc` process and session; the stdout reader drives each turn's state, one abort per turn | Yes (JSONL events) |
+| `OmpAdapter` | One persistent `omp --mode rpc` process and session; the stdout reader drives each turn's state, one abort per turn, then a kill | Yes (JSONL events) |
 | `DeepSeekHarnessAdapter` | One `deepseek-harness-sdk` runtime (`dsh` over stdio JSON-RPC) on a single worker thread; one durable session per `context_id`; streams each assistant message | Yes |
 | `DeepSeekHarnessHeadlessAdapter` | `dsh --profile headless` subprocess, task on stdin; stateless by design, every turn is a fresh dsh session | No |
 | `CallableAdapter` | Direct function call | Optional |

@@ -381,7 +381,8 @@ async def test_a_queued_task_runs_only_after_the_aborted_one_settled(omp, kills)
     b_prompt = fake.index(is_received("prompt", message="second"))
     assert fake.index(is_sent("prompt_result", status="aborted")) < b_prompt
     assert fake.index(is_sent("response", command="abort")) < b_prompt
-    assert kills == []
+    assert kills == [fake.pids[0]]
+    assert len(fake.pids) == 2
 
 
 @posix_only
@@ -430,7 +431,7 @@ async def test_a_cancel_after_the_result_is_a_cancel(omp, kills):
     await adapter.cancel(context=_context("t1"))
     with pytest.raises(CancelledByAdapterError):
         await asyncio.wait_for(task, 10)
-    assert kills == []
+    assert kills == [fake.pid]
 
 
 @posix_only
@@ -448,12 +449,40 @@ async def test_a_cancel_after_the_result_is_a_cancel(omp, kills):
     ids=["aborted", "completed", "error"],
 )
 async def test_an_adapter_cancel_read_to_the_end_is_cancelled(omp, kills, after_abort):
-    _, adapter = omp({"prompts": {"*": WAIT_ABORT}, "on_abort": after_abort})
+    fake, adapter = omp({"prompts": {"*": WAIT_ABORT}, "on_abort": after_abort})
     _, task = await _first_then_rest(adapter, "go", "t1")
     await adapter.cancel(context=_context("t1"))
     with pytest.raises(CancelledByAdapterError):
         await asyncio.wait_for(task, 10)
-    assert kills == []
+    assert kills == [fake.pid]
+
+
+@posix_only
+async def test_a_cancel_stops_omps_jobs_and_the_next_task_relaunches(omp, kills, tmp_path):
+    fake, adapter = omp(
+        {
+            "prompts": {
+                "first": [
+                    {"reply": {}},
+                    {"spawn_detached": "child"},
+                    {"delta": "a"},
+                    {"until_abort": True},
+                ]
+            }
+        }
+    )
+    _, task = await _first_then_rest(adapter, "first", "t1")
+    first_pid, child = fake.pid, await fake.wait_child("child")
+    await adapter.cancel(context=_context("t1"))
+    with pytest.raises(CancelledByAdapterError):
+        await asyncio.wait_for(task, 10)
+    assert await wait_dead(child), "omp's detached job survived the cancel"
+    assert kills == [first_pid]
+    assert await _drain(adapter, "second", "t2") == ["ok"]
+    assert fake.pid != first_pid
+    dirs = [o["sessionDir"] for o in fake.received("open_session")]
+    assert dirs == [str(tmp_path / "sessions")] * 2
+    assert len(fake.received("abort")) == 1
 
 
 @posix_only
@@ -522,12 +551,9 @@ async def test_a_second_cancellation_during_aclose_still_reaps_omp(omp, kills):
 
 @posix_only
 async def test_a_second_task_runs_on_the_same_process(omp, kills):
-    fake, adapter = omp({"prompts": {"slow": WAIT_ABORT}})
-    _, task = await _first_then_rest(adapter, "slow", "t1")
+    fake, adapter = omp()
+    assert await _drain(adapter, "first", "t1") == ["ok"]
     pid = fake.pid
-    await adapter.cancel(context=_context("t1"))
-    with pytest.raises(CancelledByAdapterError):
-        await asyncio.wait_for(task, 10)
     assert await _drain(adapter, "next", "t2") == ["ok"]
     assert fake.pid == pid and is_alive(pid)
     assert kills == []

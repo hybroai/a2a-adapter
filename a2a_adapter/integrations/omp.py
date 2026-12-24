@@ -12,9 +12,12 @@ active turn (``_Turn``), whether or not anyone reads the turn's text; the
 generator returned by :meth:`OmpRpcProcess.prompt` only consumes that text.
 A turn ends in one place, ``_Turn.finish``. Each turn has at most one abort
 task, started by whichever comes first of a cancelled reader and
-:meth:`OmpRpcProcess.abort`; it writes the one ``abort``, checks that omp
-settled, and kills omp once the turn's grace deadline passes. Every kill on
-a turn path goes through ``_kill_once``.
+:meth:`OmpRpcProcess.abort`; it writes the one ``abort``, waits until omp
+settled (at most until the turn's grace deadline), then kills omp: an
+``abort`` stops only omp's foreground command, not its background jobs. The
+``abort`` still comes first, since omp records it in the session; without it
+the next turn can take the cancelled request up again. Every kill on a turn
+path goes through ``_kill_once``.
 """
 
 from __future__ import annotations
@@ -614,10 +617,11 @@ class OmpRpcProcess:
     ) -> AsyncGenerator[str, None]:
         """Run one prompt, yielding its text until omp ends the turn.
 
-        Closing or cancelling the generator before the end aborts the turn
-        and waits for that abort (bounded by ``cancel_grace_timeout``, plus up
-        to 5 seconds to reap omp if it is killed) before re-raising what came
-        in; the turn's own outcome is raised only to a reader that saw its end.
+        Closing or cancelling the generator before the end aborts the turn,
+        unless omp already ended it, and kills omp. That is waited for (bounded
+        by ``cancel_grace_timeout``, plus up to 5 seconds to reap omp) before
+        what came in is re-raised; the turn's own outcome is raised only to a
+        reader that saw its end.
         """
         if self._active is not None:
             raise OmpRpcError("omp already has an active turn")
@@ -727,25 +731,25 @@ class OmpRpcProcess:
     # ──── Abort ────
 
     async def abort(self) -> None:
-        """Abort the active turn and wait for it to end; never raises.
+        """Abort the active turn, then kill omp and wait for both; never raises.
 
-        omp is killed if it has not settled and answered the ``abort`` by the
-        turn's grace deadline. Cancelling the caller does not stop the abort.
+        The kill waits until omp has settled and answered the ``abort``, at
+        most until the turn's grace deadline. If omp had already ended the
+        turn, it is killed without an ``abort``: its jobs still run. A turn
+        whose prompt was never written kills nothing. Cancelling the caller
+        does not stop the abort.
         """
         turn = self._active
         if turn is None:
             return
         record = self._begin_abort(turn)
-        if record is None or record.task is None:
-            return
-        await asyncio.wait({record.task})
+        if record.task is not None:
+            await asyncio.wait({record.task})
 
-    def _begin_abort(self, turn: _Turn) -> _Abort | None:
-        """The turn's abort, started now unless it exists; None for a finished turn."""
+    def _begin_abort(self, turn: _Turn) -> _Abort:
+        """The turn's abort, started now unless it exists."""
         if turn.abort is not None:
             return turn.abort
-        if turn.done:
-            return None
         loop = asyncio.get_running_loop()
         record = _Abort(loop.time() + self.cancel_grace_timeout)
         turn.abort = record
@@ -791,22 +795,23 @@ class OmpRpcProcess:
         if turn.state is _State.NEW:
             turn.finish(OmpTurnAbortedError("omp turn was aborted before its prompt was sent"))
             return
-        if turn.done:
-            return
 
-        written = await self._write_abort(turn, record)
-        if written is None:
-            return
-        if written:
+        failed: str | None = None
+        written = None if turn.done else await self._write_abort(turn, record)
+        if written is False:
+            failed = "the abort could not be sent"
+        elif written:
             while True:
                 record.wake.clear()
                 if self._failure is not None:
                     return  # omp lost, killed or closing: the turn is finished
                 checking = record.check is not None and not record.check.done()
                 if turn.done and record.acked and not checking and not record.check_unanswered:
-                    return
+                    break
                 now = loop.time()
                 if now >= record.deadline:
+                    waited = f"within {self.cancel_grace_timeout} seconds of an abort"
+                    failed = f"it did not {'answer' if turn.done else 'settle'} {waited}"
                     break
                 if (
                     record.acked
@@ -823,15 +828,10 @@ class OmpRpcProcess:
 
         if self._failure is not None:
             return
-        if not written:
-            reason = "the abort could not be sent"
-        elif not turn.done:
-            reason = f"it did not settle within {self.cancel_grace_timeout} seconds of an abort"
-        else:
-            # omp runs commands one at a time: the next prompt would wait
-            # behind the unanswered command.
-            reason = f"it did not answer within {self.cancel_grace_timeout} seconds of an abort"
-        logger.warning("Killing omp: %s", reason)
+        # Also when all went well, or the turn had ended before the abort was
+        # written: the jobs omp started still run, and omp does not report them.
+        reason = failed or "its turn was canceled"
+        logger.log(logging.WARNING if failed else logging.DEBUG, "Killing omp: %s", reason)
         process = self._process
         self._abandon_turn(turn, reason)
         if process is not None and process.returncode is None:
@@ -1236,7 +1236,7 @@ class OmpAdapter(BaseA2AAdapter):
 
     The first request starts ``omp --mode rpc`` lazily and opens the newest
     session in ``session_dir`` (one per working directory by default); later
-    requests reuse the process and session, one turn at a time.
+    requests reuse the process (until a cancel) and session, one turn at a time.
 
     Things to know before serving it:
 
@@ -1258,11 +1258,13 @@ class OmpAdapter(BaseA2AAdapter):
     - A failed turn raises ``OmpTurnError``: the client gets a generic error
       and its text (from omp and the provider) goes to the server log. At
       omp's cost cap the client gets the fixed ``OmpCostCapError`` message.
-    - A cancel sends one ``abort``. omp is killed (SIGKILL, with the
-      background jobs it started) if it has not settled and answered within
-      ``cancel_grace_timeout`` (an abort that cannot be written in that time
-      counts), and at once if writing the abort fails or on a second
-      cancellation; a turn timeout and close always kill it.
+    - A cancel sends one ``abort``, waits until omp has settled, then kills
+      omp (SIGKILL) with every job it still runs, also one that an earlier
+      turn left. The next request starts omp again on the newest session, so
+      cancelling a command such as ``/resume <old>`` can lead back to the
+      newer one. The kill comes without waiting longer after
+      ``cancel_grace_timeout``, if the abort cannot be written, or on a second
+      cancellation; a turn timeout and close kill omp without an abort.
       Processes omp's daemon supervises are not killed; jobs are orphaned if
       omp exits on its own.
     - ``cli_args`` come before the adapter's own flags and must not repeat

@@ -417,7 +417,7 @@ async def cancel_mid_stream(
     events: list = []
     streaming = asyncio.create_task(stream(client, text, events, **ids))
     try:
-        # A one-shot CLI must die on cancel; persistent omp must survive it.
+        # Without a tag the caller checks its own fake's processes.
         pids = await ws.pids(tag) if tag else []
         deadline = time.monotonic() + 5
         while not any("artifactUpdate" in e for _, e in events):

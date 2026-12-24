@@ -53,13 +53,15 @@ serve_agent(adapter, port=9015)
 - When an omp turn fails, the client gets a generic error. At omp's cost
   cap, that message is the fixed "cost cap" text. omp's message, which
   can hold provider URLs, goes to the server log.
-- A cancel sends one `abort`. omp is killed, with the background jobs it
-  started:
-  - if it has not settled and answered within the cancel grace period
-    (10 seconds, `cancel_grace_timeout` in Python; an abort that cannot
-    be written in that time counts)
-  - at once if writing the abort fails or a second cancel arrives
-  - always on a turn timeout or shutdown
+- A cancel aborts the turn, then stops omp with every job it still runs,
+  also one that an earlier turn left running. The next message starts omp
+  again on the same session.
+  - omp gets the cancel grace period (10 seconds, `cancel_grace_timeout`
+    in Python) to end the turn. It is killed without waiting longer after
+    that, when the abort cannot be written, or on a second cancel.
+  - The restart opens the newest session, so a cancel of a slash command
+    such as `/resume <old>` can lead back to the newer one.
+  - A turn timeout or shutdown kills omp the same way, without an abort.
 - Processes run by omp's daemon (`omp ps`) are not stopped. Jobs are
   left running if omp exits on its own.
 - `--model` wins over the model a resumed session recorded. Give it as

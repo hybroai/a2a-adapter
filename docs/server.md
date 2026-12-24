@@ -172,5 +172,3 @@ Agents run detached from the server's terminal, so a tool that prompts on
 A process can keep running if the command that started it has already exited
 (for example `npm run dev &`). With Pi, so can one that a command moved into
 another process group, except on Ctrl+C.
-
-omp cancel is different: see [adapters/omp.md](adapters/omp.md).

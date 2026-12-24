@@ -31,7 +31,7 @@ from a2a_adapter.integrations.omp import (
     OmpTurnError,
     OmpTurnTimeoutError,
 )
-from tests.omp_fake import FakeOmp, is_received, is_sent
+from tests.omp_fake import FakeOmp, is_sent
 from tests.process_helpers import is_alive, wait_dead
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="the fake omp needs POSIX")
@@ -125,6 +125,13 @@ async def reading_task(rpc, message="go"):
 async def expect_cancelled(task, timeout=10):
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout)
+
+
+async def turn_done(rpc):
+    """Wait until omp ended the active turn, whether or not anyone read it."""
+    async with asyncio.timeout(5):
+        while not rpc._active.done:
+            await asyncio.sleep(0.01)
 
 
 def abort_count(fake) -> int:
@@ -602,6 +609,112 @@ async def test_an_abort_grace_kill_sweeps_detached_tools(make, kills):
     assert abort_count(fake) == 1
 
 
+@pytest.mark.parametrize("how", ["abort", "cancel", "aclose"])
+async def test_a_cancel_kills_the_jobs_an_abort_leaves_running(make, kills, how):
+    """omp's abort stops only the foreground command: the kill comes after it."""
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"spawn_detached": "child"},
+                    {"delta": "a"},
+                    {"until_abort": True},
+                ]
+            }
+        },
+    )
+    stream, _ = await first_chunk(rpc)
+    child = await fake.wait_child("child")
+    if how == "abort":
+        await asyncio.wait_for(rpc.abort(), 10)
+        with pytest.raises(OmpTurnAbortedError):
+            await collect(stream)
+    elif how == "cancel":
+        task = asyncio.create_task(stream.__anext__())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await expect_cancelled(task)
+    else:
+        await asyncio.wait_for(stream.aclose(), 10)
+    assert await wait_dead(child), "omp's detached job survived the cancel"
+    assert await wait_dead(fake.pid)
+    assert kills == [fake.pid]
+    assert abort_count(fake) == 1
+    assert fake.index(is_sent("response", command="abort")) >= 0  # it settled first
+    assert not fake.sigtermed
+
+
+@pytest.mark.parametrize("how", ["abort", "aclose"])
+async def test_a_cancel_of_an_ended_turn_not_read_to_its_end_kills(make, kills, how):
+    """A slow client: omp ended the turn, so there is nothing to abort, but its job runs on."""
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"spawn_detached": "child"},
+                    {"delta": "a"},
+                    {"delta": "b"},
+                    {"result": {"status": "completed"}},
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    stream, chunk = await first_chunk(rpc)
+    assert chunk == "a"
+    child = await fake.wait_child("child")
+    await turn_done(rpc)
+    await asyncio.wait_for(rpc.abort() if how == "abort" else stream.aclose(), 10)
+    assert rpc._process.returncode is not None  # reaped
+    assert await wait_dead(child), "the ended turn's job survived the cancel"
+    assert await wait_dead(fake.pid)
+    assert kills == [fake.pid]
+    assert abort_count(fake) == 0
+
+
+@pytest.mark.parametrize("ends", ["before the abort task runs", "before the abort is written"])
+async def test_a_turn_that_ends_before_its_abort_is_written_is_still_killed(make, kills, ends):
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {
+                "*": [
+                    {"reply": {}},
+                    {"spawn_detached": "child"},
+                    {"delta": "a"},
+                    {"wait": {"type": "get_state"}},
+                    {"result": {"status": "completed"}},
+                    {"settled": True},
+                ]
+            }
+        },
+    )
+    stream, _ = await first_chunk(rpc)
+    child = await fake.wait_child("child")
+    if ends == "before the abort task runs":
+        rpc._begin_abort(rpc._active)
+        rpc._active.finish(None)
+        await asyncio.wait_for(rpc.abort(), 10)
+    else:
+        await rpc._write_lock.acquire()
+        aborting = asyncio.create_task(rpc.abort())
+        await asyncio.sleep(0.05)  # the abort now waits for the lock
+        rpc._process.stdin.write(b'{"type":"get_state"}\n')  # lets the fake end the turn
+        await turn_done(rpc)
+        rpc._write_lock.release()
+        await asyncio.wait_for(aborting, 10)
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(stream)
+    assert await wait_dead(child), "the ended turn's job survived the cancel"
+    assert await wait_dead(fake.pid)
+    assert kills == [fake.pid]
+    assert abort_count(fake) == 0
+
+
 # ──── Loss detection ────
 
 
@@ -684,7 +797,7 @@ async def test_process_exit_before_or_after_admission(make, exit_after_reply, ac
 # ──── A turn does not need its reader ────
 
 
-async def test_aclose_after_the_first_delta_aborts_without_a_kill(make, kills):
+async def test_aclose_after_the_first_delta_aborts_then_kills(make, kills):
     fake, rpc = await started(make, {"prompts": {"slow": WAIT_ABORT}})
     pid = fake.pid
     stream, chunk = await first_chunk(rpc, "slow")
@@ -692,14 +805,12 @@ async def test_aclose_after_the_first_delta_aborts_without_a_kill(make, kills):
     began = time.monotonic()
     assert await asyncio.wait_for(stream.aclose(), 10) is None
     assert time.monotonic() - began < 2
-    assert kills == []
-    assert is_alive(pid)
+    assert kills == [pid]
+    assert await wait_dead(pid)
     assert abort_count(fake) == 1
-    assert await collect(rpc.prompt("next")) == ["ok"]
-    assert fake.pid == pid
 
 
-async def test_a_cancelled_reader_aborts_without_a_kill(make, kills):
+async def test_a_cancelled_reader_aborts_then_kills(make, kills):
     fake, rpc = await started(make, {"prompts": {"slow": WAIT_ABORT}})
     pid = fake.pid
     stream, _ = await first_chunk(rpc, "slow")
@@ -707,10 +818,9 @@ async def test_a_cancelled_reader_aborts_without_a_kill(make, kills):
     await asyncio.sleep(0.05)
     task.cancel()
     await expect_cancelled(task)
-    assert kills == []
-    assert is_alive(pid)
+    assert kills == [pid]
+    assert await wait_dead(pid)
     assert abort_count(fake) == 1
-    assert await collect(rpc.prompt("next")) == ["ok"]
 
 
 async def test_a_turn_completes_while_its_consumer_is_not_reading(make, kills):
@@ -777,7 +887,7 @@ async def test_producer_first_then_abort_share_one_abort(make, kills):
     await asyncio.wait_for(rpc.abort(), 10)
     await expect_cancelled(task)
     assert abort_count(fake) == 1
-    assert kills == []
+    assert kills == [fake.pid]
 
 
 @pytest.mark.parametrize("how", ["cancel", "aclose"])
@@ -806,7 +916,7 @@ async def test_abort_first_then_the_reader_goes_share_one_abort(make, kills, how
         assert await asyncio.wait_for(stream.aclose(), 10) is None
     assert await asyncio.wait_for(aborting, 10) is None
     assert abort_count(fake) == 1
-    assert kills == []
+    assert kills == [fake.pid]
 
 
 async def test_a_second_caller_shares_the_first_callers_deadline(make, kills):
@@ -951,7 +1061,7 @@ async def test_a_cancelled_abort_caller_leaves_the_abort_running(make, kills):
     await expect_cancelled(caller)
     with pytest.raises(OmpTurnAbortedError):
         await asyncio.wait_for(task, 10)
-    assert kills == []
+    assert kills == [fake.pid]
     assert abort_count(fake) == 1
 
 
@@ -1028,7 +1138,7 @@ async def test_the_settle_check_runs_as_soon_as_the_abort_and_result_are_in(make
     assert time.monotonic() - began < 2
     with pytest.raises(OmpTurnAbortedError):
         await collect(stream)
-    assert kills == []
+    assert kills == [fake.pid]
     assert abort_count(fake) == 1
     assert len(fake.received("get_state")) == 2  # startup, then the settle check
 
@@ -1045,7 +1155,7 @@ async def test_the_settle_check_asks_again_until_settled(make, kills):
     stream, _ = await first_chunk(rpc)
     await asyncio.wait_for(rpc.abort(), 10)
     assert len(fake.received("get_state")) == 1 + 3
-    assert kills == []
+    assert kills == [fake.pid]
     assert abort_count(fake) == 1
     with pytest.raises(OmpTurnAbortedError):
         await collect(stream)
@@ -1143,22 +1253,15 @@ async def test_an_outstanding_settle_check_is_waited_for(make, kills):
     await asyncio.wait_for(rpc.abort(), 10)
     with pytest.raises(OmpTurnAbortedError):
         await collect(stream)
-    assert kills == []
-    assert await collect(rpc.prompt("next")) == ["ok"]
-    log = fake.log()
-    late_answer = max(
-        i
-        for i, e in enumerate(log)
-        if e["dir"] == "out" and e["frame"].get("command") == "get_state"
-    )
-    next_prompt = max(i for i, e in enumerate(log) if is_received("prompt")(e))
-    assert late_answer < next_prompt
+    assert kills == [fake.pid]
+    answers = [f for f in fake.sent("response") if f["command"] == "get_state"]
+    assert len(answers) == 2  # startup's, and the late one before the kill
 
 
 # ──── The abort's acknowledgement ────
 
 
-async def test_a_late_abort_reply_is_waited_for_before_the_next_prompt(make, kills):
+async def test_a_late_abort_reply_is_waited_for_before_the_kill(make, kills):
     fake, rpc = await started(
         make,
         {
@@ -1176,11 +1279,8 @@ async def test_a_late_abort_reply_is_waited_for_before_the_next_prompt(make, kil
     await asyncio.wait_for(rpc.abort(), 10)
     with pytest.raises(OmpTurnAbortedError):
         await asyncio.wait_for(task, 10)
-    assert await collect(rpc.prompt("next")) == ["ok"]
-    abort_reply = fake.index(is_sent("response", command="abort"))
-    next_prompt = fake.index(is_received("prompt", message="next"))
-    assert 0 <= abort_reply < next_prompt
-    assert kills == []
+    assert fake.index(is_sent("response", command="abort")) >= 0
+    assert kills == [fake.pid]
 
 
 async def test_a_cancel_in_the_final_wait_is_a_first_cancel(make, kills):
@@ -1203,7 +1303,7 @@ async def test_a_cancel_in_the_final_wait_is_a_first_cancel(make, kills):
     task.cancel()
     await expect_cancelled(task)
     await asyncio.wait_for(aborting, 10)
-    assert kills == []
+    assert kills == [fake.pid]
     assert abort_count(fake) == 1
 
 
@@ -1504,7 +1604,7 @@ async def test_a_timeout_after_the_result_kills_omp(make, kills):
     assert kills == [fake.pid]
 
 
-async def test_an_abort_after_the_result_asks_get_state_without_a_kill(make, kills):
+async def test_an_abort_after_the_result_asks_get_state_before_the_kill(make, kills):
     fake, rpc = await started(
         make,
         {
@@ -1526,7 +1626,7 @@ async def test_an_abort_after_the_result_asks_get_state_without_a_kill(make, kil
     began = time.monotonic()
     await asyncio.wait_for(rpc.abort(), 10)
     assert time.monotonic() - began < 2
-    assert kills == []
+    assert kills == [fake.pid]
     with pytest.raises(OmpTurnAbortedError):
         await collect(stream)
 
@@ -1554,7 +1654,7 @@ async def test_an_exit_after_the_result_is_lost_after_acceptance(make):
 
 
 async def test_abort_before_admission(make, kills):
-    _, rpc = await started(
+    fake, rpc = await started(
         make,
         {
             "prompts": {"*": [{"until_abort": True}]},
@@ -1571,7 +1671,7 @@ async def test_abort_before_admission(make, kills):
     await asyncio.wait_for(rpc.abort(), 10)
     with pytest.raises(OmpTurnAbortedError):
         await asyncio.wait_for(task, 10)
-    assert kills == []
+    assert kills == [fake.pid]
 
 
 async def test_turn_and_grace_deadlines_together_kill_once(make, kills):
@@ -1588,7 +1688,7 @@ async def test_turn_and_grace_deadlines_together_kill_once(make, kills):
     assert kills == [fake.pid]
 
 
-async def test_an_abort_during_a_local_command_does_not_kill(make, kills):
+async def test_an_abort_during_a_local_command_kills(make, kills):
     fake, rpc = await started(
         make,
         {
@@ -1607,8 +1707,8 @@ async def test_an_abort_during_a_local_command_does_not_kill(make, kills):
     await asyncio.wait_for(rpc.abort(), 10)
     with pytest.raises(OmpTurnAbortedError):
         await asyncio.wait_for(task, 10)
-    assert kills == []
-    assert rpc.is_running
+    assert kills == [fake.pid]
+    assert not rpc.is_running
 
 
 # ──── Slash commands ────

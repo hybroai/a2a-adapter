@@ -165,7 +165,7 @@ async def scenario_codex(ws: Workspace) -> None:
 
 
 async def scenario_omp(ws: Workspace) -> None:
-    """One persistent RPC process across turns; only a crash should replace it."""
+    """One persistent RPC process across turns; only a cancel or a crash replaces it."""
     fake = FakeOmp(ws.root)
     executable = rpc_executable(ws, fake)
     fake.scenario = {
@@ -173,6 +173,7 @@ async def scenario_omp(ws: Workspace) -> None:
             # The executor holds the newest chunk back to mark the last one.
             "slow": [
                 {"reply": {}},
+                {"spawn_detached": "child"},
                 {"delta": "partial"},
                 {"delta": "pending"},
                 {"until_abort": True},
@@ -180,6 +181,7 @@ async def scenario_omp(ws: Workspace) -> None:
             "crash": [{"reply": {}}, {"exit": 1}],
         }
     }
+    ws.track_pids(fake.dir / "child")
     context = uuid.uuid4().hex
 
     args = cli_args("omp", ws, executable=executable)
@@ -190,11 +192,15 @@ async def scenario_omp(ws: Workspace) -> None:
             await expect_reply(client, "second", "ok", context_id=context)
             expect(len(fake.pids) == 1, f"expected one omp process, got {fake.pids}")
 
-        async with check("omp: cancel mid-stream, then complete a clean turn on the same process"):
+        async with check(
+            "omp: cancel mid-stream kills omp and its tool; the next turn restarts it"
+        ):
             await cancel_mid_stream(ws, client, "slow", context_id=context)
+            alive = await ws.wait_dead([fake.pid, await fake.wait_child("child")])
+            expect(not alive, f"processes still alive after cancel: {alive}")
             await expect_reply(client, "after cancel", "ok", context_id=context)
             expect(len(fake.received("abort")) == 1, "expected exactly one abort")
-            expect(len(fake.pids) == 1, f"cancel replaced omp: {fake.pids}")
+            expect(len(fake.pids) == 2, f"expected one restart, got {fake.pids}")
 
         async with check("omp: crash fails the turn without replay; the next turn restarts omp"):
             failed = await send(client, "crash", context_id=context)
@@ -202,7 +208,7 @@ async def scenario_omp(ws: Workspace) -> None:
             await expect_reply(client, "after crash", "ok", context_id=context)
             prompts = [frame["message"] for frame in fake.received("prompt")]
             expect(prompts.count("crash") == 1, f"unexpected crash attempts: {prompts}")
-            expect(len(fake.pids) == 2, f"expected one restart, got {fake.pids}")
+            expect(len(fake.pids) == 3, f"expected a second restart, got {fake.pids}")
 
         async with check("omp: shutdown stops the idle RPC process"):
             expect(is_alive(fake.pid), "omp exited before server shutdown")
