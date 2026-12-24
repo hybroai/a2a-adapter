@@ -161,8 +161,8 @@ The CLI's failed row always shows the error. The traceback needs
 
 On POSIX, cancel, timeout, and shutdown stop the agent and everything it
 started (shells, MCP servers, tool processes). Finding tool processes that
-an agent runs outside its own process group needs `ps`: slim Linux images
-may lack it (Debian package `procps`). Ctrl+C or closing the
+an agent runs outside its own process group needs `ps` from procps: slim Linux
+images may lack it (Debian package `procps`). Ctrl+C or closing the
 terminal stops running agents immediately. SIGTERM lets in-flight
 requests finish (uvicorn's graceful timeout), then stops them.
 
@@ -170,5 +170,5 @@ Agents run detached from the server's terminal, so a tool that prompts on
 `/dev/tty` (an SSH passphrase, a GPG pinentry) fails instead of prompting.
 
 A process can keep running if the command that started it has already exited
-(for example `npm run dev &`). With Pi, so can one that a command moved into
-another process group, except on Ctrl+C.
+(for example `npm run dev &`). omp also stops a job that its own shell started
+with `&`.

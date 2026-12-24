@@ -40,22 +40,19 @@ def _fake_pi(ws: Workspace) -> FakeOmp:
     # The JSONL commands and deltas are shared. Pi has no unsolicited ready frame
     # and ends turns with agent_settled rather than omp's prompt_result.
     settled = {"frame": {"type": "agent_settled"}}
-    aborted = {
-        "type": "message_update",
-        "assistantMessageEvent": {"type": "error", "reason": "aborted"},
-    }
     return FakeOmp(
         ws.root / "pi",
         {
             "startup": {"no_ready": True},
             "prompts": {
                 "*": [{"reply": {}}, {"delta": "all "}, {"delta": "clear"}, settled],
-                # Two deltas so the executor can release the first before the abort.
+                # Two deltas so the executor can release the first before the cancel.
                 "slow": [
                     {"reply": {}},
+                    {"spawn_moved": "moved"},
                     {"delta": "partial"},
                     {"delta": "pending"},
-                    {"until_abort": True},
+                    {"hang": True},
                 ],
                 "crash": [{"reply": {}}, {"exit": 3}],
                 # Never quiet for a full timeout, but the whole turn must time out.
@@ -63,7 +60,6 @@ def _fake_pi(ws: Workspace) -> FakeOmp:
                 # Pi 1.10.0 runs each tool command outside its own process group.
                 "tool": [{"reply": {}}, {"spawn_detached": "tool"}, {"hang": True}],
             },
-            "on_abort": [{"abort_reply": {}}, {"frame": aborted}, settled],
         },
     )
 
@@ -95,13 +91,15 @@ async def scenario_pi(ws: Workspace) -> None:
             expect(commands == ["get_state", "prompt", "prompt"], f"RPC commands: {commands}")
             expect(len(fake.pids) == 1, f"expected one Pi process: {fake.pids}")
 
-        async with check("pi: cancel aborts the turn; the same session answers cleanly"):
+        async with check("pi: cancel stops Pi and all its processes; the same session goes on"):
+            ws.track_pids(fake.dir / "moved")
+            ws.track_pids(fake.dir / "moved-command")
             pid = fake.pid
             await cancel_mid_stream(ws, client, "slow", context_id=context)
-            # The SDK interrupts the caller as well as calling adapter.cancel().
-            # Pi retires the interrupted process to discard session-scoped events.
-            expect(not await ws.wait_dead([pid]), f"Pi {pid} survived interruption")
-            expect(bool(fake.received("abort")), "Pi never received an abort")
+            # Pi kills its command on SIGTERM, but not a child that left the command's group.
+            pids = [pid, fake.child_pid("moved-command"), fake.child_pid("moved")]
+            alive = await ws.wait_dead(pids)
+            expect(not alive, f"processes of Pi survived the cancel: {alive} of {pids}")
             await expect_reply(client, "after cancel", "all clear", context_id=context)
             argv = fake.argv
             expect(argv[argv.index("--session-id") + 1] == "fake-session", f"lost session: {argv}")

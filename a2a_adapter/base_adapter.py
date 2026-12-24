@@ -25,7 +25,7 @@ import tempfile
 import weakref
 from abc import ABC, abstractmethod
 from asyncio.subprocess import DEVNULL, PIPE, Process, create_subprocess_exec
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, TypeVar
 
@@ -249,6 +249,65 @@ def _descendants(root: int, table: _ProcessTable | None = None) -> list[tuple[in
     return found
 
 
+def _identities(processes: Iterable[tuple[int, int]]) -> set[str]:
+    """``"pid pgid start-time"`` of each ``(pid, pgid)`` that runs in that group now.
+
+    The start time tells a process from a later one with the same PID.
+    Empty when ``ps`` is missing or fails (logged like :func:`_process_table`).
+    """
+    groups = {str(pid): str(pgid) for pid, pgid in processes}
+    if not groups:
+        return set()
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "pid=,pgid=,lstart=", "-p", ",".join(groups)],
+            capture_output=True,
+            text=True,
+            timeout=_PS_TIMEOUT,
+            check=False,
+            start_new_session=True,  # as in _process_table
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        _log_ps_failure(error)
+        return set()
+    # Not the exit status: it is 1 when none of the processes exists any more.
+    if result.stderr.strip():
+        _log_ps_failure(result.stderr.strip())
+    lines = [line.split() for line in result.stdout.splitlines()]
+    return {" ".join(f) for f in lines if len(f) > 2 and groups.get(f[0]) == f[1]}
+
+
+def _signal_detached(pid: int, pgid: int, sig: int) -> None:
+    """Signal the whole group if ``pid`` leads it, else ``pid`` alone."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        if pgid == pid:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+
+
+def _kill_survivors(before: set[str]) -> None:
+    """SIGKILL what still runs of ``before``, a result of :func:`_identities`.
+
+    With their descendants, which they may have started since. For a CLI that
+    gets to stop its own tools first: once it has exited, they can't be found
+    by their parent any more. The risk that :func:`_kill_detached_descendants`
+    accepts remains: a PID reused in the few milliseconds between two ``ps``
+    runs or between ``ps`` and the kill.
+    """
+
+    def pairs(entries: set[str]) -> set[tuple[int, int]]:
+        return {(int(pid), int(pgid)) for pid, pgid, *_ in map(str.split, entries)}
+
+    left = pairs(before & _identities(pairs(before)))
+    if left:
+        table = _process_table()
+        for pid, _ in list(left):
+            left.update(_descendants(pid, table))
+    for pid, pgid in left:
+        _signal_detached(pid, pgid, _SIGKILL)
+
+
 def _sweeps(proc: Process, sig: int) -> bool:
     return sig == _SIGKILL and proc in _SWEEP_DESCENDANTS and proc.returncode is None
 
@@ -273,15 +332,8 @@ def _kill_detached_descendants(proc: Process, sig: int, table: _ProcessTable | N
     kill; that risk is accepted.
     """
     for pid, pgid in _descendants(proc.pid, table):
-        if pgid == proc.pid:
-            continue
-        try:
-            if pgid == pid:
-                os.killpg(pid, sig)
-            else:
-                os.kill(pid, sig)
-        except (ProcessLookupError, PermissionError):
-            pass
+        if pgid != proc.pid:
+            _signal_detached(pid, pgid, sig)
 
 
 def _kill_process_tree(

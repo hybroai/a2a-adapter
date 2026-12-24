@@ -489,7 +489,7 @@ async def test_pi_rejected_image_prompt_discards_pre_ack_events(tmp_path):
 
 
 @pytest.mark.parametrize("disconnect", [True, False])
-async def test_pi_abort_grace_bounds_blocked_image_writer(tmp_path, disconnect):
+async def test_pi_cancel_ends_a_blocked_image_writer(tmp_path, disconnect):
     first, rpc, _ = _factory(tmp_path)
     second, fresh, _ = _factory(tmp_path)
     adapter = _adapter(tmp_path, rpc)
@@ -504,7 +504,7 @@ async def test_pi_abort_grace_bounds_blocked_image_writer(tmp_path, disconnect):
         original_write(data)
 
     async def drain():
-        if current and current[0] in ("prompt", "abort"):
+        if current and current[0] == "prompt":
             blocked.set()
             await first._exit.wait()
             raise BrokenPipeError

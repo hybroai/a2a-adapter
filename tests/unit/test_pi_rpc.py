@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import time
 from collections.abc import Callable
 from unittest.mock import patch
 
@@ -13,7 +12,6 @@ from a2a_adapter.integrations.pi import (
     PiProcessLostError,
     PiRpcError,
     PiRpcProcess,
-    PiTurnAbortedError,
 )
 
 
@@ -180,61 +178,21 @@ async def test_process_loss_after_prompt_acceptance_is_not_retryable(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_abort_uses_rpc_and_waits_for_settled(tmp_path):
-    process: FakeProcess
-
-    def on_command(command: dict) -> None:
-        if command["type"] == "get_state":
-            process.stdout.feed_json(
-                {
-                    "id": command["id"],
-                    "type": "response",
-                    "command": "get_state",
-                    "success": True,
-                    "data": {"sessionId": "session-1"},
-                }
-            )
-        elif command["type"] == "prompt":
-            process.stdout.feed_json(
-                {
-                    "id": command["id"],
-                    "type": "response",
-                    "command": "prompt",
-                    "success": True,
-                }
-            )
-        elif command["type"] == "abort":
-            process.stdout.feed_json(
-                {
-                    "id": command["id"],
-                    "type": "response",
-                    "command": "abort",
-                    "success": True,
-                }
-            )
-            process.stdout.feed_json(
-                {
-                    "type": "message_update",
-                    "assistantMessageEvent": {"type": "error", "reason": "aborted"},
-                }
-            )
-            process.stdout.feed_json({"type": "agent_settled"})
-
-    process = FakeProcess(on_command)
+async def test_abort_ends_pi_and_the_turn(tmp_path):
+    process, received, _ = _held_reply_process("prompt")
     rpc = _rpc(tmp_path)
 
-    with patch(
-        "a2a_adapter.integrations.pi.create_subprocess_exec",
-        return_value=process,
-    ):
+    with patch("a2a_adapter.integrations.pi.create_subprocess_exec", return_value=process):
         await rpc.start()
         turn = asyncio.create_task(_collect(rpc.prompt("work")))
         await asyncio.sleep(0)
         await rpc.abort()
-        with pytest.raises(PiTurnAbortedError, match="aborted"):
-            await turn
+        assert process.returncode == -15
+        with pytest.raises(PiRpcError):
+            await asyncio.wait_for(turn, 1)
 
-    await rpc.close()
+    # On an abort Pi would kill its commands before anyone listed what they started.
+    assert received == ["get_state", "prompt"]
 
 
 @pytest.mark.asyncio
@@ -458,6 +416,7 @@ _posix_only = pytest.mark.skipif(_os.name != "posix", reason="process groups are
 # file argv[2], then either sleeps or exits.
 _PI_TREE_SCRIPT = r"""
 import os, signal, subprocess, sys, time
+from types import SimpleNamespace
 null = subprocess.DEVNULL
 if sys.argv[3] == "detached-exit":
     grandchild = subprocess.Popen(["sleep", "30"], stdin=null, stdout=null, stderr=null)
@@ -477,6 +436,30 @@ elif sys.argv[3] == "term-mcp":
         [sys.executable, "-c", server, sys.argv[1] + ".flushed"],
         stdin=subprocess.PIPE, stdout=null, stderr=null, start_new_session=True,
     )
+elif sys.argv[3].startswith("moved"):
+    # A command in a session of its own, whose child moved to another group. With
+    # "moved-hang", that child starts one more group shortly after the SIGTERM.
+    late = 'while [ ! -e "$0.term" ]; do sleep 0.02; done; exec "$1" -c "$2" "$0.late"'
+    late_code = (
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen(['sleep', '30'], process_group=0)\n"
+        "open(sys.argv[1], 'w').write(str(child.pid))\n"
+        "time.sleep(30)\n"
+    )
+    moved = ["sleep", "30"]
+    if sys.argv[3] == "moved-hang":
+        moved = ["sh", "-c", late, sys.argv[1], sys.executable, late_code]
+    code = (
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen(sys.argv[1:], process_group=0)\n"
+        "print(child.pid, flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    command = subprocess.Popen(
+        [sys.executable, "-c", code, *moved],
+        stdin=null, stdout=subprocess.PIPE, stderr=null, start_new_session=True,
+    )
+    grandchild = SimpleNamespace(pid=int(command.stdout.readline()))
 else:
     grandchild = subprocess.Popen(["sleep", "30"])
 with open(sys.argv[1] + ".tmp", "w") as f:
@@ -495,6 +478,14 @@ if sys.argv[3] == "term-mcp":
         grandchild.stdin.close()
         grandchild.wait()
         os._exit(0)
+    signal.signal(signal.SIGTERM, on_term)
+if sys.argv[3].startswith("moved"):
+    def on_term(*_):  # as Pi does: the command's group, not what left it
+        os.killpg(command.pid, signal.SIGKILL)
+        command.wait()
+        open(sys.argv[1] + ".term", "w").close()
+        if sys.argv[3] == "moved":
+            os._exit(0)
     signal.signal(signal.SIGTERM, on_term)
 open(sys.argv[2], "w").close()
 if sys.argv[3] == "setsid-exit":
@@ -843,6 +834,173 @@ async def test_close_lets_pi_shut_its_mcp_servers_down(tmp_path):
 
 @_posix_only
 @pytest.mark.asyncio
+async def test_close_after_pi_stopped_everything_is_silent(tmp_path, caplog):
+    """`ps` finds none of the listed processes then, and exits with 1: not a failure."""
+    proc, leader, grandchild = await _spawn_pi_tree(tmp_path, "term-mcp", sweep=True)
+    rpc = _rpc(tmp_path, timeout=5)
+    rpc._process = proc
+    try:
+        with caplog.at_level("DEBUG"):
+            await asyncio.wait_for(rpc.close(), 10)
+        assert "Could not list processes" not in caplog.text
+    finally:
+        _kill_test_pids(grandchild)
+        if proc.returncode is None:
+            _kill_test_pids(leader)
+        await asyncio.wait_for(proc.wait(), 5)
+
+
+@_posix_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["pi-exits", "pi-hangs", "close-cancelled"])
+async def test_terminate_kills_what_a_command_moved_to_another_group(tmp_path, end):
+    """Pi kills the command on SIGTERM, which cuts the only link to its moved child.
+
+    While Pi still runs, that child goes on, and may start a group of its own.
+    """
+    from tests.process_helpers import wait_dead
+
+    mode = "moved" if end == "pi-exits" else "moved-hang"
+    proc, leader, moved = await _spawn_pi_tree(tmp_path, mode, sweep=True)
+    rpc = _rpc(tmp_path)
+    rpc._process = proc
+    rpc.cancel_grace_timeout = 1.5 if end == "pi-hangs" else 30
+    late_file = tmp_path / "pids.late"
+    late = None
+    # It leads its own group. This also shows it to conftest's kill guard while
+    # it can still be traced back to this test.
+    _os.killpg(moved, 0)
+    closing = asyncio.create_task(rpc.close())
+    dead = False
+    try:
+        if end != "pi-exits":
+            assert await _wait_until(lambda: late_file.exists() and late_file.read_text())
+            late = int(late_file.read_text())
+            _os.killpg(late, 0)  # as above
+        if end == "close-cancelled":
+            rpc._close_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(closing, 5)
+        else:
+            await asyncio.wait_for(closing, 10)
+        dead = await wait_dead(moved)
+        assert dead, "the moved process outlived Pi"
+        assert late is None or await wait_dead(late), "a group it started later outlived Pi"
+        assert await wait_dead(leader)
+    finally:
+        if not dead:
+            _kill_test_pids(moved)
+        if late is not None:
+            _kill_test_pids(late)
+        if proc.returncode is None:
+            _kill_test_pids(leader)
+        await asyncio.wait_for(proc.wait(), 5)
+
+
+@_posix_only
+@pytest.mark.asyncio
+async def test_kill_survivors_spares_a_reused_pid():
+    from a2a_adapter.base_adapter import _identities, _kill_survivors
+
+    proc = await asyncio.create_subprocess_exec("sleep", "30", start_new_session=True)
+    try:
+        (entry,) = _identities([(proc.pid, proc.pid)])
+        pid, pgid, started = entry.split(" ", 2)
+        assert (int(pid), int(pgid)) == (proc.pid, proc.pid)
+        assert _identities([(proc.pid, proc.pid + 1)]) == set(), "another group: not ours"
+        assert _identities([]) == set()
+
+        year = started.split()[-1]
+        other_start = started.replace(year, str(int(year) - 1))
+        _kill_survivors({f"{pid} {pgid} {other_start}"})
+        await asyncio.sleep(0.2)
+        assert proc.returncode is None, "killed a process that only has the same PID"
+
+        _kill_survivors({entry})
+        assert await asyncio.wait_for(proc.wait(), 5) == -9
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+def _fake_pi_adapter(tmp_path, turn: list[dict], **scenario):
+    from a2a_adapter.integrations.pi import PiAdapter
+    from tests.omp_fake import FakeOmp
+
+    fake = FakeOmp(tmp_path, {"startup": {"no_ready": True}, "prompts": {"*": turn}, **scenario})
+    adapter = PiAdapter(
+        working_dir=str(tmp_path),
+        pi_command=fake.command,
+        session_id="fake-session",  # what the fake's get_state reports
+        session_dir=str(tmp_path / "sessions"),
+        cancel_grace_timeout=0.5,
+        env_vars=fake.env,
+    )
+    return fake, adapter
+
+
+@_posix_only
+@pytest.mark.asyncio
+async def test_adapter_cancel_waits_for_a_close_already_under_way(tmp_path):
+    """The SDK cancels the run first, then calls adapter.cancel()."""
+    from types import SimpleNamespace
+
+    from tests.process_helpers import is_alive
+
+    fake, adapter = _fake_pi_adapter(tmp_path, [{"reply": {}}, {"hang": True}], ignore_term=True)
+    context = SimpleNamespace(task_id="task", message=None)
+    run = asyncio.create_task(adapter.invoke("go", "ctx", context=context))
+    try:
+        await fake.wait_received("prompt")
+        run.cancel()
+        await asyncio.sleep(0.05)  # the close is in its grace period now
+        assert is_alive(fake.pid), "test setup: Pi should still use its grace period"
+        await asyncio.wait_for(adapter.cancel(context=context), 5)
+        assert not is_alive(fake.pid), "cancel() returned while Pi still ran"
+        await asyncio.wait({run}, timeout=5)
+        assert run.cancelled()
+    finally:
+        fake.kill_all()
+        await asyncio.wait_for(adapter.close(), 5)
+
+
+@pytest.mark.asyncio
+async def test_abort_joins_a_close_when_the_turn_has_already_ended(tmp_path):
+    process, _, _ = _held_reply_process("prompt")
+    process.terminate = lambda: None  # uses its whole grace period
+    rpc = _rpc(tmp_path, timeout=0.2)
+    with patch("a2a_adapter.integrations.pi.create_subprocess_exec", return_value=process):
+        await rpc.start()
+        closing = asyncio.create_task(rpc.close())
+        await asyncio.sleep(0)
+        await rpc.abort()
+        assert process.returncode == -9, "abort() returned while Pi still ran"
+        await closing
+
+
+@_posix_only
+@pytest.mark.asyncio
+async def test_cancel_before_pi_accepted_the_prompt_is_a_cancel(tmp_path):
+    from types import SimpleNamespace
+
+    from a2a_adapter.exceptions import CancelledByAdapterError
+
+    fake, adapter = _fake_pi_adapter(tmp_path, [{"hang": True}])
+    context = SimpleNamespace(task_id="task", message=None)
+    run = asyncio.create_task(adapter.invoke("go", "ctx", context=context))
+    try:
+        await fake.wait_received("prompt")
+        await asyncio.wait_for(adapter.cancel(context=context), 5)
+        with pytest.raises(CancelledByAdapterError):
+            await asyncio.wait_for(run, 5)
+    finally:
+        fake.kill_all()
+        await asyncio.wait_for(adapter.close(), 5)
+
+
+@_posix_only
+@pytest.mark.asyncio
 async def test_repeat_close_waits_for_the_graceful_close(tmp_path):
     """A second close() during the first must not cut Pi's SIGTERM grace short."""
     proc, leader, grandchild = await _spawn_pi_tree(tmp_path, "term-graceful")
@@ -1030,36 +1188,8 @@ async def test_cancel_racing_prompt_acceptance_stops_the_turn(tmp_path, ticks):
             turn.cancel()
             await asyncio.wait({turn}, timeout=1)
             assert turn.cancelled()
-            assert "abort" in received
+            assert "abort" not in received
             assert process.returncode == -15
         finally:
             await rpc.close()
             await asyncio.wait({turn})
-
-
-@pytest.mark.asyncio
-async def test_abort_reply_racing_the_grace_deadline_still_closes_pi(tmp_path):
-    """Pi acknowledges the abort just as the grace period ends and never settles."""
-    process, _, held = _held_reply_process("abort")
-    rpc = _rpc(tmp_path, timeout=5)
-    rpc.cancel_grace_timeout = 0.05
-
-    with patch("a2a_adapter.integrations.pi.create_subprocess_exec", return_value=process):
-        await rpc.start()
-        turn = asyncio.create_task(_collect(rpc.prompt("work")))
-        await asyncio.sleep(0.01)
-        abort = asyncio.create_task(rpc.abort())
-        try:
-            async with asyncio.timeout(2):
-                while not held:
-                    await asyncio.sleep(0)
-            # Block the loop past the deadline, so that the reply and the
-            # timeout are handled in the same loop pass.
-            process.stdout.feed_json(held[0])
-            time.sleep(0.1)
-            await asyncio.wait({abort}, timeout=1)
-            assert abort.done()
-            assert process.returncode == -15
-        finally:
-            await rpc.close()
-            await asyncio.gather(turn, abort, return_exceptions=True)

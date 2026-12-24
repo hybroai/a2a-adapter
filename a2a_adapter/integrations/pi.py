@@ -24,9 +24,12 @@ from ..base_adapter import (
     BaseA2AAdapter,
     _cancel_and_wait,
     _child_env,
+    _descendants,
     _forget_own_group,
     _forget_own_group_if_empty,
+    _identities,
     _kill_process_tree,
+    _kill_survivors,
     _owns_group,
     _spawn_cli,
     _spawn_owned,
@@ -167,8 +170,6 @@ class PiRpcProcess:
         self._closing = False
         self._close_task: asyncio.Task[None] | None = None
         self._turn_active = False
-        self._turn_settled = asyncio.Event()
-        self._turn_settled.set()
         self._stderr_tail: deque[bytes] = deque(maxlen=64)
 
     @property
@@ -288,8 +289,8 @@ class PiRpcProcess:
                 if remaining <= 0:
                     raise asyncio.TimeoutError
                 limit = remaining if limit is None else min(limit, remaining)
-            # Not wait_for(): on Python 3.11 it swallows a cancel (the caller's or
-            # abort()'s deadline) that lands just as the reply arrives.
+            # Not wait_for(): on Python 3.11 it swallows a cancel that lands
+            # just as the reply arrives.
             async with asyncio.timeout(limit):
                 response = await asyncio.shield(future)
         except asyncio.TimeoutError:
@@ -329,7 +330,6 @@ class PiRpcProcess:
         image_state = _ImageTurn(len(images), deadline) if image_turn else None
         loop = asyncio.get_running_loop()
         self._turn_active = True
-        self._turn_settled.clear()
         self._image_turn = image_state
         accepted = False
         turn_error: PiRpcError | None = None
@@ -434,7 +434,8 @@ class PiRpcProcess:
                     f"Pi turn timed out after {self.timeout} seconds"
                 ) from None
         except (asyncio.CancelledError, GeneratorExit):
-            await self._abort_cancelled_coroutine()
+            # The caller is gone: don't leave its turn running in Pi.
+            await self.close()
             raise
         finally:
             if image_state is not None and image_state.timer is not None:
@@ -442,7 +443,6 @@ class PiRpcProcess:
             if self._image_turn is image_state:
                 self._image_turn = None
             self._turn_active = False
-            self._turn_settled.set()
             if image_turn and self._close_task is not None:
                 await asyncio.shield(self._close_task)
 
@@ -457,15 +457,13 @@ class PiRpcProcess:
             self._begin_close()
 
     async def abort(self) -> None:
-        """Abort the active turn, killing Pi only if it does not settle."""
-        if not self._turn_active or not self.is_running:
-            return
+        """End the active turn by closing Pi, or join the close under way.
 
-        try:
-            async with asyncio.timeout(self.cancel_grace_timeout):
-                await self.request({"type": "abort"}, timeout=self.cancel_grace_timeout)
-                await self._turn_settled.wait()
-        except (PiRpcError, OSError, asyncio.TimeoutError):
+        Pi's own ``abort`` command is not used: it kills the commands before
+        _terminate_process() can list what they started. On SIGTERM Pi marks
+        the turn as aborted in its session file as well.
+        """
+        if self._turn_active or self._closing:
             await self.close()
 
     async def close(self) -> None:
@@ -711,16 +709,6 @@ class PiRpcProcess:
             async with asyncio.timeout_at(deadline):
                 await write()
 
-    async def _abort_cancelled_coroutine(self) -> None:
-        """Prevent a disconnected caller from leaving a turn running in Pi."""
-        try:
-            if self.is_running:
-                with suppress(PiRpcError, OSError, asyncio.TimeoutError):
-                    async with asyncio.timeout(self.cancel_grace_timeout):
-                        await self.request({"type": "abort"}, timeout=self.cancel_grace_timeout)
-        finally:
-            await self.close()
-
     def _signal_failure(self, error: BaseException) -> None:
         if self._failure is not None:
             return
@@ -730,7 +718,6 @@ class PiRpcProcess:
                 future.set_exception(error)
         self._pending.clear()
         self._events.put_nowait(error)
-        self._turn_settled.set()
 
     def kill_now(self) -> None:
         """SIGKILL Pi and its process tree immediately (signal-handler safe)."""
@@ -744,8 +731,10 @@ class PiRpcProcess:
         """SIGTERM Pi's process group, wait the grace period, then SIGKILL it.
 
         On SIGTERM Pi closes its MCP servers and kills each command's own
-        process group. Known gap: a process that a command moved into another
-        group survives if Pi exits then; the SIGKILL finds it only while Pi runs.
+        process group, but not a process that a command moved into another
+        group. Nothing leads to that one once the command is gone, so Pi's
+        descendants are listed first and what is left of them is killed. (Not
+        found: one started or moved in the milliseconds between the two.)
 
         For a group we spawned, the group is signalled even when Pi already
         exited, since its tool children may not have; only the waits are
@@ -759,6 +748,9 @@ class PiRpcProcess:
             return
 
         leader_running = process.returncode is None
+        outside: set[str] = set()
+        if leader_running and owned:
+            outside = _identities(p for p in _descendants(process.pid) if p[1] != process.pid)
         _kill_process_tree(process, signal.SIGTERM)
         if leader_running:
             try:
@@ -767,6 +759,8 @@ class PiRpcProcess:
                     return
             except asyncio.TimeoutError:
                 pass
+            finally:  # also when this close is cancelled
+                _kill_survivors(outside)
         _kill_process_tree(process)
         # SIGKILL can't be ignored: the group is done, and its ID may be
         # reused once its members are reaped.
@@ -789,9 +783,11 @@ class PiRpcProcess:
 class PiAdapter(BaseA2AAdapter):
     """Expose one persistent Pi RPC process and session as an A2A agent.
 
-    The first request starts Pi lazily. Every later request reuses the same
-    process and durable session. Turns are globally serialized because Pi's
-    asynchronous agent events are session-scoped rather than prompt-correlated.
+    The first request starts Pi lazily. Later requests reuse the process and
+    its durable session. A cancel or a turn timeout stops the process; the next
+    request starts Pi again on the same session. Turns are globally serialized
+    because Pi's asynchronous agent events are session-scoped rather than
+    prompt-correlated.
     """
 
     def __init__(
@@ -957,12 +953,15 @@ class PiAdapter(BaseA2AAdapter):
                     if image_blocks:
                         raise RuntimeError("Pi image request failed") from None
                     raise
-                except PiRpcError:
+                except PiRpcError as error:
+                    # E.g. cancelled before Pi accepted the prompt.
+                    if task_id in self._cancelled_tasks:
+                        raise CancelledByAdapterError(f"Task {task_id} was cancelled") from error
                     if image_blocks:
                         raise RuntimeError("Pi image request failed") from None
                     raise
                 finally:
-                    # Keep the lock until the inner turn has ended and its abort
+                    # Keep the lock until the inner turn has ended and its close
                     # (when one was needed) is done.
                     await inner.aclose()
             finally:

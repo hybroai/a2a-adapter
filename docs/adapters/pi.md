@@ -47,6 +47,12 @@ image-only messages. Shared limits and failure cases are in
 Pi keeps one long-lived process and its single session (`--session-id`)
 for the working directory. See [../cli.md](../cli.md#session-state).
 
+## Cancel
+
+A cancel or a turn timeout stops Pi and the commands it runs. The next
+message starts Pi again on the same session. A process keeps running if the
+command that started it has already exited (for example `npm run dev &`).
+
 ## Configuration
 
 Pi reads its own settings and installed extensions. It keeps one process

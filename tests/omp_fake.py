@@ -6,7 +6,9 @@ answers ``get_state``, ``open_session`` and ``abort``, and plays a scripted
 behaviour for each ``prompt``. Every command it reads and every frame it
 writes is appended, in order, to ``$OMP_FAKE_DIR/log.jsonl``; it writes its
 pid to ``$OMP_FAKE_DIR/pid`` (and appends it to ``pids``), its argv to
-``argv.json``, and on SIGTERM creates ``sigterm`` (which no test expects).
+``argv.json``, and on SIGTERM creates ``sigterm`` (which no omp test expects) and, unless
+``ignore_term`` is set, kills the process group of each ``spawn_moved`` command,
+as Pi does.
 
 The behaviour comes from the JSON scenario in ``$OMP_FAKE_SCENARIO``:
 
@@ -36,7 +38,9 @@ current prompt), ``until_abort`` (end the script once an abort arrives),
 ``hang``, ``exit``, ``batch`` (the frames of the inner actions in one write),
 ``spawn_detached`` / ``spawn_inherit`` (a 60 s sleep in a session of its
 own, with its pid written to the named file; ``spawn_inherit`` keeps the
-fake's stdout and stderr), ``stderr``, ``raw`` (a line written as is,
+fake's stdout and stderr), ``spawn_moved`` (a command in a session of its own
+whose child moved to yet another group; the child's pid goes to the named file
+and the command's to ``<name>-command``), ``stderr``, ``raw`` (a line written as is,
 latin-1 encoded) and ``raw_size`` (a JSON string line of that many bytes).
 """
 
@@ -67,6 +71,17 @@ _DEFAULT_ABORT = [
     {"result": {"status": "aborted"}},
     {"settled": True},
 ]
+
+
+# The command of ``spawn_moved``: argv is the fake's directory; it prints its child's pid.
+_MOVED_COMMAND = """
+import subprocess, sys, time
+sleep = [sys.executable, "-c", "import time; time.sleep(60)", sys.argv[1]]
+child = subprocess.Popen(sleep, stdout=subprocess.DEVNULL, process_group=0)
+print(child.pid, flush=True)
+time.sleep(60)
+"""
+_command_groups: list[int] = []  # the running spawn_moved commands
 
 
 # ──── The fake process ────
@@ -196,6 +211,19 @@ class _Fake:
                 path = self.dir / name
                 path.with_suffix(".tmp").write_text(str(child.pid))
                 os.replace(path.with_suffix(".tmp"), path)
+            elif "spawn_moved" in action:
+                name = action["spawn_moved"]
+                null = subprocess.DEVNULL
+                command = subprocess.Popen(
+                    [sys.executable, "-c", _MOVED_COMMAND, str(self.dir)],
+                    stdin=null,
+                    stdout=subprocess.PIPE,
+                    stderr=null,
+                    start_new_session=True,
+                )
+                _command_groups.append(command.pid)
+                (self.dir / f"{name}-command").write_text(str(command.pid))
+                (self.dir / name).write_text(command.stdout.readline().decode())
             elif "stderr" in action:
                 sys.stderr.write(action["stderr"])
                 sys.stderr.flush()
@@ -318,6 +346,8 @@ def _main() -> None:
     def on_term(*_: Any) -> None:
         (directory / "sigterm").touch()
         if not scenario.get("ignore_term"):
+            for pgid in _command_groups:
+                os.killpg(pgid, signal.SIGKILL)
             os._exit(143)
 
     signal.signal(signal.SIGTERM, on_term)

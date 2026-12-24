@@ -121,11 +121,15 @@ those CLIs start each tool command outside their own group): on a kill it then
 stops the CLI's group, finds its descendants with `ps`, and kills those outside
 the group first. A process whose parent has already exited is not found.
 Windows still kills only the direct child. `PiAdapter` and `OmpAdapter`, which
-run their own long-lived process, spawn it the same way. Pi gets SIGTERM first,
-on which it closes its MCP servers and kills each command's own process group
-(a process that a command moved into another group survives); the search covers
-the SIGKILL, on Ctrl+C or when Pi does not exit in time. omp is always killed with
-SIGKILL while it is alive, since the search finds nothing once omp has exited.
+run their own long-lived process, spawn it the same way. Pi gets SIGTERM first
+(a cancel sends no `abort`), on which it closes its MCP servers and kills each
+command's own process group. A process that a command moved into another group
+survives that, so Pi's descendants are listed before the SIGTERM, and those that
+still run after it (same PID, group and start time) are killed with their
+descendants. The search covers
+the SIGKILL, on Ctrl+C or when Pi does not exit in time. The next turn starts Pi
+again on the same session. omp is always killed with SIGKILL while it is alive,
+since the search finds nothing once omp has exited.
 A cancel of a turn whose prompt was sent kills it too, after the turn's `abort`
 has settled (no `abort` if omp had already ended the turn), because an `abort`
 leaves omp's background jobs running. The next turn starts omp again on its
@@ -273,8 +277,8 @@ Closing waits for any in-flight decoder. Both writers recheck time while
 holding the write lock; even completed turns cannot deliver buffered image
 responses after their deadline.
 Pi retires its RPC process on rejected image prompts because uncorrelated
-events can precede the acknowledgement. Its abort grace includes writing
-the abort itself. Image-mode capability checks omit upstream diagnostics.
+events can precede the acknowledgement. Image-mode capability checks omit
+upstream diagnostics.
 RPC startup uses the owned spawn helper: even repeated cancellation waits
 for a late child to be killed and reaped before releasing its group. Cancel
 and close join the in-flight startup or model check before returning; neither
