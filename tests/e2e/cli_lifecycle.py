@@ -18,6 +18,7 @@ from .contracts import (
     expect_one_conversation,
     expect_reply,
     expect_stream,
+    expect_user_error,
     raw_part,
 )
 from .harness import (
@@ -164,6 +165,14 @@ async def scenario_antigravity(ws: Workspace) -> None:
             prompt = "/review two words\nnext line"
             await expect_stream(client, prompt, f"resumed: {prompt}", context_id=first["contextId"])
             await expect_reply(client, "other", "new: other")
+
+        async with check("antigravity: a message that is too long fails with the reason"):
+            reason = (
+                "The message is too long for the Antigravity CLI: its text and the list of "
+                "attached files can take at most 131063 bytes. Shorten the message and send it "
+                "again."
+            )
+            await expect_user_error(client, "x" * 131064, reason)
 
         async with check("antigravity: cancel kills agy and its detached tool"):
             await cancel_mid_stream(ws, client, "agy-cancel", tag="agy-cancel")

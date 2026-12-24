@@ -236,10 +236,11 @@ logged, a late process start is joined and killed, and a silent failure is not
 retried. The adapter's own errors and log lines never hold a file's path or
 content; the agent's reply, which may quote either, is sent and logged as in
 any turn. A failure while saving the files or running `agy` is reported by
-exception type only, so a missing `agy` shows as `(FileNotFoundError)`, a prompt
-over the argument limit as `(ValueError)` and a run that printed no text at all
-as `(RuntimeError)`. Two fixed messages stay readable in the log: a run that
-printed text but no `result` event, and a run whose text is blank.
+exception type only, so a missing `agy` shows as `(FileNotFoundError)` and a run
+that printed no text at all as `(RuntimeError)`. Two fixed messages stay
+readable in the log: a run that printed text but no `result` event, and a run
+whose text is blank. A prompt over the argument limit fails, with or without
+files, with a `UserFacingError` that names the limit.
 
 The adapter does not detect a file that `agy` skipped. The run still exits 0
 and prints a notice on stderr, but its wording is undocumented and covers every

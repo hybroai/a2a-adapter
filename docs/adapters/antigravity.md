@@ -47,7 +47,8 @@ new one from then on.
 
 The Antigravity CLI takes its headless prompt only as an argument
 (`agy --print=<prompt>`). Prompts over about 128 KiB (131,063 bytes,
-including the list of attached files) are rejected.
+including the list of attached files) are rejected; the client is told
+the limit and asked to shorten the message.
 
 ## Text files
 

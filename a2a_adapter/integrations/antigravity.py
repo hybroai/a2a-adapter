@@ -288,9 +288,10 @@ class AntigravityAdapter(BaseA2AAdapter):
 
     def _build_command(self, message: str, context_key: str | None) -> CommandResult:
         if len(message.encode("utf-8")) > _MAX_PROMPT_BYTES:
-            raise ValueError(
-                f"Prompt too large for the Antigravity CLI: agy takes it as one command-line "
-                f"argument, limited to {_MAX_PROMPT_BYTES} bytes"
+            raise UserFacingError(
+                "The message is too long for the Antigravity CLI: its text and the list of "
+                f"attached files can take at most {_MAX_PROMPT_BYTES} bytes. Shorten the message "
+                "and send it again."
             )
         cmd = [
             self.agy_path,
