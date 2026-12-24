@@ -541,7 +541,7 @@ def _cancel_after_connect(connect, run_holder: dict, ticks: int):
 class TestCancelDuringPost:
     """A cancel absorbed while the webhook connection opens must not POST."""
 
-    @pytest.mark.parametrize("ticks", [1, 2])
+    @pytest.mark.parametrize("ticks", [0, 1])
     async def test_cancel_racing_post_connect_posts_nothing(self, ticks):
         posts: list[bytes] = []
         server, url = await _start_webhook(posts)
