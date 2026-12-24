@@ -87,6 +87,12 @@ image-only messages. Shared limits and failure cases are in
 omp reopens the newest session in its session directory. See
 [../cli.md](../cli.md#session-state).
 
+The server serves one A2A conversation: the first `contextId` it receives,
+until it restarts. A message with another `contextId`, or with none, fails
+with a message that the agent is already in use by another conversation.
+After a restart, the next conversation continues the same saved session. For
+a second conversation, run another server with its own `--session-dir`.
+
 ## Configuration
 
 omp reads its own settings and installed extensions. It keeps one

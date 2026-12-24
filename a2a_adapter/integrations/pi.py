@@ -22,6 +22,7 @@ from .._image_input import (
 from ..base_adapter import (
     AdapterMetadata,
     BaseA2AAdapter,
+    _ONE_CONVERSATION,
     _cancel_and_wait,
     _child_env,
     _descendants,
@@ -1114,10 +1115,13 @@ class PiAdapter(BaseA2AAdapter):
             self._bound_context_id = context_id
             return
         if self._bound_context_id != context_id:
-            raise RuntimeError(
-                "This PiAdapter exposes one session and is already bound to "
-                f"A2A context {self._bound_context_id!r}; received {context_id!r}"
+            # The client must not learn the other context's id.
+            logger.warning(
+                "PiAdapter is bound to A2A context %r; refused %r",
+                self._bound_context_id,
+                context_id,
             )
+            raise UserFacingError(_ONE_CONVERSATION)
 
     def _raise_if_cancelled(self, task_id: str) -> None:
         if task_id in self._cancelled_tasks:

@@ -64,6 +64,18 @@ async def expect_user_error(client: httpx.AsyncClient, text: Prompt, message: st
     return task
 
 
+async def expect_one_conversation(client: httpx.AsyncClient, context: str, expected: str) -> None:
+    """Pi and omp refuse a second conversation, say why, and go on with the first."""
+    reason = (
+        "This agent serves one conversation at a time and is already in use by another one. "
+        "To continue that conversation, send its contextId; for a second one, use another server."
+    )
+    await expect_user_error(client, "second conversation", reason, context_id="second")
+    # Without a contextId, A2A starts a new conversation.
+    await expect_user_error(client, "no context", reason)
+    await expect_reply(client, "first conversation", expected, context_id=context)
+
+
 async def expect_failure(client: httpx.AsyncClient, text: str, **ids) -> dict:
     task = await send(client, text, **ids)
     expect(task["status"]["state"] == "TASK_STATE_FAILED", f"state {task['status']}")

@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from a2a_adapter.base_adapter import default_state_dir
-from a2a_adapter.exceptions import CancelledByAdapterError
+from a2a_adapter.exceptions import CancelledByAdapterError, UserFacingError
 from a2a_adapter.integrations.pi import PiAdapter, PiTurnAbortedError
 from a2a_adapter.loader import load_adapter
 from a2a_adapter.server import to_a2a
@@ -111,11 +111,20 @@ class TestPiAdapter:
         assert chunks == ["hello", " world"]
 
     @pytest.mark.asyncio
-    async def test_rejects_a_different_a2a_context(self, adapter):
+    async def test_rejects_a_different_a2a_context(self, adapter, fake_rpc, caplog):
         await adapter.invoke("first", context_id="ctx-1", context=_context("task-1"))
 
-        with pytest.raises(RuntimeError, match="already bound"):
+        with pytest.raises(UserFacingError, match="one conversation at a time") as invoked:
             await adapter.invoke("second", context_id="ctx-2", context=_context("task-2"))
+        with pytest.raises(UserFacingError) as streamed:
+            async for _ in adapter.stream("third", context_id="ctx-2", context=_context("task-3")):
+                pass
+
+        assert str(invoked.value) == str(streamed.value)
+        assert "ctx-" not in str(invoked.value)
+        assert "'ctx-1'" in caplog.text and "'ctx-2'" in caplog.text
+        assert await adapter.invoke("on", context_id="ctx-1", context=_context("task-4"))
+        assert fake_rpc.prompt_calls == ["first", "on"]
 
     @pytest.mark.asyncio
     async def test_same_process_turns_are_serialized(self, adapter, fake_rpc):

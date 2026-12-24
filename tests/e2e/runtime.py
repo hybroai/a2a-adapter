@@ -19,7 +19,7 @@ import httpx
 from tests.omp_fake import FakeOmp
 
 from .cli_lifecycle import rpc_executable, scenario_antigravity, scenario_pi
-from .contracts import expect_card, expect_reply, raw_part
+from .contracts import expect_card, expect_one_conversation, expect_reply, raw_part
 from .gateways import scenario_dsh, scenario_dsh_headless, scenario_openclaw
 from .harness import (
     CARD_PATH,
@@ -269,6 +269,9 @@ async def scenario_omp(ws: Workspace) -> None:
             await expect_reply(client, "first", "ok", context_id=context)
             await expect_reply(client, "second", "ok", context_id=context)
             expect(len(fake.pids) == 1, f"expected one omp process, got {fake.pids}")
+
+        async with check("omp: a second conversation fails with the reason; the first goes on"):
+            await expect_one_conversation(client, context, "ok")
 
         async with check(
             "omp: cancel mid-stream kills omp and its tool; the next turn restarts it"

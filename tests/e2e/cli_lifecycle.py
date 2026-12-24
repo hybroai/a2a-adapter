@@ -12,7 +12,14 @@ from pathlib import Path
 
 from tests.omp_fake import FAKE_SCRIPT, FakeOmp
 
-from .contracts import expect_card, expect_failure, expect_reply, expect_stream, raw_part
+from .contracts import (
+    expect_card,
+    expect_failure,
+    expect_one_conversation,
+    expect_reply,
+    expect_stream,
+    raw_part,
+)
 from .harness import (
     Server,
     Workspace,
@@ -90,6 +97,9 @@ async def scenario_pi(ws: Workspace) -> None:
             commands = [frame["type"] for frame in fake.received()]
             expect(commands == ["get_state", "prompt", "prompt"], f"RPC commands: {commands}")
             expect(len(fake.pids) == 1, f"expected one Pi process: {fake.pids}")
+
+        async with check("pi: a second conversation fails with the reason; the first goes on"):
+            await expect_one_conversation(client, context, "all clear")
 
         async with check("pi: cancel stops Pi and all its processes; the same session goes on"):
             ws.track_pids(fake.dir / "moved")
