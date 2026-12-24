@@ -256,6 +256,7 @@ class TestMetadata:
 #### 7. Update Documentation
 
 - Add row to framework support table in README.md
+- Add an adapter guide under `docs/adapters/` and link it from `docs/README.md`
 - Document configuration options
 - Add to loader documentation
 
@@ -355,7 +356,7 @@ from package publishing.
 
 - ✅ **Keep changes focused** - One feature/fix per PR
 - ✅ **Include tests** - New functionality must have tests
-- ✅ **Update docs** - README, docstrings, or examples
+- ✅ **Update docs** - README, `docs/`, docstrings, or examples
 - ✅ **Ensure tests pass** - All CI checks must pass
 - ✅ **Follow code style** - Use Black, Ruff, and type hints
 - ✅ **Write clear commits** - Use conventional commit format
@@ -454,13 +455,14 @@ a2a-adapter/
 │       ├── pi.py
 │       └── callable.py
 ├── examples/               # Usage examples
+├── docs/                   # Server, CLI, image, and adapter guides
 ├── tests/                  # Test suite
 │   ├── unit/              # Unit tests
 │   │   └── test_cli.py    # CLI parsing and adapter construction
 │   ├── integration/       # In-process A2A tests
 │   └── e2e/               # Offline loopback servers and shared contracts
 ├── pyproject.toml         # Package configuration
-├── README.md              # User documentation
+├── README.md              # Project overview and first run
 ├── ARCHITECTURE.md        # Technical documentation
 └── CONTRIBUTING.md        # This file
 ```
@@ -622,7 +624,7 @@ new features and fixes bump PATCH.
 
 **Need help? We're here for you!**
 
-- 📚 **Documentation** - Read [README.md](README.md) and [ARCHITECTURE.md](ARCHITECTURE.md)
+- 📚 **Documentation** - Read [README.md](README.md), [docs/](docs/README.md), and [ARCHITECTURE.md](ARCHITECTURE.md)
 - 🐛 **Issues** - Check [existing issues](https://github.com/hybroai/a2a-adapter/issues) or create a new one
 - 💬 **Discussions** - Ask questions in [GitHub Discussions](https://github.com/hybroai/a2a-adapter/discussions)
 - 📧 **Contact** - Reach out to maintainers via GitHub

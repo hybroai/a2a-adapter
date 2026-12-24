@@ -1,0 +1,91 @@
+# omp
+
+`OmpAdapter` runs omp (oh-my-pi) as an A2A server. Streaming is
+supported. Example: [examples/omp_agent.py](../../examples/omp_agent.py).
+
+omp runs as one long-lived `omp --mode rpc` process with one durable
+session, like Pi.
+
+## CLI
+
+```bash
+a2a-adapter omp --port 9015
+a2a-adapter omp --port 9015 --model <model> -- --thinking high
+```
+
+Set `A2A_OMP_COMMAND` to run omp from a source command. Shared CLI
+options are in [../cli.md](../cli.md).
+
+`--model`, `--approval-mode`, and `--session-dir` are server options.
+An omp subcommand such as `acp`, or a second `--`, is rejected.
+`--provider` after `--` is rejected; give `--model` as `provider/id`.
+
+## Python
+
+```python
+from a2a_adapter import OmpAdapter, serve_agent
+
+adapter = OmpAdapter(working_dir=".")
+serve_agent(adapter, port=9015)
+```
+
+## Before serving it
+
+- omp runs tools without asking unless you pass `--approval-mode`
+  (`always-ask`, `always-ask-cached`, `write`, or `yolo`). With an
+  approval mode set, a tool call that needs approval is denied: the A2A
+  client is not asked.
+- omp's own settings stay in effect. `providers.cacheWarming` defaults to
+  `idle`, which sends small paid requests between turns to keep the
+  provider's prompt cache warm. Turn it off in omp's settings or with
+  `-- --config <overlay.yml>`.
+- Messages starting with `/` run as omp slash commands, from any A2A
+  client. That includes `/new`, `/fork`, `/resume`, plugin installs, and
+  model switches. None of them go through `--approval-mode`.
+- A command that switches sessions moves the server to that session.
+  After a restart, omp reopens the newest non-empty session in the
+  session directory.
+- Work omp keeps running after its reply (background jobs, goals)
+  belongs to the task until omp settles, within `--timeout`. If the last
+  of those runs fails, so does the task.
+- A turn that ends with no text fails. A local slash command such as
+  `/compact` may print nothing.
+- When an omp turn fails, the client gets a generic error. At omp's cost
+  cap, that message is the fixed "cost cap" text. omp's message, which
+  can hold provider URLs, goes to the server log.
+- A cancel sends one `abort`. omp is killed, with the background jobs it
+  started:
+  - if it has not settled and answered within the cancel grace period
+    (10 seconds, `cancel_grace_timeout` in Python; an abort that cannot
+    be written in that time counts)
+  - at once if writing the abort fails or a second cancel arrives
+  - always on a turn timeout or shutdown
+- Processes run by omp's daemon (`omp ps`) are not stopped. Jobs are
+  left running if omp exits on its own.
+- `--model` wins over the model a resumed session recorded. Give it as
+  `provider/id`.
+- Do not share a `--session-dir` between working directories.
+
+## Images
+
+Image input is off by default. Use omp 19.4.1/19.6.1 RPC v1 and a
+vision-capable model. omp requires `--no-extensions`:
+
+```bash
+pip install "a2a-adapter[images]"
+a2a-adapter omp --image-input -- --no-extensions
+```
+
+omp receives text joined by newlines first, then images, and accepts
+image-only messages. Shared limits and failure cases are in
+[../images.md](../images.md).
+
+## Sessions
+
+omp reopens the newest session in its session directory. See
+[../cli.md](../cli.md#session-state).
+
+## Configuration
+
+omp reads its own settings and installed extensions. It keeps one
+process running, so restart the server after changing omp's config.

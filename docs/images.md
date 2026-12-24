@@ -1,0 +1,105 @@
+# Image input
+
+Image input is off by default. It is available for Claude Code, Codex,
+Pi, omp, and DeepSeek Harness. Use a vision-capable model, and enable it
+only for formats your route accepts:
+
+- Claude Code: [streaming input](https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode)
+- Codex: local `exec` and `exec resume` with `--image`
+- Pi 1.10
+- omp 19.4.1/19.6.1 RPC v1
+- DeepSeek Harness SDK: [adapters/deepseek-harness.md](adapters/deepseek-harness.md)
+
+```bash
+pip install "a2a-adapter[images]"
+a2a-adapter claude --image-input --image-mime-type image/png --image-mime-type image/jpeg
+a2a-adapter codex --image-input --image-mime-type image/png
+a2a-adapter pi --image-input -- --no-extensions
+a2a-adapter omp --image-input -- --no-extensions
+```
+
+The same configuration in Python, and the parts an A2A client would send:
+
+```python
+from pathlib import Path
+from a2a.types import Part
+from a2a_adapter import ClaudeCodeAdapter, CodexAdapter, OmpAdapter, PiAdapter
+
+claude = ClaudeCodeAdapter(
+    working_dir=".", image_input=True, image_mime_types=["image/png", "image/jpeg"]
+)
+codex = CodexAdapter(working_dir=".", image_input=True, image_mime_types=["image/png"])
+pi = PiAdapter(
+    working_dir=".", cli_args=["--no-extensions"], image_input=True
+)
+omp = OmpAdapter(
+    working_dir=".", cli_args=["--no-extensions"], image_input=True
+)
+parts = [
+    Part(text="What changed in this screenshot?"),
+    Part(raw=Path("screen.png").read_bytes(), media_type="image/png"),
+]
+```
+
+Pi and omp require `--no-extensions`. Extensions can consume a prompt or
+replace its images, so image mode does not accept discovered or
+explicitly loaded extensions. Inspect your own settings or project files
+before enabling image mode.
+
+Omit the MIME list to allow static PNG, JPEG, WebP, and GIF. Enabling
+images confirms that the configured model supports those formats; the
+server does not probe it. The Agent Card lists the enabled types.
+
+Before each Pi or omp image turn, the adapter checks `get_state` and
+refuses a model that does not declare `image` input. Pi also requires a
+`started` acknowledgement and a user message with the expected image
+count.
+
+How each adapter receives the parts:
+
+- Claude Code and DeepSeek Harness: text and inline images, in order
+- Pi and omp: text joined by newlines first, then images
+- Codex: images first, then the text joined by newlines
+
+**Codex requires nonblank text.** The other four accept image-only
+messages.
+
+These fail the whole request, rather than running just its text:
+
+- URLs
+- Animated images
+- Invalid or unsupported files
+- Attachments sent while image input is disabled
+
+## Limits
+
+Send at most 10 images, 3 MiB each and 16 MiB total before base64, up to
+8,000 pixels per side and 16 million pixels per image.
+
+Pi and omp image JSON frames use a 64 MiB project input cap. Pi raises
+its stdout reader limit to 128 MiB for image mode. These are safety
+limits, not protocol guarantees. Provider limits may be lower, especially
+with conversation history.
+
+Pi, omp, and Claude image turns do not retry after acceptance. Pi and omp
+discard stderr for the lifetime of an image-enabled process, so a later
+plain turn cannot reuse it.
+
+Set HTTP request size and concurrency limits at your proxy: the SDK
+parses the body before image validation. Native agent sessions and the
+server's task history may retain inputs.
+
+## Codex image files
+
+Codex is the only adapter here that needs temporary image files.
+
+Run it locally, and use a private system temporary location without
+commas. Codex treats a comma as a path separator. Don't pass `--image`,
+`-i`, or remote options after `--` in image mode.
+
+The adapter ignores client filenames and removes its task directory after
+success, error, cancellation, or timeout. This does not remove Codex's
+own history or protect against a hard server kill. Codex remains
+non-streaming.
+
+See also [adapters/codex.md](adapters/codex.md).

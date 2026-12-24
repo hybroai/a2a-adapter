@@ -30,7 +30,7 @@ Run these from the repo root; they match `.github/workflows/ci.yml`.
 - Send the user's prompt to a CLI on stdin (`CommandResult(stdin=...)`), not as an argument.
 - Bound framework streams with `iter_with_timeout` from `integrations/_framework.py`; raise `AgentTimeoutError` for an adapter's own deadline.
 - Exception text does not reach clients unless the exception is a `UserFacingError` or the server runs with `expose_error_details=True`. Never put URLs, paths, tokens or tool output in a `UserFacingError` message.
-- When a change alters behaviour described in `ARCHITECTURE.md`, `README.md` or `.claude/skills/a2a-adapter/`, update those files in the same change.
+- When a change alters behaviour described in `ARCHITECTURE.md`, `README.md`, `docs/` or `.claude/skills/a2a-adapter/`, update those files in the same change.
 
 ## Test rules
 
