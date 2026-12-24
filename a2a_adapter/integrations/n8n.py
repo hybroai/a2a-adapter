@@ -581,15 +581,31 @@ class N8nAdapter(BaseA2AAdapter):
             "X-Request-Id": req_id,
             **self.headers,
         }
+        task = asyncio.current_task()
+        assert task is not None
+        cancels = task.cancelling()
+
+        async def abort_before_send(event_name: str, _info: dict[str, Any]) -> None:
+            # anyio can absorb a cancel that lands just as the connection opens.
+            # Checking after post() returns is too late: the workflow would
+            # already have started.
+            if event_name.endswith("send_request_headers.started"):
+                self._raise_if_cancel_grew(task, cancels)
 
         for attempt in range(self.max_retries + 1):
             start = time.monotonic()
             try:
-                resp = await client.post(
-                    self.webhook_url,
-                    json=payload,
-                    headers=headers,
-                )
+                try:
+                    resp = await client.post(
+                        self.webhook_url,
+                        json=payload,
+                        headers=headers,
+                        extensions={"trace": abort_before_send},
+                    )
+                finally:
+                    # A cancel absorbed on an attempt that never reached header
+                    # send must not be retried as a connect failure.
+                    self._raise_if_cancel_grew(task, cancels)
                 dur_ms = int((time.monotonic() - start) * 1000)
 
                 if 400 <= resp.status_code < 500:
@@ -632,6 +648,11 @@ class N8nAdapter(BaseA2AAdapter):
                 ) from e
 
         raise RuntimeError("Unexpected error in retry loop.")
+
+    @staticmethod
+    def _raise_if_cancel_grew(task: asyncio.Task[Any], cancels: int) -> None:
+        if task.cancelling() > cancels:
+            raise asyncio.CancelledError
 
     # ──── Internal: Response Extraction ────
 

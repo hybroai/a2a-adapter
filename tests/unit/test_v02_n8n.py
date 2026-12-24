@@ -1,7 +1,9 @@
 """Tests for the v0.2 N8nAdapter webhook retry policy and payload building."""
 
+import asyncio
 import json
 
+import anyio._backends._asyncio as anyio_backend
 import httpx
 import pytest
 
@@ -474,3 +476,179 @@ class TestResponseHandling:
         with pytest.raises(TypeError, match="input_mapper must return a dict"):
             await adapter.invoke("hi")
         assert calls == []
+
+
+def _loopback_client(adapter: N8nAdapter) -> httpx.AsyncClient:
+    """Real transport that ignores proxy env, matching the adapter timeouts."""
+    return httpx.AsyncClient(
+        timeout=adapter.timeout,
+        trust_env=False,
+        limits=httpx.Limits(
+            max_connections=100,
+            max_keepalive_connections=20,
+            keepalive_expiry=2.0,
+        ),
+    )
+
+
+async def _start_webhook(posts: list[bytes]):
+    """Count a POST only after request headers arrive."""
+
+    async def webhook(reader, writer):
+        try:
+            header = await reader.readuntil(b"\r\n\r\n")
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            writer.close()
+            return
+        posts.append(header)
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        try:
+            await writer.drain()
+        except (ConnectionError, OSError):
+            pass
+        writer.close()
+
+    server = await asyncio.start_server(webhook, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    return server, f"http://127.0.0.1:{port}/hook"
+
+
+def _cancel_after_connect(connect, run_holder: dict, ticks: int):
+    """Cancel ``run_holder['run']`` ``ticks`` event-loop turns after connect."""
+
+    async def connect_then_cancel(*args, **kwargs):
+        stream = await connect(*args, **kwargs)
+        loop = asyncio.get_running_loop()
+
+        def cancel():
+            run = run_holder["run"]
+            if run is not None and not run.done():
+                run.cancel()
+
+        callback = cancel
+        for _ in range(ticks):
+            previous = callback
+
+            def callback(previous=previous):
+                loop.call_soon(previous)
+
+        loop.call_soon(callback)
+        return stream
+
+    return connect_then_cancel
+
+
+class TestCancelDuringPost:
+    """A cancel absorbed while the webhook connection opens must not POST."""
+
+    @pytest.mark.parametrize("ticks", [1, 2])
+    async def test_cancel_racing_post_connect_posts_nothing(self, ticks):
+        posts: list[bytes] = []
+        server, url = await _start_webhook(posts)
+        adapter = N8nAdapter(webhook_url=url)
+        adapter._client = _loopback_client(adapter)
+        connect = anyio_backend.AsyncIOBackend.connect_tcp
+        run_holder: dict = {"run": None}
+        anyio_backend.AsyncIOBackend.connect_tcp = _cancel_after_connect(connect, run_holder, ticks)
+        try:
+            run = asyncio.create_task(adapter.invoke("hi", "ctx-1"))
+            run_holder["run"] = run
+            _done, pending = await asyncio.wait({run}, timeout=3)
+            assert not pending
+            assert run.cancelled()
+            assert posts == []
+        finally:
+            anyio_backend.AsyncIOBackend.connect_tcp = connect
+            await adapter.close()
+            server.close()
+            await server.wait_closed()
+
+    async def test_loopback_post_succeeds(self):
+        posts: list[bytes] = []
+        server, url = await _start_webhook(posts)
+        adapter = N8nAdapter(webhook_url=url)
+        adapter._client = _loopback_client(adapter)
+        try:
+            assert await adapter.invoke("hi", "ctx-1") == "ok"
+            assert len(posts) == 1
+        finally:
+            await adapter.close()
+            server.close()
+            await server.wait_closed()
+
+    async def test_later_post_works_after_aborted_connect_cancel(self):
+        posts: list[bytes] = []
+        server, url = await _start_webhook(posts)
+        adapter = N8nAdapter(webhook_url=url)
+        adapter._client = _loopback_client(adapter)
+        connect = anyio_backend.AsyncIOBackend.connect_tcp
+        run_holder: dict = {"run": None}
+        anyio_backend.AsyncIOBackend.connect_tcp = _cancel_after_connect(connect, run_holder, 1)
+        try:
+            run = asyncio.create_task(adapter.invoke("hi", "ctx-1"))
+            run_holder["run"] = run
+            _done, pending = await asyncio.wait({run}, timeout=3)
+            assert not pending
+            assert run.cancelled()
+            assert posts == []
+        finally:
+            anyio_backend.AsyncIOBackend.connect_tcp = connect
+
+        try:
+            assert await adapter.invoke("again", "ctx-2") == "ok"
+            assert len(posts) == 1
+        finally:
+            await adapter.close()
+            server.close()
+            await server.wait_closed()
+
+    async def test_earlier_handled_cancel_does_not_stop_a_post(self):
+        """Only a cancel that arrives during the POST counts."""
+        posts: list[bytes] = []
+        server, url = await _start_webhook(posts)
+        adapter = N8nAdapter(webhook_url=url)
+        adapter._client = _loopback_client(adapter)
+
+        async def run():
+            asyncio.current_task().cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.sleep(0)
+            return await adapter.invoke("hi", "ctx-1")
+
+        try:
+            assert await asyncio.create_task(run()) == "ok"
+            assert len(posts) == 1
+        finally:
+            await adapter.close()
+            server.close()
+            await server.wait_closed()
+
+    async def test_absorbed_cancel_does_not_retry_a_failed_post(self):
+        started = asyncio.Event()
+        calls = []
+
+        async def post(*args, **kwargs):
+            calls.append(1)
+            started.set()
+            try:
+                await asyncio.sleep(0.2)
+            except asyncio.CancelledError:
+                pass
+            raise httpx.ConnectError("not connected", request=httpx.Request("POST", WEBHOOK))
+
+        adapter = N8nAdapter(webhook_url=WEBHOOK, max_retries=2, backoff=0)
+        adapter._client = httpx.AsyncClient(trust_env=False)
+        adapter._client.post = post
+        run = asyncio.create_task(adapter._post_with_retry({"message": "hi"}))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            run.cancel()
+            _done, pending = await asyncio.wait({run}, timeout=3)
+            assert not pending
+            assert run.cancelled()
+            assert len(calls) == 1
+        finally:
+            if not run.done():
+                run.cancel()
+                await asyncio.wait({run})
+            await adapter.close()
