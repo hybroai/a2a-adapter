@@ -43,6 +43,10 @@ Each A2A conversation (`contextId`) resumes the same Claude Code session
 after the server restarts. A request without a `contextId` starts a new
 session. See [../cli.md](../cli.md#session-state).
 
+A message that was canceled, timed out or crashed stays part of the
+conversation, also when it was the first one. If it was stopped in its first
+seconds, before Claude Code had saved it, the next message does not know it.
+
 ## Configuration
 
 Claude Code reads `~/.claude/settings.json`, `CLAUDE.md`, and MCP

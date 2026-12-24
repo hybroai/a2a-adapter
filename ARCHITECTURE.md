@@ -353,6 +353,12 @@ and updates that entry as any named context. Context-free calls simply ignore
 it; there is no migration or deletion, so history relied on through the old
 shared `_default` key stays reachable by passing `"_default"` explicitly.
 
+A session is saved when its run has finished. A conversation that has none yet
+also gets it as soon as the CLI names it (`_session_id_in(line)`: claude's `init`
+event, codex's `thread.started`), so a first message that is canceled, timed out
+or crashed is not forgotten. A stopped later run never replaces the saved
+session. What the CLI had written of the stopped turn is up to the CLI.
+
 A resumed run whose session no longer exists is retried once without resume
 and the stored session is dropped. For text turns this is detected when the
 run failed with no output at all; an adapter can override

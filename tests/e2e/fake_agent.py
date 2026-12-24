@@ -93,6 +93,8 @@ class Dialect:
     def start(self, session: str) -> None:
         if self.codex:
             self.emit({"type": "thread.started", "thread_id": session})
+        else:
+            self.emit({"type": "system", "subtype": "init", "session_id": session})
 
     def say(self, text: str) -> None:
         if self.codex:
@@ -218,7 +220,9 @@ def main() -> int:
             if dialect.codex:
                 print(f"Error: thread not found: {session}", file=sys.stderr)
             else:
-                print(f"No conversation found with session ID: {session}", file=sys.stderr)
+                message = f"No conversation found with session ID: {session}"
+                print(message, file=sys.stderr)
+                dialect.emit({"type": "result", "is_error": True, "errors": [message]})
             return 1
     else:
         session = uuid.uuid4().hex[:12]

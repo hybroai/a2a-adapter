@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import tempfile
 import uuid
 from collections.abc import AsyncGenerator, Callable, Sequence
@@ -37,8 +38,8 @@ _SUFFIX = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image
 
 logger = logging.getLogger(__name__)
 
-# What Codex can print when `exec resume <id>` names an unknown thread (found
-# in the Codex 0.162.1 binary; which one, and on which stream, is unconfirmed).
+# What Codex can print when `exec resume <id>` names an unknown thread. Codex
+# 0.162.1 prints the second one on stderr; the others are only in its binary.
 # Lowercase; matched against stdout and stderr.
 _STALE_SESSION_PATTERNS = (
     "no saved session found with id ",
@@ -54,9 +55,13 @@ async def _finish_io(operation: Callable[[], _T]) -> _T:
 
 
 def _missing_thread(stdout: str, stderr: str, thread_id: str) -> bool:
-    """Require only explicit missing-thread errors, never a partial transcript."""
-    expected = {prefix + thread_id.lower() for prefix in _STALE_SESSION_PATTERNS}
-    messages = [stderr] if stderr else []
+    """Require only explicit missing-thread errors, never a partial transcript.
+
+    Stderr may hold other lines too: codex logs its MCP clients there.
+    """
+    phrases = "|".join(map(re.escape, _STALE_SESSION_PATTERNS))
+    missing = re.compile(rf"(?:{phrases}){re.escape(thread_id)}(?![\w-])", re.IGNORECASE)
+    messages = []
     for line in stdout.splitlines():
         if not line.strip():
             continue
@@ -73,9 +78,7 @@ def _missing_thread(stdout: str, stderr: str, thread_id: str) -> bool:
         if not isinstance(event, dict) or not isinstance(event.get("message"), str):
             return False
         messages.append(event["message"])
-    return bool(messages) and all(
-        message.strip().lower().removeprefix("error: ") in expected for message in messages
-    )
+    return all(map(missing.search, messages)) and bool(messages or missing.search(stderr))
 
 
 class CodexAdapter(BaseA2AAdapter):
@@ -335,6 +338,15 @@ class CodexAdapter(BaseA2AAdapter):
 
         response_text = "\n\n".join(text_parts)
         return ParseResult(text=response_text, session_id=thread_id)
+
+    def _session_id_in(self, line: str) -> str | None:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(event, dict) and event.get("type") == "thread.started":
+            return self._extract_thread_id(event)
+        return None
 
     def _extract_error(self, stdout_text: str) -> str | None:
         error_msg: str | None = None

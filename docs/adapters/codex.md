@@ -53,6 +53,10 @@ Each A2A conversation (`contextId`) resumes the same Codex session after
 the server restarts. A request without a `contextId` starts a new
 session. See [../cli.md](../cli.md#session-state).
 
+A message that was canceled, timed out or crashed stays part of the
+conversation, also when it was the first one. If it was stopped before Codex
+finished its first step, such as a command, the next message may not know it.
+
 ## Configuration
 
 Codex reads `~/.codex/config.toml` and `AGENTS.md`. It starts a fresh

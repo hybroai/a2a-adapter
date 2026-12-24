@@ -570,6 +570,26 @@ class CommandResult:
     stdin: str | None = None
 
 
+class _WatchedStdout:
+    """A CLI's stdout for ``communicate()``: shows each full line while it is read."""
+
+    def __init__(self, stdout: asyncio.StreamReader, see_line: Callable[[str], None]) -> None:
+        self._stdout = stdout
+        self._see_line = see_line
+
+    async def read(self) -> bytes:
+        chunks: list[bytes] = []
+        line: list[bytes] = []  # the pieces of the line that is not complete yet
+        while chunk := await self._stdout.read(65536):
+            chunks.append(chunk)
+            *ends, rest = chunk.split(b"\n")
+            for end in ends:
+                self._see_line(b"".join([*line, end]).decode("utf-8", errors="replace"))
+                line = []
+            line.append(rest)
+        return b"".join(chunks)
+
+
 @dataclass(frozen=True, slots=True)
 class ParseResult:
     """Output of _parse_invoke_output() — response text + optional session ID.
@@ -913,6 +933,11 @@ class BaseA2AAdapter(ABC):
             raise FileNotFoundError(self._binary_not_found_message())
 
         # 4. Track
+        new_conversation = context_key is not None and context_key not in self._sessions
+        if new_conversation and proc.stdout is not None:
+            proc.stdout = _WatchedStdout(
+                proc.stdout, lambda line: self._see_session(context_key, line)
+            )
         self._active_processes[task_id] = proc
         aborted = False
         try:
@@ -935,8 +960,8 @@ class BaseA2AAdapter(ABC):
                 _kill_process_tree(proc)
                 await _wait_reaped(proc)
                 raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
-            except (asyncio.CancelledError, OSError):
-                # Cancellation or a pipe error must not orphan the tree.
+            except BaseException:
+                # Cancellation, a pipe error or a failed hook must not orphan the tree.
                 aborted = True
                 _kill_process_tree(proc)
                 await _wait_reaped(proc)
@@ -1218,6 +1243,7 @@ class BaseA2AAdapter(ABC):
                 if not text:
                     continue
 
+                self._see_session(context_key, text)
                 event = self._handle_stream_line(text)
                 if event is None:
                     continue
@@ -1396,6 +1422,19 @@ class BaseA2AAdapter(ABC):
             del self._sessions[next(iter(self._sessions))]
         self._save_sessions()
 
+    def _see_session(self, context_key: str | None, line: str) -> None:
+        """Save the session a running CLI names, if the conversation has none yet.
+
+        So a first message that is stopped keeps its session. A saved session
+        is not replaced before the run has finished: a stopped run may have
+        named a new one that the CLI never wrote.
+        """
+        if context_key is None or context_key in self._sessions:
+            return
+        session_id = self._session_id_in(line)
+        if session_id:
+            self._remember_session(context_key, session_id)
+
     def _load_sessions(self) -> None:
         """Load session mapping from disk. Missing/corrupt -> empty dict."""
         try:
@@ -1488,6 +1527,10 @@ class BaseA2AAdapter(ABC):
     def _handle_stream_line(self, line: str) -> StreamEvent | None:
         """Parse one stdout line for streaming. Override if supports_streaming()."""
         raise NotImplementedError("Streaming CLI adapters must implement _handle_stream_line")
+
+    def _session_id_in(self, line: str) -> str | None:
+        """Override: the session id a stdout line names when a run starts."""
+        return None
 
     def _select_invoke_output(self, stdout_text: str, stderr_text: str) -> str:
         """Pick the text to parse from a successful run. Optional.

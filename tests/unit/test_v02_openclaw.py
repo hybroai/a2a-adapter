@@ -338,6 +338,7 @@ class FakeProcess:
     """
 
     def __init__(self, stdout: bytes = b"", stderr: bytes = b"", returncode: int = 0):
+        self.stdout = None  # only communicate() is used
         self._stdout = stdout
         self._stderr = stderr
         self._exit_code = returncode

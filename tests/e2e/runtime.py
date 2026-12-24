@@ -97,7 +97,14 @@ async def scenario_claude(ws: Workspace) -> None:
 
         async with check("claude: cancel mid-stream kills the agent, its child and its tool"):
             tag = "claude-cancel"
-            await cancel_mid_stream(ws, client, f"mode:child tag:{tag}", tag=tag)
+            context = uuid.uuid4().hex
+            await cancel_mid_stream(
+                ws, client, f"mode:child tag:{tag}", tag=tag, context_id=context
+            )
+
+        async with check("claude: the message after a canceled first one continues its session"):
+            text = artifact_text(await send(client, "mode:reply next", context_id=context))
+            expect("turn=2" in text, f"no resume: {text!r}")
 
         async with check("claude: crash gives a generic error, no stderr"):
             await crash_is_readable(client)
@@ -220,7 +227,12 @@ async def scenario_codex(ws: Workspace) -> None:
 
         async with check("codex: cancel mid-run kills the agent, its child and its tool"):
             tag = "codex-cancel"
-            await cancel_mid_run(ws, client, f"mode:child tag:{tag}", tag=tag)
+            context = uuid.uuid4().hex
+            await cancel_mid_run(ws, client, f"mode:child tag:{tag}", tag=tag, context_id=context)
+
+        async with check("codex: the message after a canceled first one continues its session"):
+            text = artifact_text(await send(client, "mode:reply next", context_id=context))
+            expect("turn=2" in text, f"no resume: {text!r}")
 
         async with check("codex: crash gives a generic error, no stderr"):
             await crash_is_readable(client)
