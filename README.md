@@ -66,28 +66,28 @@ serve_agent(adapter, host="0.0.0.0", auth_token=os.environ["A2A_AUTH_TOKEN"])
 Push notifications are off by default. Most built-in adapters read only
 text; a message with a file fails unless that adapter enables attachments.
 A client can limit returned parts with `acceptedOutputModes`. Details are
-in [docs/server.md](docs/server.md).
+in [docs/server.md](https://github.com/hybroai/a2a-adapter/blob/main/docs/server.md).
 
 ### Supported Adapters
 
 | Framework or agent | Adapter | Streaming | Guide | Example |
 |---|---|---:|---|---|
-| Claude Code | `ClaudeCodeAdapter` | Yes | [docs](docs/adapters/claude-code.md) | [claude_code_agent.py](examples/claude_code_agent.py) |
-| Codex | `CodexAdapter` | No | [docs](docs/adapters/codex.md) | [codex_agent.py](examples/codex_agent.py) |
-| Antigravity CLI (`agy`) | `AntigravityAdapter` | Yes | [docs](docs/adapters/antigravity.md) | [antigravity_agent.py](examples/antigravity_agent.py) |
-| Pi | `PiAdapter` | Yes | [docs](docs/adapters/pi.md) | [pi_agent.py](examples/pi_agent.py) |
-| omp (oh-my-pi) | `OmpAdapter` | Yes | [docs](docs/adapters/omp.md) | [omp_agent.py](examples/omp_agent.py) |
-| OpenClaw | `OpenClawAdapter` | No | [docs](docs/adapters/openclaw.md) | [openclaw_agent.py](examples/openclaw_agent.py) |
-| n8n | `N8nAdapter` | No | [docs](docs/adapters/n8n.md) | [n8n_agent.py](examples/n8n_agent.py) |
-| LangGraph | `LangGraphAdapter` | Yes | [docs](docs/adapters/langgraph.md) | [langgraph_server.py](examples/langgraph_server.py) |
-| LangChain | `LangChainAdapter` | Yes | [docs](docs/adapters/langchain.md) | [langchain_agent.py](examples/langchain_agent.py) |
-| CrewAI | `CrewAIAdapter` | No | [docs](docs/adapters/crewai.md) | [crewai_agent.py](examples/crewai_agent.py) |
-| Ollama | `OllamaAdapter` | Yes | [docs](docs/adapters/ollama.md) | [ollama_agent.py](examples/ollama_agent.py) |
-| Hermes Agent | `HermesAdapter` | Yes | [docs](docs/adapters/hermes.md) | [hermes_agent.py](examples/hermes_agent.py) |
-| DeepSeek Harness | `DeepSeekHarnessAdapter` | Yes | [docs](docs/adapters/deepseek-harness.md) | [deepseek_harness_agent.py](examples/deepseek_harness_agent.py) |
-| DeepSeek Harness, headless CLI (stateless) | `DeepSeekHarnessHeadlessAdapter` | No | [docs](docs/adapters/deepseek-harness.md) | — |
-| Python callable | `CallableAdapter` | Optional | [docs](docs/adapters/callable.md) | [quickstart.py](examples/quickstart.py) |
-| Custom class | `BaseA2AAdapter` | Optional | [docs](docs/adapters/custom.md) | [custom_adapter.py](examples/custom_adapter.py) |
+| Claude Code | `ClaudeCodeAdapter` | Yes | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/claude-code.md) | [claude_code_agent.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/claude_code_agent.py) |
+| Codex | `CodexAdapter` | No | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/codex.md) | [codex_agent.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/codex_agent.py) |
+| Antigravity CLI (`agy`) | `AntigravityAdapter` | Yes | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/antigravity.md) | [antigravity_agent.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/antigravity_agent.py) |
+| Pi | `PiAdapter` | Yes | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/pi.md) | [pi_agent.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/pi_agent.py) |
+| omp (oh-my-pi) | `OmpAdapter` | Yes | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/omp.md) | [omp_agent.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/omp_agent.py) |
+| OpenClaw | `OpenClawAdapter` | No | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/openclaw.md) | [openclaw_agent.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/openclaw_agent.py) |
+| n8n | `N8nAdapter` | No | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/n8n.md) | [n8n_agent.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/n8n_agent.py) |
+| LangGraph | `LangGraphAdapter` | Yes | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/langgraph.md) | [langgraph_server.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/langgraph_server.py) |
+| LangChain | `LangChainAdapter` | Yes | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/langchain.md) | [langchain_agent.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/langchain_agent.py) |
+| CrewAI | `CrewAIAdapter` | No | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/crewai.md) | [crewai_agent.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/crewai_agent.py) |
+| Ollama | `OllamaAdapter` | Yes | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/ollama.md) | [ollama_agent.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/ollama_agent.py) |
+| Hermes Agent | `HermesAdapter` | Yes | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/hermes.md) | [hermes_agent.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/hermes_agent.py) |
+| DeepSeek Harness | `DeepSeekHarnessAdapter` | Yes | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/deepseek-harness.md) | [deepseek_harness_agent.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/deepseek_harness_agent.py) |
+| DeepSeek Harness, headless CLI (stateless) | `DeepSeekHarnessHeadlessAdapter` | No | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/deepseek-harness.md) | — |
+| Python callable | `CallableAdapter` | Optional | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/callable.md) | [quickstart.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/quickstart.py) |
+| Custom class | `BaseA2AAdapter` | Optional | [docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/custom.md) | [custom_adapter.py](https://github.com/hybroai/a2a-adapter/blob/main/examples/custom_adapter.py) |
 
 ## 2. Use It as a CLI
 
@@ -107,18 +107,18 @@ a2a-adapter claude --port 9010
 
 Options before `--` configure the A2A server. Options after `--` are passed
 to the underlying agent CLI. Install notes, the other start commands, and
-server options are in [docs/cli.md](docs/cli.md). Image input is in
-[docs/images.md](docs/images.md). Per-agent caveats are on the adapter
+server options are in [docs/cli.md](https://github.com/hybroai/a2a-adapter/blob/main/docs/cli.md). Image input is in
+[docs/images.md](https://github.com/hybroai/a2a-adapter/blob/main/docs/images.md). Per-agent caveats are on the adapter
 guides above.
 
 ## Documentation
 
-- [Quick Start](QUICKSTART.md) - end-to-end setup and testing guide
-- [Docs](docs/README.md) - server, CLI, images, and adapter guides
-- [Examples](examples/README.md) - runnable examples for each adapter
-- [Architecture](ARCHITECTURE.md) - SDK delegation, request flow, and internals
-- [Changelog](CHANGELOG.md) - release notes and migration history
-- [Contributing](CONTRIBUTING.md) - development setup and contribution guide
+- [Quick Start](https://github.com/hybroai/a2a-adapter/blob/main/QUICKSTART.md) - end-to-end setup and testing guide
+- [Docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/README.md) - server, CLI, images, and adapter guides
+- [Examples](https://github.com/hybroai/a2a-adapter/blob/main/examples/README.md) - runnable examples for each adapter
+- [Architecture](https://github.com/hybroai/a2a-adapter/blob/main/ARCHITECTURE.md) - SDK delegation, request flow, and internals
+- [Changelog](https://github.com/hybroai/a2a-adapter/blob/main/CHANGELOG.md) - release notes and migration history
+- [Contributing](https://github.com/hybroai/a2a-adapter/blob/main/CONTRIBUTING.md) - development setup and contribution guide
 
 ## Star History
 
@@ -126,7 +126,7 @@ guides above.
 
 ## License
 
-Apache-2.0 - see [LICENSE](LICENSE).
+Apache-2.0 - see [LICENSE](https://github.com/hybroai/a2a-adapter/blob/main/LICENSE).
 
 Built by [HYBRO AI](https://hybro.ai). Powered by the
 [A2A Protocol](https://github.com/a2aproject/A2A).
