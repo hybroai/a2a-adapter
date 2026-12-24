@@ -8,7 +8,10 @@ pip install "a2a-adapter[crewai]"
 ```
 
 ```python
+from crewai import Agent, Crew, Process
 from a2a_adapter import CrewAIAdapter, serve_agent
+
+crew = Crew(agents=[...], tasks=[...], process=Process.sequential)
 
 adapter = CrewAIAdapter(crew=crew, name="Research Crew", timeout=600)
 serve_agent(adapter, port=9000)

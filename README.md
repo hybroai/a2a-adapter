@@ -13,7 +13,7 @@ It handles AgentCard generation, JSON-RPC, task lifecycle, and streaming through
 the official A2A SDK, so your adapter only needs to invoke the underlying agent.
 
 Works with Claude Code, Codex, Antigravity CLI, Pi, omp, OpenClaw, n8n, LangGraph, LangChain,
-CrewAI, Ollama, Hermes Agent, and custom Python functions.
+CrewAI, Ollama, Hermes Agent, DeepSeek Harness, and custom Python functions.
 
 ## Two Ways to Use It
 
@@ -91,30 +91,79 @@ in [docs/server.md](https://github.com/hybroai/a2a-adapter/blob/main/docs/server
 
 ## 2. Use It as a CLI
 
-Start a classic local agent (Claude Code, Codex, Antigravity CLI, Pi, omp,
-OpenClaw, or DeepSeek Harness) as an A2A server with one command.
+Start a classic local agent as an A2A server with one command. Install the
+CLI as an isolated tool, so `a2a-adapter` lands on your `PATH`:
 
 ```bash
 uv tool install a2a-adapter    # or: pipx install a2a-adapter
 ```
 
-a2a-adapter wraps the agent you already have; it doesn't install it. Start
-the server from the project directory the agent should work in:
+Avoid a system-wide `pip install`: macOS's built-in `pip` runs Python 3.9,
+which is too old, and Homebrew and many Linux distributions block it.
+`a2a-adapter` wraps the agent you already have; it doesn't install it. For
+example, install Claude Code and run `claude` once to sign in. If the agent
+isn't on `PATH`, pass `--executable /path/to/agent`.
+
+Start it from the project directory the agent should work in:
 
 ```bash
 a2a-adapter claude --port 9010
+a2a-adapter pi --port 9012
+a2a-adapter omp --port 9015
+a2a-adapter codex --port 9011
+a2a-adapter antigravity --port 9014
+a2a-adapter openclaw --port 9008
+a2a-adapter dsh --port 9013
 ```
 
+DeepSeek Harness needs its extra and `DEEPSEEK_API_KEY`. See
+[the DeepSeek Harness guide](https://github.com/hybroai/a2a-adapter/blob/main/docs/adapters/deepseek-harness.md).
+
 Options before `--` configure the A2A server. Options after `--` are passed
-to the underlying agent CLI. Install notes, the other start commands, and
-server options are in [docs/cli.md](https://github.com/hybroai/a2a-adapter/blob/main/docs/cli.md). Image input is in
-[docs/images.md](https://github.com/hybroai/a2a-adapter/blob/main/docs/images.md). Per-agent caveats are on the adapter
-guides above.
+to the underlying agent CLI:
+
+```bash
+a2a-adapter claude --port 9010 -- --model <model>
+```
+
+Install notes, server options, and session storage are in
+[docs/cli.md](https://github.com/hybroai/a2a-adapter/blob/main/docs/cli.md).
+Image input is in
+[docs/images.md](https://github.com/hybroai/a2a-adapter/blob/main/docs/images.md).
+Per-agent caveats are on the adapter guides above.
+
+## 3. Check It
+
+Replace the port with the one you started. The SDK example uses `9000`;
+the CLI examples above use the ports in those commands.
+
+```bash
+# Fetch the auto-generated Agent Card
+curl http://127.0.0.1:9000/.well-known/agent-card.json
+
+# Send a message
+curl -X POST http://127.0.0.1:9000 \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": "1",
+    "method": "message/send",
+    "params": {
+      "message": {
+        "role": "user",
+        "messageId": "msg-1",
+        "parts": [{"kind": "text", "text": "Hello!"}]
+      }
+    }
+  }'
+```
+
+The JSON-RPC response includes the agent's reply. If install or startup
+fails, see [docs/troubleshooting.md](https://github.com/hybroai/a2a-adapter/blob/main/docs/troubleshooting.md).
 
 ## Documentation
 
-- [Quick Start](https://github.com/hybroai/a2a-adapter/blob/main/QUICKSTART.md) - end-to-end setup and testing guide
-- [Docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/README.md) - server, CLI, images, and adapter guides
+- [Docs](https://github.com/hybroai/a2a-adapter/blob/main/docs/README.md) - server, CLI, images, adapter guides, and troubleshooting
 - [Examples](https://github.com/hybroai/a2a-adapter/blob/main/examples/README.md) - runnable examples for each adapter
 - [Architecture](https://github.com/hybroai/a2a-adapter/blob/main/ARCHITECTURE.md) - SDK delegation, request flow, and internals
 - [Changelog](https://github.com/hybroai/a2a-adapter/blob/main/CHANGELOG.md) - release notes and migration history

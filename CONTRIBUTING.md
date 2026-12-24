@@ -462,8 +462,7 @@ a2a-adapter/
 │   ├── integration/       # In-process A2A tests
 │   └── e2e/               # Offline loopback servers and shared contracts
 ├── pyproject.toml         # Package configuration
-├── README.md              # Project overview
-├── QUICKSTART.md          # First-run setup
+├── README.md              # Project overview and first run
 ├── ARCHITECTURE.md        # Technical documentation
 └── CONTRIBUTING.md        # This file
 ```

@@ -9,7 +9,17 @@ pip install "a2a-adapter[langchain]"
 ```
 
 ```python
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_openai import ChatOpenAI
 from a2a_adapter import LangChainAdapter, serve_agent
+
+chain = (
+    ChatPromptTemplate.from_messages([
+        ("system", "You are a helpful assistant."),
+        ("user", "{input}"),
+    ])
+    | ChatOpenAI(model="gpt-4o-mini", streaming=True)
+)
 
 adapter = LangChainAdapter(runnable=chain, input_key="input", name="Chat Agent")
 serve_agent(adapter, port=9000)

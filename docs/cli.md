@@ -14,9 +14,12 @@ on your `PATH`:
 uv tool install a2a-adapter    # or: pipx install a2a-adapter
 ```
 
-Upgrade later with `uv tool upgrade a2a-adapter`. Avoid a system-wide
-`pip install`: macOS's built-in `pip` runs Python 3.9, which is too old,
-and Homebrew and many Linux distributions block it (PEP 668).
+Don't have uv? Install it with
+`curl -LsSf https://astral.sh/uv/install.sh | sh`. uv fetches a suitable
+Python 3.11+ automatically. Upgrade later with
+`uv tool upgrade a2a-adapter`. Avoid a system-wide `pip install`:
+macOS's built-in `pip` runs Python 3.9, which is too old, and Homebrew
+and many Linux distributions block it (PEP 668).
 
 DeepSeek Harness needs its extra. See
 [adapters/deepseek-harness.md](adapters/deepseek-harness.md).

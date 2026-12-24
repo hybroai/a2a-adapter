@@ -4,6 +4,61 @@
 that server too. Adapter-specific behavior is on the
 [adapter pages](README.md#adapters).
 
+## ASGI deployment
+
+`to_a2a()` returns a Starlette ASGI app:
+
+```python
+from a2a_adapter import N8nAdapter, to_a2a
+
+adapter = N8nAdapter(webhook_url="http://localhost:5678/webhook/agent")
+app = to_a2a(adapter)
+
+# Deploy: gunicorn app:app -k uvicorn.workers.UvicornWorker
+```
+
+## Register a third-party adapter
+
+```python
+from a2a_adapter import register_adapter, BaseA2AAdapter
+
+@register_adapter("my_framework")
+class MyFrameworkAdapter(BaseA2AAdapter):
+    async def invoke(self, user_input, context_id=None, **kwargs):
+        return "Hello from my framework!"
+```
+
+## Call the server
+
+The README shows the curl check. The same request from Python:
+
+```python
+import asyncio, httpx
+
+async def main():
+    async with httpx.AsyncClient(timeout=60) as client:
+        card = (await client.get("http://localhost:9000/.well-known/agent-card.json")).json()
+        print(f"Agent: {card['name']}")
+
+        resp = await client.post("http://localhost:9000", json={
+            "jsonrpc": "2.0",
+            "id": "1",
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "role": "user",
+                    "messageId": "msg-1",
+                    "parts": [{"kind": "text", "text": "Hello!"}],
+                }
+            },
+        })
+        print(resp.json())
+
+asyncio.run(main())
+```
+
+You can also run `python examples/single_agent_client.py`.
+
 ## Bind address and auth
 
 `serve_agent()` binds `127.0.0.1` by default. To accept remote

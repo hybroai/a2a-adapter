@@ -1,16 +1,19 @@
 # Documentation
 
-Start with the [README](../README.md) for the SDK and CLI overview, or
-[QUICKSTART.md](../QUICKSTART.md) for a first run.
+Start with the [README](../README.md) to install, start a server, and
+send a first message.
 
 ## Shared guides
 
 - [Server](server.md) — bind address, auth, push notifications, output
-  modes, attachments, errors, cancel, and timeout
+  modes, attachments, errors, cancel, timeout, ASGI, and adapter
+  registration
 - [CLI](cli.md) — install, start commands, server options, sessions, and
   agent configuration
 - [Images](images.md) — image input for Claude Code, Codex, Pi, omp, and
   DeepSeek Harness
+- [Troubleshooting](troubleshooting.md) — install, `PATH`, Python
+  version, ports, and API keys
 
 ## Adapters
 
