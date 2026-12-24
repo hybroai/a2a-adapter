@@ -41,9 +41,9 @@ logger = logging.getLogger(__name__)
 # servers, tool processes. Signalling only the direct child leaves those
 # running and holding its stdout/stderr pipes. On POSIX each CLI therefore
 # starts in a new session, so it leads its own process group and the whole
-# tree can be signalled at once with ``os.killpg``. A CLI helper that moves
-# itself into yet another session escapes the group; Windows keeps the
-# single-process kill.
+# tree can be signalled at once with ``os.killpg``. A tool command that runs in
+# yet another session escapes the group: adapters whose CLI starts them that
+# way also search for its descendants. Windows keeps the single-process kill.
 
 # Server secrets that must not reach the agent or the tools it runs. Removed
 # from a CLI's environment unless the adapter's own env_vars set them.
@@ -556,7 +556,8 @@ class BaseA2AAdapter(ABC):
 
     # Also kill the CLI's descendants that left its process group (tools it
     # starts in a session of their own) on cancel, timeout, close and
-    # shutdown. Lists processes with `ps` on each such kill. POSIX only.
+    # shutdown. Lists processes with `ps` on each such kill. POSIX only. A
+    # process whose parent already exited is not found.
     _kill_detached_descendants = False
 
     # Fail a message with raw or url parts before invoke() or stream() runs.

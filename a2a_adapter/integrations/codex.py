@@ -104,6 +104,9 @@ class CodexAdapter(BaseA2AAdapter):
         serve_agent(adapter, port=9011)
     """
 
+    # codex starts each shell command in a process group of its own (0.162.1).
+    _kill_detached_descendants = True
+
     def __init__(
         self,
         working_dir: str,

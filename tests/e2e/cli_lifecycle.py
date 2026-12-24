@@ -60,6 +60,8 @@ def _fake_pi(ws: Workspace) -> FakeOmp:
                 "crash": [{"reply": {}}, {"exit": 3}],
                 # Never quiet for a full timeout, but the whole turn must time out.
                 "drip": [{"reply": {}}] + [{"delta": "tick"}, {"sleep": 0.2}] * 12 + [settled],
+                # Pi 1.10.0 runs each tool command outside its own process group.
+                "tool": [{"reply": {}}, {"spawn_detached": "tool"}, {"hang": True}],
             },
             "on_abort": [{"abort_reply": {}}, {"frame": aborted}, settled],
         },
@@ -127,6 +129,19 @@ async def scenario_pi(ws: Workspace) -> None:
             expect(await server.stop(), "server did not stop on SIGINT")
             alive = await ws.wait_dead(fake.pids)
             expect(not alive, f"Pi processes still alive after shutdown: {alive}")
+
+    async with Server(ws, args, fake.env) as server, client_for(server) as client:
+        async with check("pi: shutdown mid-run stops Pi and its tool command"):
+            ws.track_pids(fake.dir / "tool")
+            streaming = asyncio.create_task(stream(client, "tool", []))
+            try:
+                tool = await fake.wait_child("tool")
+                expect(await server.stop(), "server did not stop on SIGINT")
+                alive = await ws.wait_dead([*fake.pids, tool])
+                expect(not alive, f"Pi processes still alive after shutdown: {alive}")
+            finally:
+                streaming.cancel()
+                await asyncio.gather(streaming, return_exceptions=True)
 
 
 async def scenario_antigravity(ws: Workspace) -> None:

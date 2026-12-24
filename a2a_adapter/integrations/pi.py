@@ -218,6 +218,9 @@ class PiRpcProcess:
                 cwd=self.working_dir,
                 env=env,
                 limit=self.stdout_limit,
+                # Pi (1.10.0) starts each shell command in a process group of
+                # its own. It stops those itself on SIGTERM, not on SIGKILL.
+                sweep_descendants=True,
             )
         except FileNotFoundError as error:
             raise FileNotFoundError(
@@ -730,7 +733,7 @@ class PiRpcProcess:
         self._turn_settled.set()
 
     def kill_now(self) -> None:
-        """SIGKILL Pi and its process group immediately (signal-handler safe)."""
+        """SIGKILL Pi and its process tree immediately (signal-handler safe)."""
         if self._process is not None:
             _kill_process_tree(self._process)
             # SIGKILL can't be ignored: the group is done, and its ID must not
@@ -739,6 +742,10 @@ class PiRpcProcess:
 
     async def _terminate_process(self) -> None:
         """SIGTERM Pi's process group, wait the grace period, then SIGKILL it.
+
+        On SIGTERM Pi closes its MCP servers and kills each command's own
+        process group. Known gap: a process that a command moved into another
+        group survives if Pi exits then; the SIGKILL finds it only while Pi runs.
 
         For a group we spawned, the group is signalled even when Pi already
         exited, since its tool children may not have; only the waits are
@@ -995,7 +1002,7 @@ class PiAdapter(BaseA2AAdapter):
         self._cancelled_tasks.discard(task_id)
 
     def kill_children_now(self) -> None:
-        """SIGKILL the Pi RPC process group, synchronously (no SIGTERM grace)."""
+        """SIGKILL the Pi RPC process tree, synchronously (no SIGTERM grace)."""
         rpc = self._rpc
         if rpc is not None:
             rpc.kill_now()

@@ -470,6 +470,13 @@ elif sys.argv[3] == "detached-release-exit":
 elif sys.argv[3] == "setsid-exit":
     # Leaves the group but keeps Pi's pipes, so wait() blocks while it runs.
     grandchild = subprocess.Popen(["sleep", "30"], start_new_session=True)
+elif sys.argv[3] == "term-mcp":
+    # Leaves a marker if it may run on for a moment after its stdin closed.
+    server = "import sys, time; sys.stdin.read(); time.sleep(0.2); open(sys.argv[1], 'w')"
+    grandchild = subprocess.Popen(
+        [sys.executable, "-c", server, sys.argv[1] + ".flushed"],
+        stdin=subprocess.PIPE, stdout=null, stderr=null, start_new_session=True,
+    )
 else:
     grandchild = subprocess.Popen(["sleep", "30"])
 with open(sys.argv[1] + ".tmp", "w") as f:
@@ -483,6 +490,12 @@ if sys.argv[3] == "term-graceful":
         open(sys.argv[1] + ".termed", "w").close()
         os._exit(0)
     signal.signal(signal.SIGTERM, on_term)
+if sys.argv[3] == "term-mcp":
+    def on_term(*_):
+        grandchild.stdin.close()
+        grandchild.wait()
+        os._exit(0)
+    signal.signal(signal.SIGTERM, on_term)
 open(sys.argv[2], "w").close()
 if sys.argv[3] == "setsid-exit":
     time.sleep(0.5)  # let the test start its watchers before Pi exits
@@ -491,7 +504,7 @@ elif sys.argv[3] not in ("exit", "detached-exit", "detached-release-exit"):
 """
 
 
-async def _spawn_pi_tree(tmp_path, mode: str):
+async def _spawn_pi_tree(tmp_path, mode: str, *, sweep: bool = False):
     from asyncio.subprocess import PIPE, create_subprocess_exec
 
     from a2a_adapter.base_adapter import _spawn_cli
@@ -508,6 +521,7 @@ async def _spawn_pi_tree(tmp_path, mode: str):
         stdin=PIPE,
         stdout=PIPE,
         stderr=PIPE,
+        sweep_descendants=sweep,
     )
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 5
@@ -807,6 +821,24 @@ async def test_close_task_cancelled_kills_group(tmp_path):
             _kill_test_pids(leader, grandchild)
         with __import__("contextlib").suppress(Exception):
             await asyncio.wait_for(proc.wait(), 5)
+
+
+@_posix_only
+@pytest.mark.asyncio
+async def test_close_lets_pi_shut_its_mcp_servers_down(tmp_path):
+    """Pi 1.10.0 runs MCP servers in groups of their own and closes them on SIGTERM."""
+    proc, leader, grandchild = await _spawn_pi_tree(tmp_path, "term-mcp", sweep=True)
+    rpc = _rpc(tmp_path)
+    rpc._process = proc
+    rpc.cancel_grace_timeout = 5
+    try:
+        await asyncio.wait_for(rpc.close(), 10)
+        assert (tmp_path / "pids.flushed").exists(), "the MCP server was killed, not closed"
+    finally:
+        _kill_test_pids(grandchild)
+        if proc.returncode is None:
+            _kill_test_pids(leader)
+        await asyncio.wait_for(proc.wait(), 5)
 
 
 @_posix_only

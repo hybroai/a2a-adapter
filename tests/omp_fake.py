@@ -22,6 +22,7 @@ The behaviour comes from the JSON scenario in ``$OMP_FAKE_SCENARIO``:
   ``{"settled": bool, "delay": s}``. Once empty, every answer is settled.
 - ``prompts``: actions per prompt message (``"*"`` matches any other one).
   Default: reply, one delta "ok", ``prompt_result`` completed, settled.
+- ``ignore_term``: ``true`` keeps running on SIGTERM.
 - ``on_abort``: actions run when an ``abort`` arrives. Default: the abort
   reply, ``prompt_result`` aborted (settled), ``session_settled``.
 
@@ -33,7 +34,7 @@ string ``"$PROMPT"`` is replaced by the current prompt id), ``result``
 ``sleep``, ``wait`` (a command matching the given keys, received after the
 current prompt), ``until_abort`` (end the script once an abort arrives),
 ``hang``, ``exit``, ``batch`` (the frames of the inner actions in one write),
-``spawn_detached`` / ``spawn_inherit`` (a ``sleep 60`` in a session of its
+``spawn_detached`` / ``spawn_inherit`` (a 60 s sleep in a session of its
 own, with its pid written to the named file; ``spawn_inherit`` keeps the
 fake's stdout and stderr), ``stderr``, ``raw`` (a line written as is,
 latin-1 encoded) and ``raw_size`` (a JSON string line of that many bytes).
@@ -186,7 +187,11 @@ class _Fake:
                 null = subprocess.DEVNULL
                 streams: dict[str, Any] = {} if inherit else {"stdout": null, "stderr": null}
                 child = subprocess.Popen(
-                    ["sleep", "60"], stdin=null, start_new_session=True, **streams
+                    # The directory in argv tells this child from a reused PID.
+                    [sys.executable, "-c", "import time; time.sleep(60)", str(self.dir)],
+                    stdin=null,
+                    start_new_session=True,
+                    **streams,
                 )
                 path = self.dir / name
                 path.with_suffix(".tmp").write_text(str(child.pid))
@@ -312,7 +317,8 @@ def _main() -> None:
 
     def on_term(*_: Any) -> None:
         (directory / "sigterm").touch()
-        os._exit(143)
+        if not scenario.get("ignore_term"):
+            os._exit(143)
 
     signal.signal(signal.SIGTERM, on_term)
 

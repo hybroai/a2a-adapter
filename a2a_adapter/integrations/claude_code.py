@@ -77,6 +77,9 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         serve_agent(adapter, port=9010)
     """
 
+    # claude starts each shell command in a process group of its own (2.1.336).
+    _kill_detached_descendants = True
+
     def __init__(
         self,
         working_dir: str,

@@ -9,11 +9,10 @@ import argparse
 import hashlib
 import json
 import re
-import subprocess
 import sys
 from pathlib import Path
 
-from tests.e2e.fake_agent import STATE, record_pids
+from tests.e2e.fake_agent import STATE, record_pids, start_tool
 
 CONVERSATION = "fake-agy-conversation"
 BLOCKING = ("agy-cancel", "agy-shutdown", "agy-file-cancel", "agy-file-shutdown")
@@ -49,13 +48,7 @@ def main() -> None:
 
     child = None
     if tag in BLOCKING:
-        child = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(60)", str(STATE)],
-            start_new_session=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        child = start_tool()
         record_pids(tag, child)
 
     prefix = "resumed: " if args.conversation else "new: "

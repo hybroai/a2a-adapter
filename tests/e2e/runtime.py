@@ -91,7 +91,7 @@ async def scenario_claude(ws: Workspace) -> None:
             status = final_status(events)
             expect(status["state"] == "TASK_STATE_COMPLETED", f"final status {status}")
 
-        async with check("claude: cancel mid-stream kills the agent and its child"):
+        async with check("claude: cancel mid-stream kills the agent, its child and its tool"):
             tag = "claude-cancel"
             await cancel_mid_stream(ws, client, f"mode:child tag:{tag}", tag=tag)
 
@@ -112,7 +112,7 @@ async def scenario_claude(ws: Workspace) -> None:
             want = f"session={ids['session']}"
             expect(want in text and "turn=3" in text, f"no resume: {text!r}")
 
-    async with check("claude: stopping the server mid-run kills the agent and its child"):
+    async with check("claude: stopping the server mid-run kills the agent, its child and its tool"):
         server = Server(ws, cli_args("claude", ws))
         async with server, client_for(server) as client:
             events: list = []
@@ -139,7 +139,7 @@ async def scenario_codex(ws: Workspace) -> None:
             text = artifact_text(task)
             expect("echo=hello" in text and "turn=1" in text, f"unexpected reply: {text!r}")
 
-        async with check("codex: cancel mid-run kills the agent and its child"):
+        async with check("codex: cancel mid-run kills the agent, its child and its tool"):
             tag = "codex-cancel"
             await cancel_mid_run(ws, client, f"mode:child tag:{tag}", tag=tag)
 
@@ -150,6 +150,18 @@ async def scenario_codex(ws: Workspace) -> None:
             await continues_session(client, {})
         async with check("codex: stale session is dropped and the run retried fresh"):
             await stale_session_retried(ws, client)
+
+        async with check("codex: stopping the server mid-run kills the agent, its child and tool"):
+            tag = "codex-shutdown"
+            sent = asyncio.create_task(send(client, f"mode:child tag:{tag}"))
+            try:
+                pids = await ws.pids(tag)
+                expect(await server.stop(), f"server did not stop on SIGINT in {STOP_TIMEOUT}s")
+                alive = await ws.wait_dead(pids)
+                expect(not alive, f"processes still alive after shutdown: {alive}")
+            finally:
+                sent.cancel()
+                await asyncio.gather(sent, return_exceptions=True)
 
 
 async def scenario_omp(ws: Workspace) -> None:
@@ -204,8 +216,8 @@ async def scenario_timeout(ws: Workspace) -> None:
     for agent in ("claude", "codex"):
         args = cli_args(agent, ws, "--timeout", str(AGENT_TIMEOUT))
         async with Server(ws, args) as server, client_for(server) as client:
-            async with check(f"{agent}: hanging agent is cut off at the total timeout"):
-                await times_out(ws, client, "hang", f"{agent}-hang")
+            async with check(f"{agent}: hanging agent is cut off with its child and its tool"):
+                await times_out(ws, client, "child", f"{agent}-hang")
             async with check(f"{agent}: agent that keeps printing is cut off at the timeout"):
                 await times_out(ws, client, "drip", f"{agent}-drip")
             async with check(f"{agent}: agent that closed stdout but runs on is cut off"):

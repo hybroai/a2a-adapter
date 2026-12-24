@@ -114,15 +114,18 @@ class BaseA2AAdapter(ABC):
 CLI adapters built on the subprocess runtime (`_run_subprocess` /
 `_run_subprocess_streaming`) start the CLI in its own session on POSIX, so
 cancel, timeout, `close()` and shutdown kill the CLI's whole process group
-(shells, MCP servers, tool processes), not only the direct child. A helper
+(shells, MCP servers, tool processes), not only the direct child. A process
 that moves itself into a new session escapes the group, unless the adapter
-sets `_kill_detached_descendants` (Antigravity does, since `agy` starts each
-tool command in a session of its own): on a kill it then stops the CLI's
-group, finds its descendants with `ps`, and kills those outside the group
-first. Windows still kills only the direct child. `OmpAdapter`, which runs its
-own long-lived process, spawns omp the same way (its tools background jobs in
-process groups of their own) and always kills with SIGKILL while omp is alive,
-since a sweep finds nothing once omp has exited.
+sets `_kill_detached_descendants` (Claude Code, Codex and Antigravity do, since
+those CLIs start each tool command outside their own group): on a kill it then
+stops the CLI's group, finds its descendants with `ps`, and kills those outside
+the group first. A process whose parent has already exited is not found.
+Windows still kills only the direct child. `PiAdapter` and `OmpAdapter`, which
+run their own long-lived process, spawn it the same way. Pi gets SIGTERM first,
+on which it closes its MCP servers and kills each command's own process group
+(a process that a command moved into another group survives); the search covers
+the SIGKILL, on Ctrl+C or when Pi does not exit in time. omp is always killed with
+SIGKILL while it is alive, since the search finds nothing once omp has exited.
 A cancel that finds no running CLI queues a per-task marker; the executor
 calls `_release_task(task_id)` once the task's `execute()` and `cancel()`
 have both finished, so unconsumed markers do not pile up. Adapters that keep
