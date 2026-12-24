@@ -88,6 +88,13 @@ def command_line(pid: int) -> str | None:
     return result.stdout.strip() or None
 
 
+async def exited(proc: subprocess.Popen, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    return proc.poll() is not None
+
+
 class Workspace:
     """Temp dirs shared by one run: agent cwd, state home, fake-agent state."""
 
@@ -252,9 +259,7 @@ class Server:
             return True
         proc.send_signal(signal.SIGINT)
         try:
-            deadline = time.monotonic() + STOP_TIMEOUT
-            while proc.poll() is None and time.monotonic() < deadline:
-                await asyncio.sleep(0.05)
+            await exited(proc, STOP_TIMEOUT)
         finally:  # also when a second interrupt cancels the wait
             stopped = proc.poll() is not None
             if not stopped:
@@ -342,7 +347,10 @@ async def send(client: httpx.AsyncClient, text: Prompt, **ids) -> dict:
 
 async def stream(client: httpx.AsyncClient, text: Prompt, events: list, **ids) -> None:
     """SendStreamingMessage; appends (arrival time, result) to ``events``."""
-    body = rpc("SendStreamingMessage", message(text, **ids))
+    await read_stream(client, rpc("SendStreamingMessage", message(text, **ids)), events)
+
+
+async def read_stream(client: httpx.AsyncClient, body: dict, events: list) -> None:
     async with client.stream("POST", "/", json=body, headers=V1) as resp:
         expect(resp.status_code == 200, f"stream returned HTTP {resp.status_code}")
         async for line in resp.aiter_lines():

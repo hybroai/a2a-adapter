@@ -10,6 +10,7 @@ The prompt picks the behaviour: ``mode:<name> tag:<tag> <text>``.
 
   reply   one answer naming the session and turn (the default)
   slow    five answers, 0.1 s apart (Claude streams each one)
+  long    print "started" and "working", then "finished" 3.5 s later
   child   print "started" and "working", start a child in the same group and a
           tool command in a session of its own (as claude 2.1.336 and codex
           0.162.1 run them), then sleep forever
@@ -244,6 +245,11 @@ def main() -> int:
         for i in range(1, 6):
             dialect.say(f"chunk {i}")
             time.sleep(0.1)
+    elif mode == "long":
+        dialect.say("started")
+        dialect.say("working")
+        time.sleep(3.5)  # longer than the server keeps an idle stream after SIGTERM
+        dialect.say("finished")
     elif mode == "drip":
         for i in range(1, 100_000):
             dialect.say(f"tick {i}")

@@ -163,8 +163,16 @@ On POSIX, cancel, timeout, and shutdown stop the agent and everything it
 started (shells, MCP servers, tool processes). Finding tool processes that
 an agent runs outside its own process group needs `ps` from procps: slim Linux
 images may lack it (Debian package `procps`). Ctrl+C or closing the
-terminal stops running agents immediately. SIGTERM lets in-flight
-requests finish (uvicorn's graceful timeout), then stops them.
+terminal stops running agents immediately.
+
+SIGTERM refuses new connections and lets in-flight requests and streams finish
+before the server exits. An agent that does not finish stops at its own timeout
+(`--timeout`), if it has one. There is no other limit: pass
+`timeout_graceful_shutdown` to `serve_agent` to set one, or send a second
+signal to stop the agents at once. Give a process supervisor a longer stop
+timeout than the agent's: after a SIGKILL nothing stops the agents. This applies
+to the CLI and `serve_agent`. If you serve `to_a2a()` with your own uvicorn,
+SIGTERM cuts streams without a final state.
 
 Agents run detached from the server's terminal, so a tool that prompts on
 `/dev/tty` (an SSH passphrase, a GPG pinentry) fails instead of prompting.

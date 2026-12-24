@@ -30,15 +30,18 @@ from .harness import (
     Server,
     Workspace,
     artifact_text,
+    call,
     cancel_mid_run,
     cancel_mid_stream,
     check,
     cli_args,
     client_for,
+    exited,
     expect,
     final_status,
     is_alive,
     message,
+    read_stream,
     results,
     rpc,
     send,
@@ -127,6 +130,81 @@ async def scenario_claude(ws: Workspace) -> None:
                 streaming.cancel()
                 with contextlib.suppress(BaseException):
                     await streaming
+
+
+async def scenario_sigterm(ws: Workspace) -> None:
+    """SIGTERM lets a running stream end by itself; a second signal does not."""
+    server = Server(ws, cli_args("claude", ws))
+    async with server, client_for(server) as client:
+        async with check("sigterm: a running stream goes on to its final state, then the exit"):
+            async with streaming(client, "mode:long") as (task, events):
+                server.proc.send_signal(signal.SIGTERM)
+                await asyncio.sleep(0.5)
+                with contextlib.suppress(httpx.ConnectError):
+                    async with client_for(server) as late:
+                        await late.get(CARD_PATH)
+                    raise CheckFailed("a new connection was accepted after SIGTERM")
+                await asyncio.wait_for(task, 10)
+            status = final_status(events)
+            expect(status["state"] == "TASK_STATE_COMPLETED", f"final status {status}")
+            expect(await exited(server.proc, STOP_TIMEOUT), "server still runs after the stream")
+            code = server.proc.returncode
+            expect(code == -signal.SIGTERM, f"exit code {code}")
+
+    server = Server(ws, cli_args("claude", ws))
+    async with server, client_for(server) as client:
+        async with check("sigterm: a subscriber to a running task gets its final state"):
+            params = message("mode:long")
+            params["configuration"] = {"returnImmediately": True}
+            task = (await call(client, "SendMessage", params))["task"]
+            events: list = []
+            body = rpc("SubscribeToTask", {"id": task["id"]})
+            reading = asyncio.create_task(read_stream(client, body, events))
+            try:
+                await arrived(events, "")
+                server.proc.send_signal(signal.SIGTERM)
+                await asyncio.wait_for(reading, 10)
+            finally:
+                reading.cancel()
+                await asyncio.gather(reading, return_exceptions=True)
+            status = final_status(events)
+            expect(status["state"] == "TASK_STATE_COMPLETED", f"final status {status}")
+            expect(await exited(server.proc, STOP_TIMEOUT), "server still runs after the stream")
+
+    server = Server(ws, cli_args("claude", ws))
+    async with server, client_for(server) as client:
+        async with check("sigterm: a second SIGTERM ends the stream and kills the agent"):
+            tag = "sigterm-twice"
+            async with streaming(client, f"mode:child tag:{tag}") as (task, _):
+                pids = await ws.pids(tag)
+                server.proc.send_signal(signal.SIGTERM)
+                await asyncio.sleep(1)
+                expect(not task.done(), "the first SIGTERM ended the stream")
+                server.proc.send_signal(signal.SIGTERM)
+                expect(await exited(server.proc, STOP_TIMEOUT), "server still runs")
+            alive = await ws.wait_dead(pids)
+            expect(not alive, f"processes still alive after shutdown: {alive}")
+
+
+async def arrived(events: list, kind: str) -> None:
+    """Wait for an event of ``kind`` ("" for any)."""
+    deadline = time.monotonic() + 5
+    while not any(kind in e or not kind for _, e in events):
+        expect(time.monotonic() < deadline, f"no {kind or 'event'} arrived")
+        await asyncio.sleep(0.02)
+
+
+@contextlib.asynccontextmanager
+async def streaming(client: httpx.AsyncClient, text: str):
+    """(task, events) of a stream whose first chunk has arrived."""
+    events: list = []
+    task = asyncio.create_task(stream(client, text, events))
+    try:
+        await arrived(events, "artifactUpdate")
+        yield task, events
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def scenario_codex(ws: Workspace) -> None:
@@ -279,6 +357,17 @@ async def scenario_input_required(ws: Workspace) -> None:
             expect(done["status"]["state"] == "TASK_STATE_COMPLETED", f"reply {done['status']}")
             expect(artifact_text(done) == "approved=yes", f"reply text {artifact_text(done)!r}")
 
+        async with check("input-required: a stream that waits on a paused task ends on SIGTERM"):
+            task = await send(client, "write a draft")
+            body = rpc("SubscribeToTask", {"id": task["id"]})
+            async with client.stream("POST", "/", json=body, headers=V1) as resp:
+                kind = resp.headers["content-type"]
+                expect(kind.startswith("text/event-stream"), f"no stream: {kind}")
+                lines = resp.aiter_lines()  # keep it: dropping it closes the response
+                await anext(lines)  # subscribed
+                server.proc.send_signal(signal.SIGTERM)
+                expect(await exited(server.proc, STOP_TIMEOUT), "server still runs")
+
 
 # ──── Shared check bodies ────
 
@@ -356,7 +445,7 @@ def serve_input_required(port: int, name: str) -> None:
             return InputRequired("Approve?")
 
         def get_metadata(self):
-            return AdapterMetadata(name=name, description="Pauses for approval")
+            return AdapterMetadata(name=name, description="Pauses for approval", streaming=True)
 
     serve_agent(ApprovalAdapter(), host="127.0.0.1", port=port, log_level="warning")
 
@@ -376,6 +465,7 @@ SCENARIOS = {
     "ollama": scenario_ollama,
     "timeout": scenario_timeout,
     "auth": scenario_auth,
+    "sigterm": scenario_sigterm,
     "input-required": scenario_input_required,
 }
 

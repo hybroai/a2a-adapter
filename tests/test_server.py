@@ -432,6 +432,92 @@ class TestShutdownKillsChildren:
         server.handle_exit(signal.SIGTERM, None)
         fake.assert_called_once_with()
 
+    def test_first_sigterm_is_hidden_from_sse_starlette(self):
+        """sse_starlette ends every running stream once it learns of the exit."""
+        import signal
+
+        from sse_starlette.sse import AppStatus
+
+        server = _ready_server()
+        server.handle_exit(signal.SIGTERM, None)
+        assert server.should_exit
+        assert not AppStatus.should_exit
+        server.handle_exit(signal.SIGTERM, None)
+        assert AppStatus.should_exit
+
+    @pytest.mark.parametrize("open_requests, ended", [(1, True), (2, False)])
+    @pytest.mark.parametrize("late_signal", [False, True])
+    async def test_shutdown_ends_streams_only_when_all_are_idle(
+        self, monkeypatch, open_requests, ended, late_signal
+    ):
+        import asyncio
+        import signal
+
+        import uvicorn
+        from sse_starlette.sse import AppStatus
+
+        async def drain(self, sockets=None):
+            await asyncio.sleep(0.4)  # e.g. limit_max_requests reached, no signal yet
+            if late_signal:
+                self.handle_exit(signal.SIGTERM, None)
+            await asyncio.sleep(0.4)
+
+        monkeypatch.setattr(uvicorn.Server, "shutdown", drain)
+        monkeypatch.setattr("a2a_adapter.server._IDLE_STREAM_GRACE", 0.1)
+        server = _ready_server(idle_streams=lambda: 1)
+        server.server_state.tasks = set(range(open_requests))
+        if not late_signal:
+            server.handle_exit(signal.SIGTERM, None)
+        await server.shutdown()
+        assert AppStatus.should_exit is ended
+
+    @pytest.mark.parametrize(
+        "has_run, states, idle",
+        [
+            (False, ["WORKING"], [True, True]),  # left behind by an earlier process
+            (False, ["INPUT_REQUIRED"], [True, True]),
+            (True, ["WORKING"], [False, False]),  # events may lag behind the run
+            (False, ["WORKING", None], [True, True, False]),
+            (True, ["WORKING", "INPUT_REQUIRED"], [False, False, True]),
+            (False, ["INPUT_REQUIRED", "WORKING"], [True, True, False]),
+        ],
+    )
+    async def test_subscriptions_that_nobody_may_end(self, monkeypatch, has_run, states, idle):
+        """``idle`` is the expected answer each time the stream waits for an event."""
+        from types import SimpleNamespace
+
+        from a2a.types import Task, TaskArtifactUpdateEvent, TaskState, TaskStatus
+
+        import a2a_adapter.server as server_module
+
+        seen = []
+
+        async def events(self, params, context):
+            for state in states:
+                seen.append(handler.idle_subscriptions)
+                if state is None:
+                    yield TaskArtifactUpdateEvent()
+                else:
+                    yield Task(status=TaskStatus(state=TaskState.Value(f"TASK_STATE_{state}")))
+            seen.append(handler.idle_subscriptions)
+
+        monkeypatch.setattr(server_module.DefaultRequestHandler, "on_subscribe_to_task", events)
+        handler = server_module._RequestHandler.__new__(server_module._RequestHandler)
+        handler.agent_executor = SimpleNamespace(has_run=lambda task_id: has_run)
+        async for _ in handler.on_subscribe_to_task(SimpleNamespace(id="t"), None):
+            assert handler.idle_subscriptions == 0  # a slow reader is not idle
+        assert seen == idle
+        assert handler.idle_subscriptions == 0
+
+    def test_second_signal_keeps_the_order_of_signals(self):
+        import signal
+
+        server = _ready_server()
+        server.handle_exit(signal.SIGTERM, None)
+        server.handle_exit(signal.SIGINT, None)
+        assert server._captured_signals == [signal.SIGTERM, signal.SIGINT]
+        assert server.force_exit
+
     @pytest.mark.skipif(not hasattr(__import__("signal"), "SIGHUP"), reason="no SIGHUP")
     def test_sighup_calls_on_interrupt(self):
         import signal
@@ -530,6 +616,7 @@ class TestShutdownKillsChildren:
         server = captured["server"]
         assert isinstance(server, server_module._ReadyServer)
         assert server._on_interrupt == adapter.kill_children_now
+        assert server._idle_streams is server.config.app.state.idle_streams
         assert server.config.port == 9123
 
         server_module.serve_agent(adapter, uds=str(sock))

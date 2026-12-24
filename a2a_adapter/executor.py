@@ -19,7 +19,7 @@ import asyncio
 import contextlib
 import logging
 import uuid
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
@@ -193,6 +193,11 @@ class AdapterAgentExecutor(AgentExecutor):
         # The execute() call in flight, by task id. The SDK runs at most one
         # execute() per task at a time.
         self._runs: dict[str, _Run] = {}
+        self._recent_task_ids: deque[str] = deque(maxlen=1000)
+
+    def has_run(self, task_id: str) -> bool:
+        """Whether this process runs the task, or did in one of its 1000 newest runs."""
+        return task_id in self._runs or task_id in self._recent_task_ids
 
     def _notify(self, event: str, *args) -> None:
         if self._observer is None:
@@ -214,6 +219,7 @@ class AdapterAgentExecutor(AgentExecutor):
         """
         run = _Run(asyncio.Event())
         self._runs[context.task_id] = run
+        self._recent_task_ids.append(context.task_id)
         try:
             await self._execute(context, event_queue, run)
         finally:

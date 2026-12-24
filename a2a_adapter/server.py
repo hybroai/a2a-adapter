@@ -22,6 +22,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -85,6 +86,8 @@ _INTERRUPT_SIGNALS = frozenset(
     sig for sig in (signal.SIGINT, getattr(signal, "SIGHUP", None)) if sig is not None
 )
 
+# After SIGTERM: how long the server stays once only idle subscriptions are open.
+_IDLE_STREAM_GRACE = 2.0
 
 _RESOLVE_TIMEOUT = 5.0
 _PUSH_URL_REJECTED = "Rejected push notification URL: only public http(s) URLs are allowed"
@@ -96,6 +99,9 @@ _TERMINAL_STATES = frozenset(
         TaskState.TASK_STATE_FAILED,
         TaskState.TASK_STATE_REJECTED,
     }
+)
+_PAUSED_STATES = frozenset(
+    {TaskState.TASK_STATE_INPUT_REQUIRED, TaskState.TASK_STATE_AUTH_REQUIRED}
 )
 
 
@@ -492,6 +498,35 @@ def _push_sender(
     return BasePushNotificationSender(**kwargs)
 
 
+class _RequestHandler(DefaultRequestHandler):
+    """Counts the SubscribeToTask streams that wait for an event and may wait forever.
+
+    Every other request ends by itself. So does a subscription to a task that
+    ran in this process, though its events can lag behind the run (a slow push
+    receiver or task store). Not so while the task waits for input, or if an
+    earlier process left it unfinished.
+    """
+
+    idle_subscriptions = 0
+
+    async def on_subscribe_to_task(self, params, context):
+        idle = not self.agent_executor.has_run(params.id)
+        first = True  # the stored task, not an event of a run
+        self.idle_subscriptions += idle
+        try:
+            async for event in super().on_subscribe_to_task(params, context):
+                self.idle_subscriptions -= idle
+                status = getattr(event, "status", None)
+                paused = status is not None and status.state in _PAUSED_STATES
+                idle, first = paused or (idle and first), False
+                try:
+                    yield event
+                finally:
+                    self.idle_subscriptions += idle
+        finally:
+            self.idle_subscriptions -= idle
+
+
 def to_a2a(
     adapter: BaseA2AAdapter,
     agent_card: AgentCard | None = None,
@@ -590,7 +625,7 @@ def to_a2a(
     executor = AdapterAgentExecutor(
         adapter, observer=activity, expose_error_details=expose_error_details
     )
-    handler = DefaultRequestHandler(
+    handler = _RequestHandler(
         agent_executor=executor,
         task_store=task_store,
         agent_card=agent_card,
@@ -626,11 +661,14 @@ def to_a2a(
         middleware.append(Middleware(ActivityMiddleware, log=activity))
     middleware.append(Middleware(SDKLogScope))
 
-    return Starlette(routes=routes, lifespan=_lifespan, middleware=middleware)
+    app = Starlette(routes=routes, lifespan=_lifespan, middleware=middleware)
+    # For serve_agent's shutdown: how many open requests nobody will end.
+    app.state.idle_streams = lambda: handler.idle_subscriptions
+    return app
 
 
 class _ReadyServer(uvicorn.Server):
-    """Uvicorn server with two hooks.
+    """Uvicorn server with two hooks and a SIGTERM that lets streams finish.
 
     ``on_ready`` runs once the socket is listening. ``on_interrupt`` (optional,
     synchronous) runs inside the signal handler on Ctrl+C (SIGINT), on SIGHUP
@@ -640,22 +678,54 @@ class _ReadyServer(uvicorn.Server):
     SIGTERM keeps uvicorn's graceful drain; the lifespan's ``adapter.close()``
     stops the children afterwards.
 
-    The work must be synchronous: uvicorn re-raises captured signals after
-    ``serve()`` returns, so after SIGTERM (or a forced exit) nothing scheduled
-    on the event loop is guaranteed to run.
+    Streams need help to drain: sse-starlette (the SDK's SSE responses) cuts
+    them all, without a final state, once it learns that the server is exiting.
+    It learns that from ``uvicorn.Server.handle_exit``, which it replaces, and
+    from ``should_exit`` of the server whose method handles SIGTERM. So a first
+    SIGTERM only sets ``should_exit``; uvicorn's ``handle_exit`` gets it later:
+    on a second signal, at the end, or when only ``idle_streams`` are left.
+
+    ``on_interrupt`` must be synchronous: uvicorn re-raises captured signals
+    after ``serve()`` returns, so after SIGTERM (or a forced exit) nothing
+    scheduled on the event loop is guaranteed to run.
     """
 
-    def __init__(self, config: uvicorn.Config, on_ready, on_interrupt=None) -> None:
+    def __init__(
+        self, config: uvicorn.Config, on_ready, on_interrupt=None, idle_streams=lambda: 0
+    ) -> None:
         super().__init__(config)
         self._on_ready = on_ready
         self._on_interrupt = on_interrupt
+        self._idle_streams = idle_streams
         self._signal_count = 0
+        self._sigterm_held = False
         self._interrupt_done = False
 
     async def startup(self, sockets=None) -> None:
         await super().startup(sockets=sockets)
         if self.started and not self.should_exit:
             self._on_ready()
+
+    async def shutdown(self, sockets=None) -> None:
+        ending = asyncio.create_task(self._end_idle_streams())
+        try:
+            await super().shutdown(sockets=sockets)
+        finally:
+            ending.cancel()
+
+    async def _end_idle_streams(self) -> None:
+        idle_since = time.monotonic()
+        while not self._sigterm_held or time.monotonic() - idle_since < _IDLE_STREAM_GRACE:
+            await asyncio.sleep(0.1)
+            if len(self.server_state.tasks) > self._idle_streams():
+                idle_since = time.monotonic()
+        self._pass_on_sigterm()
+
+    def _pass_on_sigterm(self) -> None:
+        """Give a held SIGTERM to sse-starlette and to uvicorn, which re-raises it."""
+        if self._sigterm_held:
+            self._sigterm_held = False
+            super().handle_exit(signal.SIGTERM, None)
 
     @contextlib.contextmanager
     def capture_signals(self):
@@ -667,24 +737,31 @@ class _ReadyServer(uvicorn.Server):
         handlers are back, so the process still exits by SIGHUP afterwards.
         """
         with super().capture_signals():
-            sighup = getattr(signal, "SIGHUP", None)
-            if (
-                sighup is None
-                or threading.current_thread() is not threading.main_thread()
-                or signal.getsignal(sighup) is signal.SIG_IGN  # e.g. under nohup: keep it
-            ):
+            if threading.current_thread() is not threading.main_thread():
                 yield
                 return
-            original = signal.signal(sighup, self.handle_exit)
+            # Not the bound method: sse-starlette would find this server in it.
+            signal.signal(signal.SIGTERM, lambda sig, frame: self.handle_exit(sig, frame))
+            sighup = getattr(signal, "SIGHUP", None)
+            if sighup is not None and signal.getsignal(sighup) is signal.SIG_IGN:
+                sighup = None  # e.g. under nohup: keep it
+            original = signal.signal(sighup, self.handle_exit) if sighup is not None else None
             try:
                 yield
             finally:
-                signal.signal(sighup, original)
+                if sighup is not None:
+                    signal.signal(sighup, original)
+                self._pass_on_sigterm()
 
     def handle_exit(self, sig: int, frame) -> None:
-        super().handle_exit(sig, frame)
         # Our own counter: uvicorn sets force_exit only on a second SIGINT.
         self._signal_count += 1
+        if sig == signal.SIGTERM and self._signal_count == 1:
+            self._sigterm_held = True
+            self.should_exit = True
+            return
+        self._pass_on_sigterm()
+        super().handle_exit(sig, frame)
         if self._on_interrupt is None or self._interrupt_done:
             return
         if sig in _INTERRUPT_SIGNALS or self._signal_count >= 2:
@@ -759,8 +836,8 @@ def serve_agent(
             import string, not an app object.
 
     Ctrl+C or a terminal hangup stops running CLI agents (and everything they started)
-    immediately; SIGTERM lets in-flight requests finish within uvicorn's
-    graceful timeout, then stops them.
+    immediately; SIGTERM lets in-flight requests and streams finish within
+    uvicorn's ``timeout_graceful_shutdown`` (default: no limit), then stops them.
 
     Example:
         >>> from a2a_adapter import N8nAdapter, serve_agent
@@ -798,7 +875,12 @@ def serve_agent(
         if app_dir is not None:
             sys.path.insert(0, app_dir)
         config = uvicorn.Config(app, host=host, port=port, log_level=log_level, **kwargs)
-        server = _ReadyServer(config, on_ready=lambda: None, on_interrupt=on_interrupt)
+        server = _ReadyServer(
+            config,
+            on_ready=lambda: None,
+            on_interrupt=on_interrupt,
+            idle_streams=app.state.idle_streams,
+        )
         try:
             server.run()
         except KeyboardInterrupt:
@@ -831,7 +913,10 @@ def serve_agent(
             **kwargs,
         )
         server = _ReadyServer(
-            config, on_ready=lambda: display.ready(agent_card), on_interrupt=on_interrupt
+            config,
+            on_ready=lambda: display.ready(agent_card),
+            on_interrupt=on_interrupt,
+            idle_streams=app.state.idle_streams,
         )
         try:
             server.run()

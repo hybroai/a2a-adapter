@@ -55,7 +55,7 @@ uv run --isolated --extra dev --extra images --with 'deepseek-harness-sdk==0.2.1
 | `antigravity`, `openclaw`, `dsh-headless` | Agent-specific CLI protocols |
 | `dsh` | DeepSeek Harness SDK double (`-k dsh` also selects headless) |
 | `n8n`, `ollama` | Local webhook and chat HTTP servers |
-| `timeout`, `auth`, `input-required` | Shared deadlines, bearer auth and task resumption |
+| `timeout`, `auth`, `sigterm`, `input-required` | Shared deadlines, bearer auth, streams that finish after SIGTERM and task resumption |
 
 For in-process adapters run `uv run --extra dev --extra all --extra images pytest tests/integration/test_adapter_contracts.py`.
 The suites share the A2A response checks in `tests/e2e/contracts.py`.

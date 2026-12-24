@@ -377,9 +377,14 @@ Three public functions:
 - **`serve_agent(adapter, port)`** — `to_a2a()` + an in-process `uvicorn.Server`.
   Ctrl+C (or a terminal hangup, SIGHUP) stops running CLI agents and everything they started immediately
   (`adapter.kill_children_now()` from the signal handler); SIGTERM lets
-  in-flight requests finish within uvicorn's graceful timeout, then the
-  lifespan's `adapter.close()` stops them. Apps served by another ASGI server
-  get only the lifespan `close()` and an `atexit` fallback.
+  in-flight requests and streams finish within uvicorn's graceful timeout (none
+  by default), then the lifespan's `adapter.close()` stops what is left.
+  sse-starlette would cut every stream on SIGTERM, so `_ReadyServer` hides the
+  signal from it until a second signal, or until for 2 s the
+  only open requests were `SubscribeToTask` streams that nobody will end (the
+  task waits for input, or an earlier process left it unfinished). Apps
+  served by another ASGI server get only the lifespan `close()` and an `atexit`
+  fallback; under uvicorn, sse-starlette cuts their streams on SIGTERM.
 - **`build_agent_card(adapter)`** — `adapter.get_metadata()` → `AgentCard`. `AdapterMetadata.extensions`
   (dicts with `uri`, `description`, `required`, `params`) become the card's
   `capabilities.extensions`, for
