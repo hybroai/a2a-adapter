@@ -8,6 +8,23 @@ Conventional Commits. Earlier entries follow
 [Keep a Changelog](https://keepachangelog.com/). This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.11](https://github.com/hybroai/a2a-adapter/compare/v0.4.10...v0.4.11) (2026-12-24)
+
+
+### Bug Fixes
+
+* **deps:** require Pillow 13 for image input ([bba9f4f](https://github.com/hybroai/a2a-adapter/commit/bba9f4f81701c9c51f0098038d92eb7d798b1b2c))
+* **deps:** require Pillow 13 for image input ([1e60227](https://github.com/hybroai/a2a-adapter/commit/1e602279ebb33668eda2e95bcec0b062813aa827))
+
+
+### Documentation
+
+* address review comments on the adapter guides ([183569b](https://github.com/hybroai/a2a-adapter/commit/183569b895beab6e8c84291ecb879ca32f3541d5))
+* make the README a self-contained first run ([449fa1d](https://github.com/hybroai/a2a-adapter/commit/449fa1d56e2487eada541a3df12021c2e69f48e5))
+* split adapter guides out of the README ([485cca6](https://github.com/hybroai/a2a-adapter/commit/485cca6094ced8e0ce34df401284e6b261775335))
+* split adapter guides out of the README ([bc326f6](https://github.com/hybroai/a2a-adapter/commit/bc326f65dd0145e1cbe6318daeb6b0b38c40cf91))
+* use absolute GitHub links in the PyPI README ([95e4600](https://github.com/hybroai/a2a-adapter/commit/95e460055d3911f2adb7de2dfcf3a9062ed5689f))
+
 ## [0.4.10](https://github.com/hybroai/a2a-adapter/compare/v0.4.9...v0.4.10) (2026-12-24)
 
 
