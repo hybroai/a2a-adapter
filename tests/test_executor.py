@@ -1487,9 +1487,11 @@ class TestOmpCancelThroughHandler:
     stored task instead.
     """
 
+    @pytest.mark.parametrize("timed_out", [False, True], ids=["mid-turn", "deadlines-abort"])
     @pytest.mark.parametrize("settles", [True, False], ids=["settles", "ignores-abort"])
     @pytest.mark.parametrize("order", ["producer-first", "adapter-first"])
-    async def test_cancel_while_deltas_flow(self, tmp_path, monkeypatch, order, settles):
+    async def test_cancel_while_deltas_flow(self, tmp_path, monkeypatch, order, settles, timed_out):
+        """With ``timed_out`` the cancel comes while the turn's timeout aborts it."""
         from types import SimpleNamespace
 
         import a2a_adapter.integrations.omp as omp_module
@@ -1507,7 +1509,7 @@ class TestOmpCancelThroughHandler:
         monkeypatch.setattr(omp_module, "_kill_process_tree", spy)
         on_abort = (
             [
-                {"sleep": 0.3},
+                {"sleep": 1 if timed_out else 0.3},
                 {"abort_reply": {}},
                 {"result": {"status": "aborted"}},
                 {"settled": True},
@@ -1529,12 +1531,15 @@ class TestOmpCancelThroughHandler:
             omp_command=fake.command,
             env_vars=fake.env,
             session_dir=str(tmp_path / "sessions"),
-            cancel_grace_timeout=5 if settles else 0.5,
+            cancel_grace_timeout=5 if settles else 1 if timed_out else 0.5,
+            timeout=1 if timed_out else 600,
         )
         early: list[asyncio.Task] = []
 
         async def ready():
             await fake.wait_sent("message_update", count=2)
+            if timed_out:
+                await fake.wait_received("abort")
             if order == "adapter-first":
                 context = SimpleNamespace(task_id=adapter._active_task_id)
                 early.append(asyncio.create_task(adapter.cancel(context=context)))

@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import gc
 import os
+import signal
 import sys
 import time
 
@@ -569,18 +570,18 @@ async def test_close_and_kill_now_sweep_a_detached_grandchild(tmp_path, how):
             await asyncio.wait_for(proc.wait(), 5)
 
 
-async def test_a_turn_timeout_kills_omp_and_its_detached_tools(make, kills):
+async def test_a_turn_timeout_aborts_then_kills_omp_and_its_detached_tools(make, kills):
+    """Without the abort, omp runs the turn's command again in the next turn."""
     fake, rpc = await started(
         make,
-        {
-            "prompts": {"*": [{"reply": {}}, {"spawn_detached": "child"}, {"hang": True}]},
-            "on_abort": IGNORE_ABORT,
-        },
+        {"prompts": {"*": [{"reply": {}}, {"spawn_detached": "child"}, {"hang": True}]}},
         timeout=1,
     )
-    with pytest.raises(OmpTurnTimeoutError):
+    with pytest.raises(OmpTurnTimeoutError, match="timed out after 1 seconds"):
         await collect(rpc.prompt("go"))
     child = await fake.wait_child("child")
+    assert abort_count(fake) == 1
+    assert fake.sent("session_settled")  # omp settled before the kill
     assert kills == [fake.pid]
     assert await wait_dead(child), "omp's detached tool survived the timeout kill"
     assert await wait_dead(fake.pid)
@@ -847,7 +848,9 @@ async def test_a_turn_completes_while_its_consumer_is_not_reading(make, kills):
     assert rpc.is_running
 
 
-async def test_the_turn_deadline_fires_with_nobody_reading(make, kills):
+@pytest.mark.parametrize(("grace", "waits"), [(0.3, 0.3), (30, 2)])
+async def test_the_turn_deadline_fires_with_nobody_reading(make, kills, grace, waits):
+    """A hung omp gets the grace period after the deadline, but at most 2 seconds."""
     fake, rpc = await started(
         make,
         {
@@ -855,14 +858,60 @@ async def test_the_turn_deadline_fires_with_nobody_reading(make, kills):
             "on_abort": IGNORE_ABORT,
         },
         timeout=1,
+        cancel_grace_timeout=grace,
     )
     stream, chunk = await first_chunk(rpc)
     assert chunk == "a"
-    await asyncio.sleep(1.5)
+    await fake.wait_received("abort")
+    began = time.monotonic()
+    assert kills == []
+    async with asyncio.timeout(5):
+        while not kills:
+            await asyncio.sleep(0.01)
+    assert waits - 0.2 < time.monotonic() - began < waits + 1
     assert kills == [fake.pid]
     assert await stream.__anext__() == "b"
     with pytest.raises(OmpTurnTimeoutError):
         await stream.__anext__()
+    assert abort_count(fake) == 1
+
+
+@pytest.mark.parametrize("how", ["cancel", "abort", "second-cancel", "close", "kill_now"])
+async def test_what_comes_during_the_deadlines_abort_shares_it(make, kills, how):
+    settles = how in ("cancel", "abort")
+    fake, rpc = await started(
+        make,
+        {
+            "prompts": {"*": WAIT_ABORT},
+            "on_abort": (
+                [{"sleep": 0.5}, {"abort_reply": {}}, {"result": {"status": "aborted"}}]
+                if settles
+                else IGNORE_ABORT
+            ),
+        },
+        timeout=1,
+    )
+    _, task = await reading_task(rpc)
+    await fake.wait_received("abort")
+    began = time.monotonic()
+    if how in ("cancel", "second-cancel"):
+        task.cancel()
+        if how == "second-cancel":
+            await asyncio.sleep(0.05)
+            task.cancel()
+        await expect_cancelled(task)
+    else:
+        if how == "kill_now":
+            rpc.kill_now()
+        else:
+            await asyncio.wait_for(getattr(rpc, how)(), 10)
+        with pytest.raises(OmpTurnTimeoutError):
+            await asyncio.wait_for(task, 10)
+    assert time.monotonic() - began < 1.5  # not the 2 seconds a hung omp gets
+    assert kills == [fake.pid]
+    assert await wait_dead(fake.pid)
+    assert abort_count(fake) == 1
+    assert len(fake.sent("prompt_result")) == settles
 
 
 # ──── One abort owner, both orders ────
@@ -1090,6 +1139,34 @@ async def test_a_prompt_blocked_on_the_write_lock_is_never_written(make, kills, 
     assert fake.received("abort") == []
     assert kills == []
     assert await collect(rpc.prompt("next")) == ["ok"]
+
+
+async def test_a_prompt_still_blocked_at_the_turn_deadline_kills_omp(make, kills):
+    """Whatever holds the lock is stuck on omp: an abort could not be written either."""
+    fake, rpc = await started(make, timeout=1)
+    await rpc._write_lock.acquire()
+    try:
+        began = time.monotonic()
+        task = asyncio.create_task(collect(rpc.prompt("go")))
+        await asyncio.sleep(1.2)
+        assert kills == [fake.pid]
+    finally:
+        rpc._write_lock.release()
+    with pytest.raises(OmpTurnTimeoutError):
+        await asyncio.wait_for(task, 5)
+    assert time.monotonic() - began < 2
+    assert fake.received("prompt") == fake.received("abort") == []
+
+
+async def test_a_prompt_write_stuck_at_the_turn_deadline_kills_omp(make, kills):
+    fake, rpc = await started(make, timeout=1)
+    os.kill(fake.pid, signal.SIGSTOP)  # omp stops reading: the line never gets out whole
+    began = time.monotonic()
+    with pytest.raises(OmpTurnTimeoutError):
+        await asyncio.wait_for(collect(rpc.prompt("x" * 5_000_000)), 10)
+    assert time.monotonic() - began < 2
+    assert kills == [fake.pid]
+    assert abort_count(fake) == 0
 
 
 # ──── Requests ────
@@ -1686,6 +1763,21 @@ async def test_turn_and_grace_deadlines_together_kill_once(make, kills):
     with pytest.raises(OmpTurnAbortedError):
         await collect(stream)
     assert kills == [fake.pid]
+
+
+async def test_the_turn_deadline_ends_a_cancels_abort(make, kills):
+    fake, rpc = await started(
+        make,
+        {"prompts": {"*": WAIT_ABORT}, "on_abort": IGNORE_ABORT},
+        timeout=1,
+        cancel_grace_timeout=30,
+    )
+    stream, _ = await first_chunk(rpc)
+    await asyncio.wait_for(rpc.abort(), 2)
+    with pytest.raises(OmpTurnAbortedError):
+        await collect(stream)
+    assert kills == [fake.pid]
+    assert abort_count(fake) == 1
 
 
 async def test_an_abort_during_a_local_command_kills(make, kills):

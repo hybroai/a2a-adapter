@@ -130,16 +130,18 @@ descendants. The search covers
 the SIGKILL, on Ctrl+C or when Pi does not exit in time. The next turn starts Pi
 again on the same session. omp is always killed with SIGKILL while it is alive,
 since the search finds nothing once omp has exited.
-A cancel of a turn whose prompt was sent kills it too, after the turn's `abort`
-has settled (no `abort` if omp had already ended the turn), because an `abort`
-leaves omp's background jobs running. The next turn starts omp again on its
-newest session.
+A cancel or timeout of a turn whose prompt was sent kills it too, after the
+turn's `abort` has settled (no `abort` if omp had already ended the turn),
+because an `abort` leaves omp's background jobs running. Without the `abort` the
+next turn can run the ended turn's command again. The next turn starts omp again
+on its newest session.
 A cancel that finds no running CLI queues a per-task marker; the executor
 calls `_release_task(task_id)` once the task's `execute()` and `cancel()`
 have both finished, so unconsumed markers do not pile up. Adapters that keep
 their own per-task cancel markers (Pi, omp, DeepSeek Harness) override it.
 `timeout` bounds the whole run for both invoke and stream (a streaming CLI
-that keeps printing still stops at the deadline). The stale-session retry
+that keeps printing still stops at the deadline; omp then gets up to 2 more
+seconds to settle its `abort`). The stale-session retry
 gets a fresh budget for ordinary text turns. Image and file turns instead
 share one deadline across validation, acquisition/startup, model checks,
 execution and any permitted retry.

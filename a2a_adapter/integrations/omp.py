@@ -11,13 +11,13 @@ dispatches every frame, in arrival order, into the state machine of the one
 active turn (``_Turn``), whether or not anyone reads the turn's text; the
 generator returned by :meth:`OmpRpcProcess.prompt` only consumes that text.
 A turn ends in one place, ``_Turn.finish``. Each turn has at most one abort
-task, started by whichever comes first of a cancelled reader and
-:meth:`OmpRpcProcess.abort`; it writes the one ``abort``, waits until omp
-settled (at most until the turn's grace deadline), then kills omp: an
-``abort`` stops only omp's foreground command, not its background jobs. The
-``abort`` still comes first, since omp records it in the session; without it
-the next turn can take the cancelled request up again. Every kill on a turn
-path goes through ``_kill_once``.
+task, started by whichever comes first of a cancelled reader,
+:meth:`OmpRpcProcess.abort` and the turn's timeout; it writes the one
+``abort``, waits until omp settled (at most until the abort's grace deadline),
+then kills omp: an ``abort`` stops only omp's foreground command, not its
+background jobs. The ``abort`` still comes first, since omp records it in the
+session; without it the next turn can take the ended request up again. Every
+kill on a turn path goes through ``_kill_once``.
 """
 
 from __future__ import annotations
@@ -65,6 +65,7 @@ _GROUP_POLL_INTERVAL = 0.5  # how often to check whether omp exited, and its gro
 _SETTLE_POLL_INTERVAL = 0.2  # between get_state calls while waiting for omp to settle
 _EXIT_DRAIN = 0.5  # how long frames omp wrote before exiting may still be dispatched
 _STDERR_WAIT = 1.0  # how long a startup failure waits for omp's stderr
+_TIMEOUT_ABORT_GRACE = 2.0  # most time the abort of a timed-out turn may take
 _STDOUT_LIMIT = 10 * 1024 * 1024  # longest JSONL line read from omp
 _DEFAULT_IMAGE_INPUT_LIMIT = 64 * 1024 * 1024
 
@@ -161,8 +162,9 @@ _END = object()  # end marker on a turn's text queue
 class _Abort:
     """The one abort of a turn: its task, ``abort`` id, answer and deadline."""
 
-    def __init__(self, deadline: float) -> None:
+    def __init__(self, deadline: float, timeout_error: OmpTurnTimeoutError | None) -> None:
         self.deadline = deadline
+        self.timeout_error = timeout_error  # set if the turn's timeout started it
         self.abort_id: str | None = None
         self.acked = False
         self.wake = asyncio.Event()
@@ -206,13 +208,16 @@ class _Turn:
     def finish(self, outcome: BaseException | None) -> bool:
         """End the turn with ``outcome`` (None: completed). The first call wins.
 
-        Once an abort was requested the outcome is always an abort. A run of
-        the agent that completed with no text fails; a local command (it
-        finishes before RUNNING) may print nothing.
+        Once an abort was requested the outcome is always an abort, or the
+        timeout that requested it. A run of the agent that completed with no
+        text fails; a local command (it finishes before RUNNING) may print
+        nothing.
         """
         if self.done:
             return False
-        if self.abort is not None and not isinstance(outcome, OmpTurnAbortedError):
+        if self.abort is not None and self.abort.timeout_error is not None:
+            outcome = self.abort.timeout_error
+        elif self.abort is not None and not isinstance(outcome, OmpTurnAbortedError):
             outcome = OmpTurnAbortedError("omp turn was aborted")
         elif (
             outcome is None
@@ -720,9 +725,17 @@ class OmpRpcProcess:
 
     def _on_turn_deadline(self, turn: _Turn) -> None:
         turn.timer = None
-        if turn.finish(OmpTurnTimeoutError(f"omp turn timed out after {self.timeout} seconds")):
-            self._kill_once()
-            self._signal_failure(OmpRpcError("omp was killed after its turn timed out"))
+        if turn.done or (turn.abort is not None and turn.abort.timeout_error is not None):
+            return  # the image loop in prompt() calls this too
+        error = OmpTurnTimeoutError(f"omp turn timed out after {self.timeout} seconds")
+        if turn.abort is None and turn.state is not _State.NEW:
+            self._begin_abort(turn, error)
+            return
+        # Another writer is stuck and holds the prompt back, or a cancel's
+        # abort is still under way: neither gets more time.
+        turn.finish(error)
+        self._kill_once()
+        self._signal_failure(OmpRpcError("omp was killed after its turn timed out"))
 
     def _abandon_turn(self, turn: _Turn, reason: str) -> None:
         turn.finish(OmpTurnAbortedError(f"omp turn was aborted: {reason}"))
@@ -737,7 +750,8 @@ class OmpRpcProcess:
         The kill waits until omp has settled and answered the ``abort``, at
         most until the turn's grace deadline. If omp had already ended the
         turn, it is killed without an ``abort``: its jobs still run. A turn
-        whose prompt was never written kills nothing. Cancelling the caller
+        whose prompt was never written kills nothing. If the turn's timeout
+        already started its abort, this waits for that. Cancelling the caller
         does not stop the abort.
         """
         turn = self._active
@@ -747,12 +761,14 @@ class OmpRpcProcess:
         if record.task is not None:
             await asyncio.wait({record.task})
 
-    def _begin_abort(self, turn: _Turn) -> _Abort:
+    def _begin_abort(self, turn: _Turn, timeout_error: OmpTurnTimeoutError | None = None) -> _Abort:
         """The turn's abort, started now unless it exists."""
         if turn.abort is not None:
             return turn.abort
-        loop = asyncio.get_running_loop()
-        record = _Abort(loop.time() + self.cancel_grace_timeout)
+        grace = self.cancel_grace_timeout
+        if timeout_error is not None:
+            grace = min(grace, _TIMEOUT_ABORT_GRACE)
+        record = _Abort(asyncio.get_running_loop().time() + grace, timeout_error)
         turn.abort = record
         record.task = asyncio.create_task(self._run_abort(turn, record))
         return record
@@ -811,8 +827,8 @@ class OmpRpcProcess:
                     break
                 now = loop.time()
                 if now >= record.deadline:
-                    waited = f"within {self.cancel_grace_timeout} seconds of an abort"
-                    failed = f"it did not {'answer' if turn.done else 'settle'} {waited}"
+                    missing = "answer" if turn.done else "settle"
+                    failed = f"it did not {missing} in time after an abort"
                     break
                 if (
                     record.acked
@@ -831,7 +847,7 @@ class OmpRpcProcess:
             return
         # Also when all went well, or the turn had ended before the abort was
         # written: the jobs omp started still run, and omp does not report them.
-        reason = failed or "its turn was canceled"
+        reason = failed or f"its turn {'timed out' if record.timeout_error else 'was canceled'}"
         logger.log(logging.WARNING if failed else logging.DEBUG, "Killing omp: %s", reason)
         process = self._process
         self._abandon_turn(turn, reason)
@@ -858,7 +874,7 @@ class OmpRpcProcess:
                     process.stdin.write(encoded)
                     await process.stdin.drain()
         except TimeoutError:
-            logger.warning("omp did not take an abort within %ss", self.cancel_grace_timeout)
+            logger.warning("omp did not take an abort in time")
             return False
         except Exception as error:
             logger.warning("Could not send an abort to omp: %s", error)
@@ -1237,7 +1253,8 @@ class OmpAdapter(BaseA2AAdapter):
 
     The first request starts ``omp --mode rpc`` lazily and opens the newest
     session in ``session_dir`` (one per working directory by default); later
-    requests reuse the process (until a cancel) and session, one turn at a time.
+    requests reuse the process (until a cancel or a timeout) and session, one
+    turn at a time.
 
     Things to know before serving it:
 
@@ -1265,7 +1282,8 @@ class OmpAdapter(BaseA2AAdapter):
       cancelling a command such as ``/resume <old>`` can lead back to the
       newer one. The kill comes without waiting longer after
       ``cancel_grace_timeout``, if the abort cannot be written, or on a second
-      cancellation; a turn timeout and close kill omp without an abort.
+      cancellation. A turn timeout does the same, but the abort gets at most 2
+      seconds; close kills omp without an abort.
       Processes omp's daemon supervises are not killed; jobs are orphaned if
       omp exits on its own.
     - ``cli_args`` come before the adapter's own flags and must not repeat

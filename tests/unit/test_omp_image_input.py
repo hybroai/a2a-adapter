@@ -547,5 +547,29 @@ async def test_omp_paused_image_stream_can_close(make):
     assert not adapter._active_task_id
 
 
+async def test_omp_image_turn_timeout_waits_for_its_abort(make):
+    """Text that comes after the deadline must not cut the deadline's abort short."""
+    fake, adapter = make(
+        {
+            "prompts": {"*": [{"reply": {}}, {"delta": "seen"}, {"until_abort": True}]},
+            "on_abort": [
+                {"delta": "late"},
+                {"sleep": 0.3},
+                {"abort_reply": {}},
+                {"result": {"status": "aborted"}},
+                {"settled": True},
+            ],
+        }
+    )
+    adapter.timeout = 1.5
+    with pytest.raises(AgentTimeoutError, match="timed out after 1.5 seconds"):
+        await adapter.invoke(
+            "", context_id="c", context=_ctx(Part(raw=_png(), media_type="image/png"))
+        )
+    assert len(fake.received("abort")) == 1
+    assert fake.sent("session_settled")  # omp settled before the kill
+    assert await wait_dead(fake.pid, timeout=2)
+
+
 def test_omp_timeout_exception_is_safe():
     assert issubclass(AgentTimeoutError, TimeoutError)

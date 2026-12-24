@@ -243,7 +243,7 @@ async def scenario_codex(ws: Workspace) -> None:
 
 
 async def scenario_omp(ws: Workspace) -> None:
-    """One persistent RPC process across turns; only a cancel or a crash replaces it."""
+    """One persistent RPC process across turns; a cancel, a crash or a timeout replaces it."""
     fake = FakeOmp(ws.root)
     executable = rpc_executable(ws, fake)
     fake.scenario = {
@@ -257,12 +257,14 @@ async def scenario_omp(ws: Workspace) -> None:
                 {"until_abort": True},
             ],
             "crash": [{"reply": {}}, {"exit": 1}],
+            "hang": [{"reply": {}}, {"spawn_detached": "child-hang"}, {"until_abort": True}],
         }
     }
     ws.track_pids(fake.dir / "child")
+    ws.track_pids(fake.dir / "child-hang")
     context = uuid.uuid4().hex
 
-    args = cli_args("omp", ws, executable=executable)
+    args = cli_args("omp", ws, "--timeout", str(AGENT_TIMEOUT), executable=executable)
     async with Server(ws, args, fake.env) as server, client_for(server) as client:
         async with check("omp: successive messages reuse one process"):
             await expect_card(client, streaming=True)
@@ -290,6 +292,23 @@ async def scenario_omp(ws: Workspace) -> None:
             prompts = [frame["message"] for frame in fake.received("prompt")]
             expect(prompts.count("crash") == 1, f"unexpected crash attempts: {prompts}")
             expect(len(fake.pids) == 3, f"expected a second restart, got {fake.pids}")
+
+        async with check("omp: a timeout aborts the turn, then kills omp and its tool"):
+            aborts = len(fake.received("abort"))
+            settled = len(fake.sent("session_settled"))
+            failed = await send(client, "hang", context_id=context)
+            expect(failed["status"]["state"] == "TASK_STATE_FAILED", f"state {failed['status']}")
+            want = f"Agent execution failed: omp turn timed out after {AGENT_TIMEOUT} seconds"
+            expect(status_text(failed["status"]) == want, f"message {failed['status']}")
+            alive = await ws.wait_dead([fake.pid, await fake.wait_child("child-hang")])
+            expect(not alive, f"processes still alive after timeout: {alive}")
+            expect(len(fake.received("abort")) == aborts + 1, "expected exactly one abort")
+            expect(len(fake.sent("session_settled")) == settled + 1, "killed before it settled")
+            await expect_reply(client, "after timeout", "ok", context_id=context)
+            prompts = [frame["message"] for frame in fake.received("prompt")]
+            expect(prompts.count("hang") == 1, f"unexpected attempts: {prompts}")
+            expect(prompts.count("after timeout") == 1, f"unexpected attempts: {prompts}")
+            expect(len(fake.pids) == 4, f"expected a third restart, got {fake.pids}")
 
         async with check("omp: shutdown stops the idle RPC process"):
             expect(is_alive(fake.pid), "omp exited before server shutdown")

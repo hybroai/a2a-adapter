@@ -61,7 +61,8 @@ serve_agent(adapter, port=9015)
     that, when the abort cannot be written, or on a second cancel.
   - The restart opens the newest session, so a cancel of a slash command
     such as `/resume <old>` can lead back to the newer one.
-  - A turn timeout or shutdown kills omp the same way, without an abort.
+  - A turn timeout does the same, but omp gets at most 2 seconds after
+    `--timeout` to end the turn. Shutdown kills omp without an abort.
 - Processes run by omp's daemon (`omp ps`) are not stopped. Jobs are
   left running if omp exits on its own.
 - `--model` wins over the model a resumed session recorded. Give it as
