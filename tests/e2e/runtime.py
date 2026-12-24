@@ -16,6 +16,7 @@ from pathlib import Path
 
 import httpx
 
+from a2a_adapter.base_adapter import _STOPPED_NOTE
 from tests.omp_fake import FakeOmp
 
 from .cli_lifecycle import rpc_executable, scenario_antigravity, scenario_pi
@@ -282,6 +283,10 @@ async def scenario_omp(ws: Workspace) -> None:
             alive = await ws.wait_dead([fake.pid, await fake.wait_child("child")])
             expect(not alive, f"processes still alive after cancel: {alive}")
             await expect_reply(client, "after cancel", "ok", context_id=context)
+            await expect_reply(client, "one more", "ok", context_id=context)
+            prompts = [frame["message"] for frame in fake.received("prompt")]
+            want = ["slow", _STOPPED_NOTE + "after cancel", "one more"]
+            expect(prompts[-3:] == want, f"the stopped request was not named once: {prompts}")
             expect(len(fake.received("abort")) == 1, "expected exactly one abort")
             expect(len(fake.pids) == 2, f"expected one restart, got {fake.pids}")
 
@@ -307,7 +312,10 @@ async def scenario_omp(ws: Workspace) -> None:
             await expect_reply(client, "after timeout", "ok", context_id=context)
             prompts = [frame["message"] for frame in fake.received("prompt")]
             expect(prompts.count("hang") == 1, f"unexpected attempts: {prompts}")
-            expect(prompts.count("after timeout") == 1, f"unexpected attempts: {prompts}")
+            expect(
+                prompts.count(_STOPPED_NOTE + "after timeout") == 1,
+                f"unexpected attempts: {prompts}",
+            )
             expect(len(fake.pids) == 4, f"expected a third restart, got {fake.pids}")
 
         async with check("omp: shutdown stops the idle RPC process"):

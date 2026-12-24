@@ -37,11 +37,13 @@ from .._image_input import (
     ImageInputPolicy,
     RpcTurnGate,
     model_supports_images,
+    starts_with_slash_command,
 )
 from ..base_adapter import (
     AdapterMetadata,
     BaseA2AAdapter,
     _ONE_CONVERSATION,
+    _STOPPED_NOTE,
     _cancel_and_wait,
     _child_env,
     _forget_own_group,
@@ -1280,7 +1282,9 @@ class OmpAdapter(BaseA2AAdapter):
       omp (SIGKILL) with every job it still runs, also one that an earlier
       turn left. The next request starts omp again on the newest session, so
       cancelling a command such as ``/resume <old>`` can lead back to the
-      newer one. The kill comes without waiting longer after
+      newer one. The next message that is no slash command starts with a
+      fixed note that the previous request was stopped, also after a timeout
+      or a crash: omp would answer that request again. The kill comes without waiting longer after
       ``cancel_grace_timeout``, if the abort cannot be written, or on a second
       cancellation. A turn timeout does the same, but the abort gets at most 2
       seconds; close kills omp without an abort.
@@ -1359,6 +1363,7 @@ class OmpAdapter(BaseA2AAdapter):
         self._checking_task_id: str | None = None
         self._checking_request: asyncio.Task | None = None
         self._bound_context_id: str | None = None
+        self._note_stopped = False  # the next message must name the stopped request
         self._closed = False
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
@@ -1417,6 +1422,10 @@ class OmpAdapter(BaseA2AAdapter):
                 if task_id in self._cancelled_tasks:
                     raise CancelledByAdapterError(f"Task {task_id} was cancelled")
 
+            # A slash command must stay first in its message: the note waits.
+            noted = self._note_stopped and not starts_with_slash_command(user_input)
+            if noted:
+                user_input = _STOPPED_NOTE + user_input
             inner = (
                 rpc.prompt(
                     user_input,
@@ -1427,11 +1436,14 @@ class OmpAdapter(BaseA2AAdapter):
                 if image_blocks
                 else rpc.prompt(user_input)
             )
-            lost = False
+            lost = finished = False
             try:
                 try:
                     async for chunk in inner:
                         yield chunk
+                    finished = True
+                    if noted:
+                        self._note_stopped = False
                 except (OmpCommandTimeoutError, OmpTurnTimeoutError):
                     if image_blocks:
                         raise AgentTimeoutError(
@@ -1464,6 +1476,8 @@ class OmpAdapter(BaseA2AAdapter):
                 self._active_task_id = None
                 self._cancelled_tasks.discard(task_id)
                 if lost or not rpc.is_running:
+                    if not finished:
+                        self._note_stopped = True
                     # Kills (and reaps) what omp left. _rpc is cleared only
                     # afterwards so kill_children_now() can still reach it.
                     try:

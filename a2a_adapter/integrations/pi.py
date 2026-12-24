@@ -18,11 +18,13 @@ from .._image_input import (
     ImageInputPolicy,
     RpcTurnGate,
     model_supports_images,
+    starts_with_slash_command,
 )
 from ..base_adapter import (
     AdapterMetadata,
     BaseA2AAdapter,
     _ONE_CONVERSATION,
+    _STOPPED_NOTE,
     _cancel_and_wait,
     _child_env,
     _descendants,
@@ -786,7 +788,9 @@ class PiAdapter(BaseA2AAdapter):
 
     The first request starts Pi lazily. Later requests reuse the process and
     its durable session. A cancel or a turn timeout stops the process; the next
-    request starts Pi again on the same session. Turns are globally serialized
+    request starts Pi again on the same session. Its message then starts with a
+    fixed note that the previous request was stopped (also after a crash), unless
+    it is a slash command: Pi would answer that request again. Turns are serialized
     because Pi's asynchronous agent events are session-scoped rather than
     prompt-correlated.
     """
@@ -862,6 +866,7 @@ class PiAdapter(BaseA2AAdapter):
         self._checking_task_id: str | None = None
         self._checking_request: asyncio.Task | None = None
         self._bound_context_id: str | None = None
+        self._note_stopped = False  # the next message must name the stopped request
         self._closed = False
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
@@ -913,13 +918,17 @@ class PiAdapter(BaseA2AAdapter):
             if self._closed:
                 raise RuntimeError("PiAdapter is closed")
             self._active_task_id = task_id
-            lost = False
+            lost = finished = False
             produced = False
 
             def can_send() -> None:
                 if task_id in self._cancelled_tasks:
                     raise CancelledByAdapterError(f"Task {task_id} was cancelled")
 
+            # A slash command must stay first in its message: the note waits.
+            noted = self._note_stopped and not starts_with_slash_command(user_input)
+            if noted:
+                user_input = _STOPPED_NOTE + user_input
             inner = (
                 rpc.prompt(
                     user_input,
@@ -935,6 +944,9 @@ class PiAdapter(BaseA2AAdapter):
                     async for chunk in inner:
                         produced = True
                         yield chunk
+                    finished = True
+                    if noted:
+                        self._note_stopped = False
                 except (PiCommandTimeoutError, PiTurnTimeoutError):
                     if image_blocks:
                         raise AgentTimeoutError(
@@ -969,6 +981,8 @@ class PiAdapter(BaseA2AAdapter):
                 self._active_task_id = None
                 self._cancelled_tasks.discard(task_id)
                 if lost or not rpc.is_running:
+                    if not finished:
+                        self._note_stopped = True
                     # Kills what Pi left in its process group. _rpc is cleared
                     # only afterwards so kill_children_now() can still reach it.
                     try:

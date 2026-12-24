@@ -10,6 +10,7 @@ import sys
 import uuid
 from pathlib import Path
 
+from a2a_adapter.base_adapter import _STOPPED_NOTE
 from tests.omp_fake import FAKE_SCRIPT, FakeOmp
 
 from .contracts import (
@@ -112,6 +113,10 @@ async def scenario_pi(ws: Workspace) -> None:
             alive = await ws.wait_dead(pids)
             expect(not alive, f"processes of Pi survived the cancel: {alive} of {pids}")
             await expect_reply(client, "after cancel", "all clear", context_id=context)
+            await expect_reply(client, "one more", "all clear", context_id=context)
+            prompts = [frame["message"] for frame in fake.received("prompt")]
+            want = ["slow", _STOPPED_NOTE + "after cancel", "one more"]
+            expect(prompts[-3:] == want, f"the stopped request was not named once: {prompts}")
             argv = fake.argv
             expect(argv[argv.index("--session-id") + 1] == "fake-session", f"lost session: {argv}")
 

@@ -135,6 +135,11 @@ turn's `abort` has settled (no `abort` if omp had already ended the turn),
 because an `abort` leaves omp's background jobs running. Without the `abort` the
 next turn can run the ended turn's command again. The next turn starts omp again
 on its newest session.
+A stopped request stays unanswered in the session, and Pi and omp answer it again
+after the restart. So after a cancel, timeout or crash both adapters put a fixed
+note (`_STOPPED_NOTE`) before the next message. Slash commands go out unchanged;
+the note then waits for the next other message, and stays until a turn that
+carried it has finished. It is kept in memory only: a server restart forgets it.
 A cancel that finds no running CLI queues a per-task marker; the executor
 calls `_release_task(task_id)` once the task's `execute()` and `cancel()`
 have both finished, so unconsumed markers do not pile up. Adapters that keep

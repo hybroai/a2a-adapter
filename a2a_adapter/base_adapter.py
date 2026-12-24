@@ -40,6 +40,13 @@ _ONE_CONVERSATION = (
     "This agent serves one conversation at a time and is already in use by another one. "
     "To continue that conversation, send its contextId; for a second one, use another server."
 )
+# Put before the next message to Pi or omp after a cancel, a timeout or a crash:
+# the stopped request is unanswered in the session they reopen, and without
+# this they answer it again.
+_STOPPED_NOTE = (
+    "[Note from the server: the previous request in this conversation was stopped before it "
+    "was finished. Do not continue or repeat it unless the message below asks for that.]\n\n"
+)
 
 # ──── Process-tree management ────
 #

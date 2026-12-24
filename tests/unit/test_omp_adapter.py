@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 import a2a_adapter.integrations.omp as omp_module
-from a2a_adapter.base_adapter import default_state_dir
+from a2a_adapter.base_adapter import _STOPPED_NOTE, default_state_dir
 from a2a_adapter.exceptions import CancelledByAdapterError, UserFacingError
 from a2a_adapter.integrations.omp import (
     OmpAdapter,
@@ -388,7 +388,7 @@ async def test_a_queued_task_runs_only_after_the_aborted_one_settled(omp, kills)
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(a, 10)
     assert await asyncio.wait_for(b, 10) == ["ok"]
-    b_prompt = fake.index(is_received("prompt", message="second"))
+    b_prompt = fake.index(is_received("prompt", message=_STOPPED_NOTE + "second"))
     assert fake.index(is_sent("prompt_result", status="aborted")) < b_prompt
     assert fake.index(is_sent("response", command="abort")) < b_prompt
     assert kills == [fake.pids[0]]

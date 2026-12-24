@@ -57,7 +57,13 @@ a second conversation, run another server with its own `--session-id` or
 ## Cancel
 
 A cancel or a turn timeout stops Pi and the commands it runs. The next
-message starts Pi again on the same session. A process keeps running if the
+message starts Pi again on the same session. It begins with a short note that
+the previous request was stopped, so that Pi does not answer that request
+again. This also happens after a crash. A message that starts with `/`, also a
+path, is sent unchanged, and the note waits for the next other message. A
+server restart forgets it.
+
+A process keeps running if the
 command that started it has already exited (for example `npm run dev &`).
 
 ## Configuration

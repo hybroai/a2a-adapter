@@ -63,6 +63,11 @@ serve_agent(adapter, port=9015)
     such as `/resume <old>` can lead back to the newer one.
   - A turn timeout does the same, but omp gets at most 2 seconds after
     `--timeout` to end the turn. Shutdown kills omp without an abort.
+  - The next message then starts with a short note that the previous
+    request was stopped, so that omp does not answer that request again.
+    This also happens after a crash. A message that starts with `/`,
+    also a path, is sent unchanged, and the note waits for the next other
+    message. A server restart forgets it.
 - Processes run by omp's daemon (`omp ps`) are not stopped. Jobs are
   left running if omp exits on its own.
 - `--model` wins over the model a resumed session recorded. Give it as
