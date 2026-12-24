@@ -124,7 +124,8 @@ working directory gets its own store.
 
 With Claude Code, Codex, and Antigravity, each A2A conversation
 (`contextId`) resumes the same agent session after the server restarts.
-Requests without a `contextId` all share one saved session.
+A request without a `contextId` starts a new session; to continue it, send
+the `contextId` from the reply.
 
 Pi keeps its single session (`--session-id`) for the working directory.
 omp reopens the newest session in its session directory.

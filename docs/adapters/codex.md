@@ -50,7 +50,7 @@ Shared limits and failure cases are in [../images.md](../images.md).
 ## Sessions
 
 Each A2A conversation (`contextId`) resumes the same Codex session after
-the server restarts. Requests without a `contextId` all share one saved
+the server restarts. A request without a `contextId` starts a new
 session. See [../cli.md](../cli.md#session-state).
 
 ## Configuration

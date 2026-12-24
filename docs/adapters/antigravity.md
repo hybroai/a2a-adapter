@@ -125,8 +125,8 @@ Before you turn this on:
 ## Sessions
 
 Each A2A conversation (`contextId`) resumes the same Antigravity session
-after the server restarts. Requests without a `contextId` all share one
-saved session. See [../cli.md](../cli.md#session-state).
+after the server restarts. A request without a `contextId` starts a new
+session. See [../cli.md](../cli.md#session-state).
 
 ## Configuration
 
