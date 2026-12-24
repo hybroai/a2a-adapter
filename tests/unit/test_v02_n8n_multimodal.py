@@ -221,6 +221,91 @@ class TestFetchFileUrls:
         assert run.cancelled()
         assert posts == []
 
+    # anyio can absorb a cancel that lands just as a connection opens: the
+    # download goes on as if nothing had happened.
+    @pytest.mark.parametrize("outcome", ["returns", "fails"])
+    async def test_cancel_absorbed_by_a_download_posts_nothing(self, adapter, outcome):
+        import asyncio
+
+        downloading = asyncio.Event()
+
+        async def download(url):
+            downloading.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                pass
+            if outcome == "fails":
+                raise ValueError("Failed to fetch file")
+            return b"pdf-bytes"
+
+        adapter._download = download
+        adapter._client = _client_for(_fail_if_called)
+        ctx = self._ctx("http://example.com/doc.pdf")
+        run = asyncio.create_task(adapter.invoke("check this", "ctx-1", context=ctx))
+        await asyncio.wait_for(downloading.wait(), 2)
+
+        run.cancel()
+        await asyncio.wait({run}, timeout=2)
+
+        assert run.cancelled()
+
+    @pytest.mark.parametrize("outcome", ["returns", "fails"])
+    async def test_timeout_absorbed_by_a_download_is_still_a_timeout(self, adapter, outcome):
+        import asyncio
+
+        async def download(url):
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                pass
+            if outcome == "fails":
+                raise ValueError("Failed to fetch file")
+            return b"pdf-bytes"
+
+        adapter.timeout = 0.01
+        adapter._download = download
+
+        with pytest.raises(ValueError, match="timed out after 0.01s"):
+            await adapter._fetch_url("http://example.com/doc.pdf")
+
+    async def test_cancel_and_timeout_both_absorbed_is_a_cancel(self, adapter):
+        import asyncio
+
+        timed_out = asyncio.Event()
+
+        async def download(url):
+            for absorbed in (timed_out, asyncio.Event()):
+                try:
+                    await asyncio.sleep(30)
+                except asyncio.CancelledError:
+                    absorbed.set()
+            return b"pdf-bytes"
+
+        adapter.timeout = 0.01
+        adapter._download = download
+        run = asyncio.create_task(adapter._fetch_url("http://example.com/doc.pdf"))
+        await asyncio.wait_for(timed_out.wait(), 2)
+
+        run.cancel()
+        await asyncio.wait({run}, timeout=2)
+
+        assert run.cancelled()
+
+    async def test_earlier_handled_cancel_does_not_stop_a_download(self, adapter):
+        """Only a cancel that arrives during the download counts."""
+        import asyncio
+
+        adapter._client = _client_for(lambda req: httpx.Response(200, content=b"pdf-bytes"))
+
+        async def run():
+            asyncio.current_task().cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.sleep(0)
+            return await adapter._fetch_url("http://example.com/doc.pdf")
+
+        assert await asyncio.create_task(run()) == b"pdf-bytes"
+
     async def test_invalid_url_raises_value_error(self, adapter):
         adapter._client = _client_for(_fail_if_called)
 
