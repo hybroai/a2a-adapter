@@ -1,0 +1,19 @@
+# LangChain
+
+`LangChainAdapter` exposes a LangChain Runnable as an A2A server.
+Streaming is auto-detected. Example:
+[examples/langchain_agent.py](../../examples/langchain_agent.py).
+
+```bash
+pip install "a2a-adapter[langchain]"
+```
+
+```python
+from a2a_adapter import LangChainAdapter, serve_agent
+
+adapter = LangChainAdapter(runnable=chain, input_key="input", name="Chat Agent")
+serve_agent(adapter, port=9000)
+```
+
+The adapter reads text. A message with a file fails with "Attachment
+input is not enabled." See [../server.md](../server.md#attachments).

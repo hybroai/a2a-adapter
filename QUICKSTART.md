@@ -382,7 +382,7 @@ class MyFrameworkAdapter(BaseA2AAdapter):
 ### Next Steps
 
 1. **Explore examples** — See [examples/](examples/) for complete working code
-2. **Read the API** — See [README.md](README.md) for full API reference
+2. **Read the guides** — See [docs/](docs/README.md) for server, CLI, and adapter details
 3. **Understand the design** — See [ARCHITECTURE.md](ARCHITECTURE.md) for the layered architecture
 4. **Build multi-agent systems** — Connect multiple A2A agents together
 5. **Create custom adapters** — Integrate your own frameworks
@@ -429,7 +429,8 @@ For development setup, test commands, and debugging guidance, see
 
 ## Additional Resources
 
-- [Full Documentation](README.md) — Complete API reference
+- [Documentation](docs/README.md) — Server, CLI, images, and adapter guides
+- [README](README.md) — Project overview
 - [Architecture Guide](ARCHITECTURE.md) — Design and implementation details
 - [Examples](examples/) — Complete working examples
 - [Contributing](CONTRIBUTING.md) — Development setup and contribution guide
