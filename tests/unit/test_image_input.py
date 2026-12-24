@@ -5,6 +5,7 @@ import logging
 import struct
 import sys
 import threading
+import time
 import warnings
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -201,6 +202,22 @@ def test_envelope_limits_are_inclusive_and_checked_before_decoding(limit, policy
     monkeypatch.setattr(Image, "open", lambda *a, **kw: pytest.fail("decoded over-budget image"))
     with pytest.raises(UserFacingError, match=str(size - 1)):
         extract_image_input(ctx, policy)
+
+
+def test_gif_comments_cost_about_the_same_as_other_extensions(policy):
+    """Pillow before 13.0.0 took quadratic time to read GIF comments (CVE-2026-112401)."""
+    gif = _picture("GIF")
+
+    def cpu_time(label):
+        block = bytes((0x21, label, 1, 65, 0))
+        data = gif[:-1] + block * 300_000 + gif[-1:]
+        start = time.thread_time()
+        assert extract_image_input(_context(_raw(data, "image/gif")), policy) is not None
+        return time.thread_time() - start
+
+    # Same bytes apart from the label: about 1.3x when linear, over 20x when quadratic.
+    plain_text, comment = 0x01, 0xFE
+    assert cpu_time(comment) < 6 * cpu_time(plain_text)
 
 
 @pytest.mark.parametrize(
