@@ -39,7 +39,7 @@ crewai = ["crewai>=0.1.0"]
 langchain = ["langchain>=0.1.0", "langchain-core>=0.1.0"]
 langgraph = ["langgraph>=0.0.1"]
 ollama = []
-images = ["Pillow>=12.0.0"]
+images = ["Pillow>=13.0.0"]
 deepseek-harness = ["deepseek-harness-sdk>=0.2.1rc2,<0.3"]
 # [all] covers the framework extras. deepseek-harness is left out on purpose: its
 # runtime is a prerelease that ships binary-only wheels for a few platforms.
@@ -49,7 +49,7 @@ all = [
     "langchain>=0.1.0",
     "langchain-core>=0.1.0",
     "langgraph>=0.0.1",
-    "Pillow>=12.0.0",
+    "Pillow>=13.0.0",
 ]
 dev = [
     "pytest>=7.4.0",
