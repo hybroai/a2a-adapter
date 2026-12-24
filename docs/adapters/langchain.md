@@ -5,8 +5,12 @@ Streaming is auto-detected. Example:
 [examples/langchain_agent.py](../../examples/langchain_agent.py).
 
 ```bash
-pip install "a2a-adapter[langchain]"
+pip install "a2a-adapter[langchain]" langchain-openai
+export OPENAI_API_KEY="sk-..."
 ```
+
+The `[langchain]` extra installs LangChain. This example also needs
+`langchain-openai` and `OPENAI_API_KEY`.
 
 ```python
 from langchain_core.prompts import ChatPromptTemplate

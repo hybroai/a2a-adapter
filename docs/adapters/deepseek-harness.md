@@ -10,10 +10,18 @@ does not stream, and has no CLI subcommand.
 ## Install
 
 DeepSeek Harness needs the extra and `DEEPSEEK_API_KEY` in the
-environment:
+environment.
+
+For the CLI:
 
 ```bash
 uv tool install "a2a-adapter[deepseek-harness]"
+```
+
+For the Python SDK, install into the project environment:
+
+```bash
+pip install "a2a-adapter[deepseek-harness]"
 ```
 
 Upgrading an install made without the extra does not add it.

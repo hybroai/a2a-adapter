@@ -3,7 +3,7 @@
 > **Historical document:** This file records the original v0.2 design and is
 > retained for architecture history. It is not current API documentation.
 > Refer to [`README.md`](../../README.md), [`ARCHITECTURE.md`](../../ARCHITECTURE.md),
-> and [`QUICKSTART.md`](../../QUICKSTART.md) for the maintained documentation.
+> and [`docs/README.md`](../README.md) for the maintained documentation.
 >
 > The repository now also ships a thin `a2a-adapter` console entry point for
 > Pi, Codex, Claude, and OpenClaw. It constructs the existing adapters and

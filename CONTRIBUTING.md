@@ -356,7 +356,7 @@ from package publishing.
 
 - ✅ **Keep changes focused** - One feature/fix per PR
 - ✅ **Include tests** - New functionality must have tests
-- ✅ **Update docs** - README, docstrings, or examples
+- ✅ **Update docs** - README, `docs/`, docstrings, or examples
 - ✅ **Ensure tests pass** - All CI checks must pass
 - ✅ **Follow code style** - Use Black, Ruff, and type hints
 - ✅ **Write clear commits** - Use conventional commit format

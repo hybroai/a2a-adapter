@@ -73,6 +73,14 @@ Run `a2a-adapter -help` for the supported agents, or
 | `--timeout` | `600` | Total time per request, in seconds |
 | `--executable` | `claude`, `codex`, `agy`, `pi`, `omp`, `openclaw`; for `dsh`, the runtime bundled with the SDK | Path to the agent executable |
 
+Describe the Agent Card skill with `--skill`. Each value is JSON and
+needs at least one tag:
+
+```bash
+a2a-adapter claude --cwd ./reviewer --name "Security reviewer" \
+  --skill '{"id": "security-review", "name": "Security review", "description": "Reviews a diff for security issues", "tags": ["code-review"]}'
+```
+
 Auth, push, errors, cancel, and timeout are described in
 [server.md](server.md).
 

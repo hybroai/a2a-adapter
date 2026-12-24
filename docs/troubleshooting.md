@@ -19,6 +19,12 @@ the CLI, or a virtual environment for the SDK.
 pip install "a2a-adapter[langchain]"  # or [crewai], [langgraph], [all]
 ```
 
+The LangChain example also needs the model package:
+
+```bash
+pip install langchain-openai
+```
+
 **Port already in use.**
 
 ```bash

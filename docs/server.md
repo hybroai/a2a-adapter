@@ -74,7 +74,8 @@ On the CLI, use `--host 0.0.0.0` with `--auth-token`. Prefer
 `$A2A_AUTH_TOKEN`: argv is visible in `ps`. The token is required on
 every request except the Agent Card.
 
-Without `auth_token`, any client can make the server send requests.
+Without a token on a non-loopback address, anyone who can reach the
+port can run the agent.
 
 ## Push notifications
 
@@ -96,6 +97,9 @@ that carries a rejected URL fails:
 Push targets are checked again when the connection opens, and the
 connection goes to the checked address. Pushes do not use `HTTP(S)_PROXY`
 unless `allow_private_push_urls=True`.
+
+With push on and no `auth_token`, any client can make the server send
+requests.
 
 ## Output modes
 
