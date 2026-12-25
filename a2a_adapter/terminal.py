@@ -28,7 +28,6 @@ import sys
 import threading
 import time
 import unicodedata
-from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import IntEnum
@@ -433,7 +432,6 @@ class _RequestActivity:
     state: str | None = None
     context_id: str | None = None
     detail: str = ""
-    message_id: str | None = None
     finished: bool = False
     _sse_mode: str = "line_start"
     _sse_prefix: bytearray = field(default_factory=bytearray, repr=False)
@@ -527,16 +525,6 @@ def classify_request(method: str, path: str, body: Any) -> tuple[str, str | None
     return f"{method} {path}", None
 
 
-def _message_id(body: Any) -> str | None:
-    """The messageId a JSON-RPC or REST send carries, if any."""
-    if not isinstance(body, dict):
-        return None
-    params = body.get("params") if "jsonrpc" in body else body
-    message = params.get("message") if isinstance(params, dict) else None
-    value = message.get("messageId") if isinstance(message, dict) else None
-    return value if isinstance(value, str) and value else None
-
-
 def _normalize_state(value: Any) -> str | None:
     if not isinstance(value, str) or not value:
         return None
@@ -590,7 +578,6 @@ _STATE_WIDTH = 14  # fits input-required, the longest A2A state
 _HEAD_WIDTH = 2 + 8 + 2 + 2 + _OP_WIDTH + 2 + 8 + 6 + 2 + 2 + _STATE_WIDTH + 2 + 7 + 3
 _BODY_INDENT = 14
 _PAYLOAD_LIMIT = 20_000
-_ANSWERED_LIMIT = 256
 _OVERSIZED = object()
 _INVALID = object()
 
@@ -623,7 +610,7 @@ class _PayloadProjection:
     """Extract the small fields the rail needs while skipping large JSON values.
 
     The debug display bounds its copy of a payload; semantic fields such as the
-    operation, message id and task state must remain available for the whole
+    operation, task id and task state must remain available for the whole
     body without retaining image data or other large values.
     """
 
@@ -635,7 +622,6 @@ class _PayloadProjection:
             ("taskId",),
             ("contextId",),
             ("message",),
-            ("message", "messageId"),
             ("message", "taskId"),
             ("detail",),
             ("error",),
@@ -643,7 +629,6 @@ class _PayloadProjection:
             ("error", "code"),
             ("params", "id"),
             ("params", "taskId"),
-            ("params", "message", "messageId"),
             ("params", "message", "taskId"),
             ("status", "state"),
             ("task", "id"),
@@ -1059,10 +1044,6 @@ class ActivityLog:
         self._header_written = False
         self._closed = False
         self._task_starts: dict[str, float] = {}
-        self._requests: dict[str, _RequestActivity] = {}
-        # Requests answered before their message ran (a follow-up queued to
-        # an active task); kept so the task rows still get their label.
-        self._answered: OrderedDict[str, _RequestActivity] = OrderedDict()
         self._task_requests: dict[str, _RequestActivity | None] = {}
 
     # ── output ──
@@ -1227,48 +1208,29 @@ class ActivityLog:
 
     # ── TaskObserver (called by the executor) ──
 
-    def request_started(self, request: _RequestActivity) -> None:
-        if request.message_id:
-            with self._lock:
-                self._requests[request.message_id] = request
-
-    def _request_for(self, task_id: str, message_id: str | None = None, *, finish=False):
-        """The HTTP request a task event belongs to.
-
-        The SDK runs a task's worker in the context of the request that
-        created it, and queues a follow-up message to a still-active task
-        onto that same worker. So the context variable alone would credit
-        the follow-up's rows to the first request; the message id finds
-        the request that actually sent it.
-        """
-        with self._lock:
-            request = None
-            if message_id:
-                request = self._requests.get(message_id) or self._answered.pop(message_id, None)
-            if request is not None:
-                self._task_requests[task_id] = request
-            else:
-                request = self._task_requests.get(task_id) or _current_request.get()
-            if finish:
-                self._task_requests.pop(task_id, None)
-        return request
-
-    def _operation(self, task_id: str, message_id: str | None = None, *, finish=False) -> str:
-        request = self._request_for(task_id, message_id, finish=finish)
+    @staticmethod
+    def _operation(request: _RequestActivity | None) -> str:
         if request is None:
             return "message"
         request.task_reported = True
         return request.operation if request.operation.startswith("message/") else "message"
 
+    def _finish(self, task_id: str) -> str:
+        """End the run and name the request whose message it answers.
+
+        Kept from the start of the run: a cancel ends it from another request.
+        """
+        return self._operation(self._task_requests.pop(task_id, None) or _current_request.get())
+
     def _elapsed(self, task_id: str, *, finish: bool = False) -> float | None:
         start = self._task_starts.pop(task_id, None) if finish else self._task_starts.get(task_id)
         return None if start is None else self._clock() - start
 
-    def task_submitted(
-        self, task_id: str, context_id: str, prompt: str, message_id: str | None = None
-    ) -> None:
+    def task_submitted(self, task_id: str, context_id: str, prompt: str) -> None:
         self._task_starts[task_id] = self._clock()
-        operation = self._operation(task_id, message_id)
+        # The SDK runs execute() in the context of the request that sent the message.
+        request = self._task_requests[task_id] = _current_request.get()
+        operation = self._operation(request)
         if self.verbosity <= Verbosity.QUIET:
             return
         self._row(
@@ -1293,7 +1255,7 @@ class ActivityLog:
         )
 
     def task_completed(self, task_id: str, context_id: str, text: str, chunks: int | None) -> None:
-        operation = self._operation(task_id, finish=True)
+        operation = self._finish(task_id)
         elapsed = self._elapsed(task_id, finish=True)
         if self.verbosity <= Verbosity.QUIET:
             return
@@ -1311,7 +1273,7 @@ class ActivityLog:
 
     def task_input_required(self, task_id: str, context_id: str, text: str) -> None:
         # The run is over; the client's reply starts a new one on this task.
-        operation = self._operation(task_id, finish=True)
+        operation = self._finish(task_id)
         elapsed = self._elapsed(task_id, finish=True)
         if self.verbosity <= Verbosity.QUIET:
             return
@@ -1326,7 +1288,7 @@ class ActivityLog:
         )
 
     def task_failed(self, task_id: str, context_id: str, error: str) -> None:
-        operation = self._operation(task_id, finish=True)
+        operation = self._finish(task_id)
         self._row(
             "error",
             operation,
@@ -1341,7 +1303,7 @@ class ActivityLog:
         )
 
     def task_canceled(self, task_id: str, context_id: str) -> None:
-        self._request_for(task_id, finish=True)
+        self._task_requests.pop(task_id, None)
         elapsed = self._elapsed(task_id, finish=True)
         if self.verbosity <= Verbosity.QUIET:
             return
@@ -1395,13 +1357,6 @@ class ActivityLog:
         body: bytes | None,
         summary: dict[str, Any] | None = None,
     ) -> None:
-        with self._lock:
-            if request.message_id and self._requests.get(request.message_id) is request:
-                del self._requests[request.message_id]
-                if not request.task_reported and request.operation.startswith("message/"):
-                    self._answered[request.message_id] = request
-                    while len(self._answered) > _ANSWERED_LIMIT:
-                        self._answered.popitem(last=False)
         parsed = _parse_payload(body) if body else None
         data = summary if parsed is _OVERSIZED and summary is not None else parsed
         try:
@@ -1570,8 +1525,6 @@ class ActivityMiddleware:
                         if summary is not None:
                             semantic = summary
                     request.operation, request.task_id = classify_request(method, path, semantic)
-                    request.message_id = _message_id(semantic)
-                    self._safely(self.log.request_started, request)
                     self._safely(self.log._show_payload, "request", parsed)
             return message
 

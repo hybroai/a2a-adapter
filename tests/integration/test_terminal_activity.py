@@ -5,6 +5,7 @@ fake adapters, so no agent CLI, model or network is involved.
 """
 
 import asyncio
+import contextlib
 import io
 import json
 import logging
@@ -18,7 +19,7 @@ from a2a.server.events import EventQueue
 from a2a.server.tasks import InMemoryTaskStore
 from a2a.types import Task
 
-from a2a_adapter import AdapterMetadata, BaseA2AAdapter, InputRequired, server, to_a2a
+from a2a_adapter import AdapterMetadata, BaseA2AAdapter, InputRequired, executor, server, to_a2a
 from a2a_adapter.executor import AdapterAgentExecutor
 from a2a_adapter.terminal import ActivityLog, RailLogHandler, Verbosity
 
@@ -414,6 +415,41 @@ async def test_follow_up_message_to_an_active_task_gets_its_own_rows(
     assert sum('"two"' in row for row in rows) == 1, rows
     assert sum('"R two"' in row and "→ message/send" in row for row in rows) == 1, rows
     assert sum('"R one"' in row for row in rows) == 1, rows
+    assert len(rows) == 6, rows  # submitted, working and the answer, for each message
+
+
+@pytest.mark.asyncio
+async def test_a_failed_cancel_names_the_request_that_sent_the_message(monkeypatch):
+    class Stuck(BaseA2AAdapter):
+        def __init__(self):
+            self.started, self.release = asyncio.Event(), asyncio.Event()
+
+        async def invoke(self, user_input, context_id=None, **kwargs):
+            self.started.set()
+            while not self.release.is_set():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self.release.wait()
+            return "late"
+
+        async def cancel(self, context_id=None, **kwargs):
+            raise RuntimeError("cannot stop")
+
+    monkeypatch.setattr(executor, "_CANCEL_SETTLE_TIMEOUT", 0.05)
+    adapter, store = Stuck(), _ObservedTaskStore()
+    stream = io.StringIO()
+    log = ActivityLog(stream, color=False, width=200)
+    async with (
+        _client(to_a2a(adapter, activity=log, task_store=store)) as client,
+        asyncio.timeout(5),
+        asyncio.TaskGroup() as requests,
+    ):
+        requests.create_task(client.post("/", json=_payload("message/send")))
+        await adapter.started.wait()
+        await client.post("/", json=_payload("tasks/cancel", id=await store.first_saved))
+        adapter.release.set()
+    rows = _rows(stream)
+    assert sum("✗ message/send" in row and "cannot stop" in row for row in rows) == 1, rows
+    assert sum("tasks/cancel" in row and "failed" in row for row in rows) == 1, rows
 
 
 # ── Review round 3 ───────────────────────────────────────────
@@ -517,4 +553,4 @@ async def test_follow_up_after_its_request_finished_keeps_its_own_label(
     assert all("message/send" in row for row in two), rows
     # A follow-up to an existing task is not an error.
     assert not any("already exists" in row for row in rows), rows
-    assert log._requests == {} and log._task_requests == {}
+    assert log._task_requests == {}

@@ -143,9 +143,7 @@ class TaskObserver(Protocol):
     executor sends over A2A.
     """
 
-    def task_submitted(
-        self, task_id: str, context_id: str, prompt: str, message_id: str | None = None
-    ) -> None: ...
+    def task_submitted(self, task_id: str, context_id: str, prompt: str) -> None: ...
 
     def task_working(self, task_id: str, context_id: str) -> None: ...
 
@@ -333,13 +331,7 @@ class AdapterAgentExecutor(AgentExecutor):
                         status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
                     )
                 )
-            self._notify(
-                "task_submitted",
-                context.task_id,
-                context.context_id,
-                user_input,
-                getattr(context.message, "message_id", None) or None,
-            )
+            self._notify("task_submitted", context.task_id, context.context_id, user_input)
             await updater.start_work()
             self._notify("task_working", context.task_id, context.context_id)
 
