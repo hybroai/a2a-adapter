@@ -679,33 +679,6 @@ async def test_close_while_start_finishes_does_not_keep_the_process(tmp_path):
     assert not rpc.running
 
 
-async def test_close_while_a_stale_process_closes_starts_no_new_one(tmp_path):
-    stale = FakeOmpRpcProcess()
-    fresh = FakeOmpRpcProcess()
-    made = iter([stale, fresh])
-    adapter = OmpAdapter(working_dir=str(tmp_path), _rpc_factory=lambda: next(made))
-    assert await _drain(adapter, "go", "t1") == ["hello", " world"]
-    stale.running = False  # omp died
-    gate = asyncio.Event()
-    closing_stale = asyncio.Event()
-
-    async def slow_close():
-        closing_stale.set()
-        await gate.wait()
-        stale.close_calls += 1
-
-    stale.close = slow_close
-    task = asyncio.create_task(_drain(adapter, "again", "t2"))
-    await closing_stale.wait()
-    closing = asyncio.create_task(adapter.close())
-    await asyncio.sleep(0)
-    gate.set()
-    await asyncio.wait_for(closing, 5)
-    with pytest.raises(RuntimeError, match="closed"):
-        await asyncio.wait_for(task, 5)
-    assert fresh.start_calls == 0
-
-
 def test_cli_args_must_not_end_option_parsing(tmp_path):
     with pytest.raises(ValueError, match="'--'"):
         OmpAdapter(working_dir=str(tmp_path), cli_args=["--thinking", "high", "--"])

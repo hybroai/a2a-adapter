@@ -135,6 +135,9 @@ turn's `abort` has settled (no `abort` if omp had already ended the turn),
 because an `abort` leaves omp's background jobs running. Without the `abort` the
 next turn can run the ended turn's command again. The next turn starts omp again
 on its newest session.
+Both adapters know a process from before its start until its close has returned,
+and start the next one only then: also when repeated cancels ended the turn
+earlier, two processes never write one session.
 A stopped request stays unanswered in the session, and Pi and omp answer it again
 after the restart. So after a cancel, timeout or crash both adapters put a fixed
 note (`_STOPPED_NOTE`) before the next message. Slash commands go out unchanged;

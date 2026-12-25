@@ -983,15 +983,8 @@ class PiAdapter(BaseA2AAdapter):
                 if lost or not rpc.is_running:
                     if not finished:
                         self._note_stopped = True
-                    # Kills what Pi left in its process group. _rpc is cleared
-                    # only afterwards so kill_children_now() can still reach it.
-                    try:
-                        # Shielded: cancelling this request must not abandon
-                        # the close between SIGTERM and SIGKILL.
-                        await asyncio.shield(rpc.close())
-                    finally:
-                        if self._rpc is rpc:
-                            self._rpc = None
+                    # Kills what Pi left in its process group.
+                    await self._close_rpc(rpc)
             if not produced:
                 # A turn can settle with no text and no error event; an empty
                 # answer must not be reported as success.
@@ -1017,9 +1010,8 @@ class PiAdapter(BaseA2AAdapter):
 
     def kill_children_now(self) -> None:
         """SIGKILL the Pi RPC process tree, synchronously (no SIGTERM grace)."""
-        rpc = self._rpc
-        if rpc is not None:
-            rpc.kill_now()
+        if self._rpc is not None:
+            self._rpc.kill_now()
 
     async def close(self) -> None:
         self._closed = True
@@ -1027,10 +1019,8 @@ class PiAdapter(BaseA2AAdapter):
             await _cancel_and_wait(self._checking_request)
         await self._turn_gate.close()
         async with self._startup_lock:
-            rpc = self._rpc
-            self._rpc = None
-        if rpc is not None:
-            await rpc.close()
+            if self._rpc is not None:
+                await self._close_rpc(self._rpc)
 
     def get_metadata(self) -> AdapterMetadata:
         return AdapterMetadata(
@@ -1045,33 +1035,45 @@ class PiAdapter(BaseA2AAdapter):
         )
 
     async def _ensure_started(self) -> PiRpcProcess:
-        if self._closed:
-            raise RuntimeError("PiAdapter is closed")
-        if self._rpc is not None and self._rpc.is_running:
-            return self._rpc
-
         async with self._startup_lock:
             if self._closed:
                 raise RuntimeError("PiAdapter is closed")
-            if self._rpc is not None and self._rpc.is_running:
-                return self._rpc
+            if self._rpc is not None:
+                if self._rpc.is_running:
+                    return self._rpc
+                await self._close_rpc(self._rpc)
+                if self._closed:  # close() came meanwhile
+                    raise RuntimeError("PiAdapter is closed")
 
-            stale_rpc = self._rpc
-            self._rpc = None
-            if stale_rpc is not None:
-                await stale_rpc.close()
-
-            rpc = self._create_rpc()
+            rpc = self._rpc = self._create_rpc()
             try:
                 await rpc.start()
-            except BaseException:
-                await rpc.close()
+            except BaseException:  # a cancel during startup must not orphan Pi
+                await self._close_rpc(rpc)
                 raise
-            if self._closed:
-                await rpc.close()
+            if self._closed:  # close() came as the start finished
+                await self._close_rpc(rpc)
                 raise RuntimeError("PiAdapter is closed")
-            self._rpc = rpc
             return rpc
+
+    async def _close_rpc(self, rpc: PiRpcProcess) -> None:
+        """Close *rpc* and forget it. A cancelled caller leaves ``_rpc`` set.
+
+        ``_rpc`` is set from before the start until the close has returned, so the
+        next start joins a close that is still under way (two processes would write
+        one session) and kill_children_now() reaches it.
+        """
+        try:
+            # Shielded: cancelling this request must not abandon the close.
+            await asyncio.shield(rpc.close())
+        except Exception:
+            self._forget_rpc(rpc)
+            raise
+        self._forget_rpc(rpc)
+
+    def _forget_rpc(self, rpc: PiRpcProcess) -> None:
+        if self._rpc is rpc:
+            self._rpc = None
 
     def _create_rpc(self) -> PiRpcProcess:
         if self._rpc_factory is not None:
@@ -1113,9 +1115,7 @@ class PiAdapter(BaseA2AAdapter):
         try:
             return await rpc.request({"type": "get_state"}, timeout=timeout, deadline=deadline)
         except PiCommandTimeoutError:
-            await asyncio.shield(rpc.close())
-            if self._rpc is rpc:
-                self._rpc = None
+            await self._close_rpc(rpc)
             raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds") from None
         except (PiRpcError, OSError):
             if self._closed:
