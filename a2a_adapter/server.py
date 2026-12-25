@@ -15,7 +15,6 @@ Replaces: client.py (deprecated in v0.2, removed in v0.3)
 import asyncio
 import contextlib
 import hmac
-import inspect
 import ipaddress
 import logging
 import os
@@ -480,24 +479,6 @@ def _create_compat_agent_card_routes(agent_card: AgentCard) -> list[Route]:
     return [Route(path=path, endpoint=_get_agent_card, methods=["GET"]) for path in paths]
 
 
-def _push_sender(
-    httpx_client: httpx.AsyncClient, config_store: InMemoryPushNotificationConfigStore
-) -> BasePushNotificationSender:
-    """Build the push sender for whichever a2a-sdk 1.x is installed.
-
-    1.0 requires a ``context``; from 1.3 it is ignored and logs a
-    deprecation warning unless it is None, so pass it only when required.
-    """
-    kwargs: dict[str, Any] = {"httpx_client": httpx_client, "config_store": config_store}
-    try:
-        context = inspect.signature(BasePushNotificationSender).parameters.get("context")
-    except (TypeError, ValueError):  # uninspectable: only 1.0 needs a context, and it's not
-        context = None
-    if context is not None and context.default is inspect.Parameter.empty:
-        kwargs["context"] = ServerCallContext()
-    return BasePushNotificationSender(**kwargs)
-
-
 class _RequestHandler(DefaultRequestHandler):
     """Counts the SubscribeToTask streams that wait for an event and may wait forever.
 
@@ -569,10 +550,9 @@ def to_a2a(
             can make it send requests.
         allow_private_push_urls: Also accept push URLs on localhost, private
             networks and other non-public addresses (default False: those
-            are rejected with invalid params, -32602 on the A2A 1.0 JSON-RPC
-            methods and -32603 on the v0.3 names under a2a-sdk 1.0; each
-            push connection is checked again and pinned to a checked
-            address, and ``HTTP(S)_PROXY`` env vars are not used for pushes).
+            are rejected with invalid params, -32602; each push connection
+            is checked again and pinned to a checked address, and
+            ``HTTP(S)_PROXY`` env vars are not used for pushes).
         expose_error_details: Send exception text to clients, for local
             debugging. Off by default: a failed task reports a generic
             message with its task id, the exception stays in the server log,
@@ -619,7 +599,7 @@ def to_a2a(
             # checked address. httpx ignores env proxies with a transport.
             push_kwargs["transport"] = _make_pinned_push_transport()
         push_httpx_client = _make_push_client(follow_redirects=False, **push_kwargs)
-        push_sender = _push_sender(push_httpx_client, push_config_store)
+        push_sender = BasePushNotificationSender(push_httpx_client, push_config_store)
     task_store = task_store or _BoundedInMemoryTaskStore(push_config_store)
 
     executor = AdapterAgentExecutor(

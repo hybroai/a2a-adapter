@@ -943,7 +943,7 @@ def _fake_pi_adapter(tmp_path, turn: list[dict], **scenario):
 @_posix_only
 @pytest.mark.asyncio
 async def test_adapter_cancel_waits_for_a_close_already_under_way(tmp_path):
-    """The SDK cancels the run first, then calls adapter.cancel()."""
+    """The run was interrupted already when the cancel arrives."""
     from types import SimpleNamespace
 
     from tests.process_helpers import is_alive

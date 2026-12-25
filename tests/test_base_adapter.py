@@ -1313,7 +1313,7 @@ class TestStaleSessionHook:
         exited.set()
         for _ in range(ticks):
             await asyncio.sleep(0)
-        # The SDK's order: it cancels the running task, then asks the adapter.
+        # The run was interrupted already when the cancel arrives.
         job.cancel()
         await asyncio.sleep(0)
         await adapter.cancel(context=SimpleNamespace(task_id="task-1"))

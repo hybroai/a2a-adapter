@@ -120,36 +120,54 @@ async def test_legacy_stream_attachment_conversion_failure_is_sanitized(diagnost
     assert _MARKER not in response.text and not adapter.images
 
 
+# protobuf includes the metadata in its error, Pydantic all three.
+_BAD_FIELDS = [{"role": _MARKER}, {"messageId": [_MARKER]}, {"metadata": _MARKER}]
+
+
 @pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage", "message/send"])
-async def test_invalid_params_keep_request_id_and_error_code(method, diagnostics):
+@pytest.mark.parametrize("file", [True, False], ids=["file", "text"])
+@pytest.mark.parametrize("bad", _BAD_FIELDS, ids=lambda bad: next(iter(bad)))
+async def test_invalid_params_keep_request_id_and_error_code(method, file, bad, diagnostics):
     rail, _ = diagnostics
     adapter = _Reader()
     legacy = method == "message/send"
     part = {"kind": "file", "file": {"bytes": [_MARKER]}} if legacy else _RAW
-    params = message([part])
-    params["message"]["role"] = _MARKER  # protobuf and Pydantic include this value in errors
+    params = message([part] if file else _MARKER)
+    params["message"].update(bad)
     body = rpc(method, params)
-    async with _client(adapter, rail) as client:
+    # The debug display shows the text of a message on purpose, but never a file.
+    async with _client(adapter, rail if file else None) as client:
         response = await client.post("/", json=body, headers={} if legacy else V1)
     assert response.status_code == 200
     data = response.json()
     assert data["id"] == body["id"]
-    assert data["error"]["code"] == (-32600 if legacy else -32602)
+    assert data["error"]["code"] == -32602
     assert data["error"]["message"]
     assert _MARKER not in response.text and _RAW["raw"] not in response.text
     assert adapter.images == []
 
 
 @pytest.mark.parametrize("path", ["/message:send", "/message:stream", "/tenant/message:send"])
-async def test_rest_parse_error_contains_no_untrusted_detail(path, diagnostics):
+@pytest.mark.parametrize("bad", _BAD_FIELDS, ids=lambda bad: next(iter(bad)))
+async def test_rest_parse_error_contains_no_untrusted_detail(path, bad, diagnostics):
     rail, _ = diagnostics
     params = message([_RAW])
-    params["message"]["role"] = _MARKER
+    params["message"].update(bad)
     async with _client(_Reader(), rail) as client:
         response = await client.post(path, json=params, headers=V1)
     assert response.status_code == 400
     assert response.json()["error"]["code"] == 400
     assert _MARKER not in response.text and _RAW["raw"] not in response.text
+
+
+@pytest.mark.parametrize("code", [-32602, -32603])
+def test_only_a_text_written_for_the_client_is_kept(code):
+    from a2a_adapter._sdk_privacy import _rpc_error
+
+    data = {"error": {"code": code, "message": _MARKER, "data": [{"metadata": {}}]}}
+    # The SDK uses -32603 for str(exception).
+    assert _rpc_error(data, attachment=False) is (code == -32603)
+    assert (_MARKER in data["error"]["message"]) is (code == -32602)
 
 
 @pytest.mark.parametrize("path", ["/", "/v1/message:send", "/v1/message:stream"])

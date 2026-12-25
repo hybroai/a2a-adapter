@@ -308,69 +308,45 @@ class TestToA2a:
             assert resp.json()["signatures"] == expected
 
 
-class TestPushSenderContext:
-    """a2a-sdk 1.0 requires the sender's context; 1.3 deprecates it and warns."""
+class TestErrorReplies:
+    """What our filter for parse errors must leave alone."""
 
-    def test_passes_a_context_when_the_sdk_requires_one(self, monkeypatch):
-        import a2a_adapter.server as server_module
-        from a2a.server.context import ServerCallContext
+    @pytest.mark.parametrize(
+        ("body", "code", "text"),
+        [
+            (
+                {"method": "ListTasks", "params": {"pageSize": 1000}},
+                -32602,
+                "maximum page size is 100",
+            ),
+            (
+                {"method": "GetTask", "params": {"id": "t", "historyLength": -1}},
+                -32602,
+                "history length must be non-negative",
+            ),
+            (
+                [{"method": "GetTask", "params": {"id": "t"}}],
+                -32600,
+                "Batch requests are not supported",
+            ),
+        ],
+        ids=["page-size", "history-length", "batch"],
+    )
+    async def test_handler_errors_keep_their_text(self, body, code, text):
+        for call in body if isinstance(body, list) else [body]:
+            call.update(jsonrpc="2.0", id=1)
+        async with _client(to_a2a(StubAdapter())) as client:
+            response = await client.post("/", json=body, headers={"A2A-Version": "1.0"})
+        error = response.json()["error"]
+        assert (error["code"], error["message"]) == (code, text)
 
-        seen = []
-
-        class Sdk10Sender:
-            def __init__(self, httpx_client, config_store, context):
-                seen.append(context)
-
-        monkeypatch.setattr(server_module, "BasePushNotificationSender", Sdk10Sender)
-        to_a2a(StubAdapter(), push_notifications=True)
-        assert len(seen) == 1 and isinstance(seen[0], ServerCallContext)
-
-    def test_omits_the_deprecated_context_when_it_is_optional(self, monkeypatch):
-        import a2a_adapter.server as server_module
-
-        seen = []
-
-        class Sdk13Sender:
-            def __init__(
-                self, httpx_client, config_store, context=None, *, push_url_validator=None
-            ):
-                seen.append(context)
-
-        monkeypatch.setattr(server_module, "BasePushNotificationSender", Sdk13Sender)
-        to_a2a(StubAdapter(), push_notifications=True)
-        assert seen == [None], "a non-None context logs a deprecation warning in 1.3"
-
-    def test_installed_sdk_gets_a_context_only_if_it_requires_one(self, caplog):
-        import inspect
-
-        from a2a.server.context import ServerCallContext
-        from a2a.server.tasks import BasePushNotificationSender
-
-        import a2a_adapter.server as server_module
-
-        param = inspect.signature(BasePushNotificationSender).parameters.get("context")
-        required = param is not None and param.default is inspect.Parameter.empty
-        with caplog.at_level("WARNING"):
-            sender = server_module._push_sender(httpx.AsyncClient(), None)
-        assert isinstance(getattr(sender, "_call_context", None), ServerCallContext) is required
-        assert "no longer uses the context" not in caplog.text
-
-    def test_uninspectable_sender_is_built_without_a_context(self, monkeypatch):
-        import a2a_adapter.server as server_module
-
-        seen = []
-
-        class Opaque:
-            def __init__(self, httpx_client, config_store, context=None):
-                seen.append(context)
-
-        def no_signature(obj):
-            raise ValueError("no signature found for builtin")
-
-        monkeypatch.setattr(server_module, "BasePushNotificationSender", Opaque)
-        monkeypatch.setattr(server_module.inspect, "signature", no_signature)
-        server_module._push_sender(httpx.AsyncClient(), None)
-        assert seen == [None]
+    async def test_rest_errors_keep_their_media_type(self):
+        body = {"message": {"role": "ROLE_USER", "messageId": ["not a string"], "parts": []}}
+        async with _client(to_a2a(StubAdapter())) as client:
+            response = await client.post("/message:send", json=body, headers={"A2A-Version": "1.0"})
+        assert response.status_code == 400
+        assert response.json()["error"]["message"] == "Invalid request"
+        assert response.headers["content-type"] == "application/a2a+json"
 
 
 # ── Shutdown kills CLI children (Fix 1) ──────────────────────
@@ -1240,12 +1216,9 @@ async def _send_task_with_push_v1(client, url):
     return response.json()
 
 
-def _assert_push_url_rejected(reply, *, v1: bool):
-    # a2a-sdk 1.0's v0.3 JSON-RPC adapter reports every handler error as
-    # -32603 with the error's message; the v1 dispatcher keeps -32602.
+def _assert_push_url_rejected(reply):
     assert reply["error"]["message"] == _PUSH_REJECTED
-    if v1:
-        assert reply["error"]["code"] == -32602
+    assert reply["error"]["code"] == -32602
 
 
 # One message for every rejection: the reason (and any resolved address)
@@ -1419,7 +1392,7 @@ class TestPushNotifications:
             else:
                 reply = await _send_task(client, pushNotificationConfig={"url": url})
             await _settle()
-        _assert_push_url_rejected(reply, v1=v1)
+        _assert_push_url_rejected(reply)
         assert push_receiver == []
 
     @pytest.mark.parametrize("v1", [True, False])
@@ -1429,7 +1402,7 @@ class TestPushNotifications:
         async with _client(app) as client:
             task = (await _send_task(client))["result"]
             reply = await _create_push_config(client, task["id"], url, v1=v1)
-        _assert_push_url_rejected(reply, v1=v1)
+        _assert_push_url_rejected(reply)
         assert push_receiver == []
 
     async def test_public_push_url_accepted(self, fake_dns, push_receiver):

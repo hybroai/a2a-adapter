@@ -5,14 +5,16 @@ import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from a2a.types import Message, Part
 
-from a2a_adapter import OmpAdapter, PiAdapter, _image_input
+from a2a_adapter import OmpAdapter, PiAdapter, _image_input, to_a2a
 from a2a_adapter.base_adapter import _STOPPED_NOTE
 from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 from a2a_adapter.integrations import omp, pi
 from a2a_adapter.integrations._rpc_pool import RpcPoolAdapter, digest_name
+from tests.e2e.harness import artifact_text, call, message
 from tests.omp_fake import FakeOmp
 from tests.process_helpers import wait_dead
 
@@ -597,6 +599,87 @@ async def test_a_cancel_during_startup_sends_no_prompt(world):
         await a
     assert world.texts == ["hold B"]
     assert not b.task.done()
+
+
+class Served:
+    """The adapter behind the real app, for cancels that come from the SDK."""
+
+    def __init__(self, adapter) -> None:
+        transport = httpx.ASGITransport(app=to_a2a(adapter))
+        self.client = httpx.AsyncClient(transport=transport, base_url="http://testserver")
+
+    async def send(self, text: str, context_id: str, image: bool = False) -> str:
+        """Start a task and return its id."""
+        parts = [{"text": text}] + [{"raw": "eA==", "mediaType": "image/png"}] * image
+        params = message(parts, context_id=context_id)
+        params["configuration"] = {"returnImmediately": True}
+        return (await call(self.client, "SendMessage", params))["task"]["id"]
+
+    async def task(self, task_id: str) -> dict:
+        return await call(self.client, "GetTask", {"id": task_id})
+
+    async def cancel(self, task_id: str) -> str:
+        return (await call(self.client, "CancelTask", {"id": task_id}))["status"]["state"]
+
+    async def finish(self, task_id: str) -> str:
+        going = ("TASK_STATE_SUBMITTED", "TASK_STATE_WORKING")
+        async with asyncio.timeout(TIMEOUT):
+            while (task := await self.task(task_id))["status"]["state"] in going:
+                await asyncio.sleep(0.01)
+        assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+        return artifact_text(task)
+
+
+@pytest.mark.parametrize("image", [False, True], ids=["text", "image"])
+@pytest.mark.parametrize("waits_for", ["its conversation", "a place"])
+@pytest.mark.parametrize("freed", ["during the cancel", "after the cancel"])
+async def test_tasks_cancel_ends_a_waiting_message_for_good(world, limit, freed, waits_for, image):
+    """The SDK interrupts the run only after adapter.cancel(): what the message waits
+    for can become free in between."""
+    limit(_MAX_RUNNING=2)
+    adapter = world.adapter()
+    app = Served(adapter)
+    async with app.client:
+        running = [await app.send("hold A", "A"), await app.send("hold B", "B")]
+        await until(lambda: len(world.sent) == 2)
+        waiting = await app.send("never", "A" if waits_for == "its conversation" else "C", image)
+        await until(lambda: waiting in adapter._tasks)
+        await settle()
+
+        if freed == "during the cancel":
+            cancel = adapter.cancel
+
+            async def cancel_and_free(**kwargs) -> None:
+                await cancel(**kwargs)
+                world.release.set()
+                await settle()
+
+            adapter.cancel = cancel_and_free
+        assert await app.cancel(waiting) == "TASK_STATE_CANCELED"
+        world.release.set()
+        assert [await app.finish(task) for task in running] == ["hold Aend", "hold Bend"]
+        await settle()
+        assert (await app.task(waiting))["status"]["state"] == "TASK_STATE_CANCELED"
+    assert world.texts == ["hold A", "hold B"]
+    assert not (adapter._tasks or adapter._cancelled_tasks)
+    await expect_two_places(world, adapter)
+
+
+async def test_tasks_cancel_of_a_running_message_leaves_the_other_conversations_alone(world):
+    adapter = world.adapter()
+    app = Served(adapter)
+    async with app.client:
+        a, b = await app.send("hold A", "A"), await app.send("hold B", "B")
+        await until(lambda: len(world.sent) == 2)
+        assert await app.cancel(a) == "TASK_STATE_CANCELED"
+        assert [p.is_running for p in world.processes] == [False, True]
+        next_in_a = await app.send("next", "A")
+        assert await app.finish(next_in_a) == "nextend"
+        assert world.texts[-1] == _STOPPED_NOTE + "next"
+        assert (await app.task(b))["status"]["state"] == "TASK_STATE_WORKING"
+        world.release.set()
+        assert await app.finish(b) == "hold Bend"
+    assert not (adapter._tasks or adapter._cancelled_tasks)
 
 
 # ──── The end of the server ────

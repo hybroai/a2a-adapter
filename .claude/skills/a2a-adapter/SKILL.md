@@ -99,7 +99,8 @@ class MyAdapter(BaseA2AAdapter):
             yield str(chunk)
 
     # OPTIONAL: cancellation support; the bridge passes only context=ctx,
-    # so find the work to stop by kwargs["context"].task_id
+    # so find the work to stop by kwargs["context"].task_id.
+    # Runs while invoke()/stream() is still going; they are interrupted after it.
     async def cancel(self, context_id: str | None = None, **kwargs) -> None:
         pass
 

@@ -14,7 +14,6 @@ def adapter():
     """HermesAdapter with stubbed internals — no real Hermes dependency."""
     a = HermesAdapter.__new__(HermesAdapter)
     a._session_db = None
-    a._running_agents = {}
     a._session_locks = weakref.WeakValueDictionary()
     a._executor = None
     return a

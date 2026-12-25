@@ -417,7 +417,7 @@ class TestCancel:
         assert "cancel failed" in caplog.text
 
     async def test_an_interrupted_execute_waits_for_the_cancel(self, request_context, event_queue):
-        """The SDK cancels execute() before it calls cancel() and closes the
+        """A run can end while cancel() is still at work, and the SDK closes the
         queue when execute() returns, so execute() must outlast cancel()."""
         started, release = asyncio.Event(), asyncio.Event()
 
@@ -433,11 +433,9 @@ class TestCancel:
         run = asyncio.create_task(executor.execute(request_context, event_queue))
         await started.wait()
 
-        async def sdk_cancel():  # ActiveTask.cancel: cancel the run, then call cancel()
-            run.cancel()
-            await executor.cancel(request_context, event_queue)
-
-        cancel = asyncio.create_task(sdk_cancel())
+        cancel = asyncio.create_task(executor.cancel(request_context, event_queue))
+        await asyncio.sleep(0)
+        run.cancel()
         await asyncio.sleep(0.05)
         assert not run.done()
 
@@ -574,9 +572,8 @@ async def _run_and_cancel(
 ):
     """Stream a message through DefaultRequestHandler, then cancel the task.
 
-    ``handler_class`` may be the SDK's LegacyRequestHandler, which calls the
-    executor's cancel() before it cancels the run (the default handler
-    cancels the run first).
+    ``handler_class`` may be the SDK's LegacyRequestHandler. Both handlers call
+    the executor's cancel() first and interrupt the run when it has returned.
 
     Returns ``(cancel result or exception, stream payloads, stream task,
     stored task)``. With ``wait_stream`` the stream is awaited first (for
@@ -885,6 +882,43 @@ class TestCancelThroughHandler:
         observer.task_canceled.assert_called_once()
         observer.task_failed.assert_not_called()
         assert "already gone" in caplog.text
+
+    @pytest.mark.parametrize("how", ["returns", "awaits", "raises"])
+    async def test_a_run_is_interrupted_once(self, how):
+        """A second interrupt would cut the run's cleanup off."""
+
+        class CleansUp(BaseA2AAdapter):
+            def __init__(self):
+                self.started = asyncio.Event()
+                self.seen: list[str] = []
+
+            async def invoke(self, user_input, context_id=None, **kwargs):
+                self.started.set()
+                while "cleaned up" not in self.seen:
+                    try:
+                        await asyncio.sleep(0.05 if self.seen else 60)
+                        self.seen.append("cleaned up")
+                    except asyncio.CancelledError:
+                        self.seen.append("interrupted")
+                raise asyncio.CancelledError
+
+            async def cancel(self, context_id=None, **kwargs):
+                if how == "awaits":
+                    await asyncio.sleep(0.01)
+                if how == "raises":
+                    raise RuntimeError("already gone")
+
+        adapter = CleansUp()
+        result, payloads, _, stored = await _run_and_cancel(adapter)
+
+        assert result.status.state == CANCELED
+        assert stored.status.state == CANCELED
+        assert _states(payloads) == [("task", SUBMITTED), ("status", WORKING), ("status", CANCELED)]
+        for _ in range(100):  # the cancel may be answered before the run has unwound
+            if "cleaned up" in adapter.seen:
+                break
+            await asyncio.sleep(0.01)
+        assert adapter.seen == ["interrupted", "cleaned up"]
 
     @pytest.mark.skipif(not hasattr(os, "killpg"), reason="POSIX process groups")
     async def test_a_failed_cancel_of_a_cli_run_reports_canceled(self, tmp_path):
@@ -1474,10 +1508,9 @@ async def test_an_http_library_timeout_stays_hidden():
 
 @pytest.mark.skipif(not hasattr(os, "killpg"), reason="the fake omp needs POSIX")
 class TestOmpCancelThroughHandler:
-    """Cancel an omp task while deltas flow, in both orders the SDK uses.
+    """Cancel an omp task while deltas flow, with both handlers of the SDK.
 
-    The default handler cancels the run, then calls cancel(); the legacy one
-    calls cancel() first. In the adapter-first case an adapter.cancel() is
+    Both call cancel() first. In the legacy case an adapter.cancel() is
     already running when the handler's cancel arrives.
 
     The legacy handler sends the canceled state only to the cancel call's
@@ -1489,8 +1522,10 @@ class TestOmpCancelThroughHandler:
 
     @pytest.mark.parametrize("timed_out", [False, True], ids=["mid-turn", "deadlines-abort"])
     @pytest.mark.parametrize("settles", [True, False], ids=["settles", "ignores-abort"])
-    @pytest.mark.parametrize("order", ["producer-first", "adapter-first"])
-    async def test_cancel_while_deltas_flow(self, tmp_path, monkeypatch, order, settles, timed_out):
+    @pytest.mark.parametrize("legacy", [False, True], ids=["default", "legacy"])
+    async def test_cancel_while_deltas_flow(
+        self, tmp_path, monkeypatch, legacy, settles, timed_out
+    ):
         """With ``timed_out`` the cancel comes while the turn's timeout aborts it."""
         from types import SimpleNamespace
 
@@ -1540,14 +1575,13 @@ class TestOmpCancelThroughHandler:
             await fake.wait_sent("message_update", count=2)
             if timed_out:
                 await fake.wait_received("abort")
-            if order == "adapter-first":
+            if legacy:
                 context = SimpleNamespace(
                     task_id=process_helpers.only_conversation(adapter)._active_task_id
                 )
                 early.append(asyncio.create_task(adapter.cancel(context=context)))
                 await fake.wait_received("abort")
 
-        legacy = order == "adapter-first"
         stream = None
         try:
             result, payloads, stream, stored = await _run_and_cancel(

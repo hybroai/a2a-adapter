@@ -104,13 +104,25 @@ _RPC_ERRORS = {
 }
 
 
+def _own_message(error: dict) -> bool:
+    """Whether a handler wrote the text; a parse error lists the bad fields as metadata."""
+    details = error.get("data")
+    if details is None:
+        return True
+    return (
+        error["code"] in (-32600, -32602)
+        and isinstance(details, list)
+        and not any(detail.get("metadata") for detail in details)
+    )
+
+
 def _rpc_error(data: dict, *, attachment: bool) -> bool:
     error = data.get("error")
     if not isinstance(error, dict) or error.get("code") not in _RPC_ERRORS:
         return False
     # Parsing errors include str(exception) as data; the 0.3 converter can
     # instead put it in the message. Do not rewrite unrelated handler errors.
-    if error.get("data") is None and not attachment:
+    if not attachment and _own_message(error):
         return False
     code = error["code"]
     data["error"] = {"code": code, "message": _RPC_ERRORS[code]}
@@ -119,8 +131,8 @@ def _rpc_error(data: dict, *, attachment: bool) -> bool:
 
 async def _legacy_events(events: AsyncIterator, *, rpc: bool) -> AsyncIterator:
     # The 0.3 SDK defers conversion until *after* sending the SSE headers.
-    # It emits JSON-RPC errors as ordinary data events, but raises REST parse
-    # errors out of the iterator (and into the ASGI server's traceback).
+    # It emits JSON-RPC errors as ordinary data events, but raises REST errors
+    # that come after them out of the iterator (into the ASGI server's traceback).
     try:
         async for event in events:
             if rpc and isinstance(event, dict) and isinstance(text := event.get("data"), str):
@@ -172,7 +184,9 @@ def _private_endpoint(route: Route) -> Callable:
                 if not details or details[0].get("reason") == "INVALID_REQUEST":
                     error["message"] = "Invalid request"
                     error.pop("details", None)
-                    return JSONResponse(data, status_code=response.status_code)
+                    return JSONResponse(
+                        data, status_code=response.status_code, media_type=response.media_type
+                    )
         elif route.path == "/v1/message:stream" or (
             rpc
             and isinstance(body, dict)

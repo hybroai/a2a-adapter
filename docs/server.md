@@ -89,10 +89,8 @@ cloud-metadata addresses are rejected unless you also pass
 `allow_private_push_urls=True` (`--allow-private-push-urls`). A request
 that carries a rejected URL fails:
 
-- JSON-RPC `-32602` on the A2A 1.0 methods
+- JSON-RPC `-32602`, on the A2A 1.0 methods and the v0.3 names
 - HTTP 400 on REST
-- `-32603` with the same "Rejected push notification URL" message on the
-  v0.3 method names (a2a-sdk 1.0 reports all v0.3 handler errors that way)
 
 Push targets are checked again when the connection opens, and the
 connection goes to the checked address. Pushes do not use `HTTP(S)_PROXY`

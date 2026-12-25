@@ -609,9 +609,9 @@ async def test_stream_stops_reading_after_input_required():
 async def test_cancel_with_no_run_sends_canceled_before_adapter_cancel():
     """A task idle in input-required has no execute() in flight.
 
-    The SDK cancels its idle producer just before calling cancel(); the
-    producer then closes the queue at its next step, so the canceled state
-    must be enqueued before anything else awaits.
+    The SDK interrupts its idle producer when cancel() returns. The canceled
+    state must be out by then without a pause before it, or that producer can
+    be interrupted while it closes its queues and never ends.
     """
     order = []
 

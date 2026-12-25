@@ -1,6 +1,6 @@
 # a2a-adapter API Reference
 
-**API line**: 0.2 | **A2A SDK**: `a2a-sdk` 1.x | **Python**: >=3.11 | **License**: Apache-2.0
+**API line**: 0.2 | **A2A SDK**: `a2a-sdk` 1.4 or newer 1.x | **Python**: >=3.11 | **License**: Apache-2.0
 
 For installation and quickstart, see SKILL.md.
 
@@ -417,7 +417,7 @@ app = to_a2a(
 
 The default task store keeps the 1000 newest finished tasks, and `tasks/get` for an older one returns task not found. To keep everything, pass `task_store=InMemoryTaskStore()` or a database store, to `to_a2a` or `serve_agent`; the CLI has no such option.
 
-The app serves JSON-RPC at `/` (A2A 1.0 methods plus the v0.3 names for older clients), REST routes, and the AgentCard at `/.well-known/agent-card.json` (also the legacy `/.well-known/agent.json`). On the generated AgentCard, `streaming` is auto-detected and `push_notifications` is off unless you pass `push_notifications=True`. With push on, URLs on localhost and private or non-public addresses are rejected unless `allow_private_push_urls=True` (JSON-RPC `-32602` on A2A 1.0 methods, HTTP 400 on REST, `-32603` on the v0.3 method names under a2a-sdk 1.0).
+The app serves JSON-RPC at `/` (A2A 1.0 methods plus the v0.3 names for older clients), REST routes, and the AgentCard at `/.well-known/agent-card.json` (also the legacy `/.well-known/agent.json`). On the generated AgentCard, `streaming` is auto-detected and `push_notifications` is off unless you pass `push_notifications=True`. With push on, URLs on localhost and private or non-public addresses are rejected unless `allow_private_push_urls=True` (JSON-RPC `-32602`, HTTP 400 on REST).
 
 ### `build_agent_card()` -- generate AgentCard
 
@@ -446,6 +446,8 @@ Default url is `http://localhost:9000/`. Override with `url="http://prod:8080/"`
 | `supports_streaming` | No | `() -> bool` | Auto-detects from stream() override |
 
 All methods receiving `**kwargs` get `context=RequestContext` from the bridge layer. The bridge calls `cancel(context=ctx)` without `context_id`, so identify the task to stop with `kwargs["context"].task_id` (or `.context_id`).
+
+`cancel()` runs while `invoke()`/`stream()` is still going; when it returns, the run is interrupted with `CancelledError`. A `cancel()` that waits for its run to end must stop the run first, and one that stops the run itself should wait for its cleanup before it returns. It is not called for a task that an earlier server process left unfinished.
 
 **Behavioral notes:**
 - `invoke()` is the ONLY required method; all others are optional
@@ -683,7 +685,7 @@ The `AdapterAgentExecutor` bridge handles:
 - Converting text/multimodal responses to A2A events via `TaskUpdater`
 - Filtering non-text parts by the client's `acceptedOutputModes` (text always passes; a response left with nothing fails)
 - Error handling (exception -> Task with state=failed; the client gets a generic message with the task id and the exception goes to the server log, unless it is a `UserFacingError` or `expose_error_details=True`)
-- Cancellation (`adapter.cancel()` -> Task with state=canceled; if `adapter.cancel()` raises -> Task with state=failed, a "Cancel failed" message, and the cancel request returns that failed task; both hold when `adapter.cancel()` awaits)
+- Cancellation (`adapter.cancel()` -> Task with state=canceled; if `adapter.cancel()` raises, the run is interrupted: state=canceled if it stops within 10 seconds, else state=failed with a "Cancel failed" message; the cancel request returns that task)
 
 Users never interact with the bridge layer directly.
 
@@ -721,9 +723,10 @@ HTTP POST / (JSON-RPC) -> DefaultRequestHandler
 ```
 HTTP POST / (JSON-RPC) -> DefaultRequestHandler
   -> executor.cancel(ctx, queue)
-    -> adapter.cancel(context=ctx)   (the interrupted execute() waits for this)
+    -> adapter.cancel(context=ctx)   (an execute() that ends meanwhile waits for this)
     -> TaskUpdater.cancel()
-       (if adapter.cancel() raises: TaskUpdater.failed(), then the error propagates)
+       (if adapter.cancel() raises: interrupt execute(); TaskUpdater.failed() if it does not stop)
+  -> execute() is interrupted if it is still running
 ```
 
 ## Decision Guide

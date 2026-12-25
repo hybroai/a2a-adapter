@@ -78,20 +78,21 @@ A2A Client → HTTP POST /
 ```
 A2A Client → HTTP POST / (tasks/cancel)
   → DefaultRequestHandler.on_cancel_task()
-    → cancels the running execute() (CancelledError)
-      → execute() waits for the cancel below before it returns,
-        so the event queue stays open for the terminal state; until
-        then it sends no terminal state or late artifact of its own
-        (an open streaming artifact is left open)
-    → AdapterAgentExecutor.cancel()
+    → AdapterAgentExecutor.cancel()    (execute() is still running)
       → adapter.cancel()          (may await; CLI adapters kill the CLI's
                                    process group on POSIX)
+        an execute() that ends meanwhile waits for this cancel before it
+        returns, so the event queue stays open for the terminal state;
+        until then it sends no terminal state or late artifact of its own
+        (an open streaming artifact is left open)
       → TaskUpdater.cancel()
-        if adapter.cancel() raised: wait (≤ _CANCEL_SETTLE_TIMEOUT, 10 s)
-        for the interrupted run to unwind; canceled if it stopped, else
-        one failed state ("Cancel failed …"), which the RPC returns as
-        the task, not an error. The wait holds the SDK's per-task lock,
-        so a resubscribe or second cancel of that task waits too
+        if adapter.cancel() raised: interrupt execute() and wait
+        (≤ _CANCEL_SETTLE_TIMEOUT, 10 s) for the run to unwind; canceled
+        if it stopped, else one failed state ("Cancel failed …"), which
+        the RPC returns as the task, not an error. The SDK's per-task lock
+        is held until here, so a resubscribe or second cancel of that task
+        waits too
+    → interrupts execute() if it is still running (CancelledError)
 ```
 
 ## Core Components
@@ -416,7 +417,7 @@ Bridge between `BaseA2AAdapter` and A2A SDK's `AgentExecutor`:
 - Honours the client's `SendMessageConfiguration.accepted_output_modes` (both wire versions). With no list, or only blank entries, nothing is filtered. Otherwise `url`, `raw` and `data` parts are kept only if an entry is `*/*`, their exact media type, or their major type's `type/*`; text (a `str` or a text part) always passes. Entries are lowercased with MIME parameters dropped; a bare token means `token/*` (`text` → `text/*`, so a raw `text/html` or `text/csv` file part passes `["text"]`) and `*` means `*/*`; parameters such as `q=0` are ignored; a comma-joined entry matches nothing. A part's type is its `media_type` without parameters; an untyped data part counts as `application/json`, and an untyped `url`/`raw` part matches only `*/*`. On `invoke()` the filter runs after empty parts are dropped; if it removes every part, the run fails with the `UserFacingError` "The agent's response has no parts in the accepted output modes." (the adapter has already run). On `stream()` a rejected chunk is skipped like an empty chunk, so it is never sent; if every non-empty chunk was rejected (and the stream did not pause), the run fails the same way before any artifact event. An `InputRequired` message is filtered too, falling back to `[Input required]`. Dropped parts are logged as counts by media type, never URLs, filenames or bytes. Requests are never rejected up front against the Agent Card
 - An `InputRequired` result from `invoke()`, or as the last item of `stream()`, ends the run with `TaskUpdater.requires_input()` (its message as the status message) instead of `complete()`; streamed output stays in the closed artifact. The task stays open, and the client's reply to it runs the adapter again
 - Handles errors → `TaskUpdater.failed()`. Exception text never goes to the client by default, because it can hold URLs, paths, tokens or tool output. The client gets `Agent execution failed (task <id>). Details are in the server log.` (`Cancel failed …` on the cancel path). The task id is the correlation id: a failed task is terminal and ids are server-generated. The server log keeps the message and traceback; the CLI's failed row shows the full task id and the error at every verbosity, but its traceback needs `--debug`. `UserFacingError` messages, and all messages with `expose_error_details=True`, are sent as `<prefix>: <text>`. An adapter's own deadline (`AgentTimeoutError`) is user-facing too: a client can act on it and the text holds only a number of seconds. Other timeouts, such as n8n's or httpx's, hold URLs and stay generic
-- Handles cancellation → `adapter.cancel()` + `TaskUpdater.cancel()`; if `adapter.cancel()` raises, the executor waits, bounded, for the interrupted run to unwind: if it stopped, the task is canceled (the adapter error is logged); if not, the executor sends a single failed state with a "Cancel failed …" message and does not re-raise, so `tasks/cancel` returns that failed task rather than a JSON-RPC error. "Stopped" means the adapter's `invoke()` returned or raised, or its `stream()` generator was closed (generators nested inside it are left to the event loop); an adapter that starts remote work must stop it in `cancel()` or on `CancelledError`. The interrupted `execute()` waits for the cancel to finish, so this holds when `adapter.cancel()` awaits. While a cancel is in progress, `execute()` sends no terminal state and no late artifact (an error, or a result the adapter returns after `CancelledError`, is dropped); if `execute()` already sent its terminal state, the cancel sends none. Each run sends at most one terminal state. A task waiting for input (no `execute()` in flight, state input-required or auth-required) is canceled at once, before `adapter.cancel()` runs: the SDK closes the queue as soon as its idle producer is cancelled, and with nothing running the task is canceled whatever `adapter.cancel()` does (its errors are only logged)
+- Handles cancellation → `adapter.cancel()` + `TaskUpdater.cancel()`; the run is still going while `adapter.cancel()` works, and the SDK interrupts it when the executor's `cancel()` returns. If `adapter.cancel()` raises, the executor interrupts the run itself and waits, bounded, for it to unwind: if it stopped, the task is canceled (the adapter error is logged); if not, the executor sends a single failed state with a "Cancel failed …" message and does not re-raise, so `tasks/cancel` returns that failed task rather than a JSON-RPC error. "Stopped" means the adapter's `invoke()` returned or raised, or its `stream()` generator was closed (generators nested inside it are left to the event loop); an adapter that starts remote work must stop it in `cancel()` or on `CancelledError`. An `execute()` that ends meanwhile waits for the cancel to finish, so this holds when `adapter.cancel()` awaits. While a cancel is in progress, `execute()` sends no terminal state and no late artifact (an error, or a result the adapter returns after `CancelledError`, is dropped); if `execute()` already sent its terminal state, the cancel sends none. Each run sends at most one terminal state. A task waiting for input (no `execute()` in flight, state input-required or auth-required) is canceled at once, before `adapter.cancel()` runs: the canceled state makes the SDK's idle producer close its queues, and if the SDK interrupts it in the middle of that, the task stays in memory. With nothing running the task is canceled whatever `adapter.cancel()` does (its errors are only logged)
 
 ### Server Layer (`server.py`)
 
@@ -461,8 +462,8 @@ rejects URLs that are not http(s), point at `localhost`, or resolve to any
 non-public address (loopback, private, link-local/metadata, CGNAT,
 IPv4-embedding IPv6 forms such as mapped and NAT64, site-local, multicast)
 unless `allow_private_push_urls=True`. The client gets one generic
-"Rejected push notification URL" error (`-32602` on A2A 1.0 JSON-RPC, 400 on
-REST, `-32603` on the v0.3 names, which a2a-sdk 1.0 maps that way); the reason
+"Rejected push notification URL" error (`-32602` on JSON-RPC, 400 on
+REST); the reason
 and any resolved address go only to the server log. Against DNS rebinding, the
 push client's network backend resolves each new connection's host once,
 rejects it if any address is non-public, and connects to the checked IP while

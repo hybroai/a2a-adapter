@@ -3,12 +3,14 @@
 import asyncio
 import signal
 
+import httpx
 import pytest
 
-from a2a_adapter import OmpAdapter
+from a2a_adapter import OmpAdapter, to_a2a
 from a2a_adapter.base_adapter import _STOPPED_NOTE
 from a2a_adapter.integrations._rpc_pool import digest_name
 from a2a_adapter.integrations.omp import _REMOVED_NOTE, OmpProcessLostError
+from tests.e2e.harness import call, message
 from tests.omp_fake import FakeOmp
 from tests.process_helpers import is_alive
 
@@ -325,3 +327,36 @@ async def test_a_new_session_is_not_searched(tmp_path):
     fake, sent = await prompts(tmp_path, new, "next")
     assert sent == ["next"]
     assert not any(fake.received(kind) for kind in new["replies"])
+
+
+@pytest.mark.parametrize("settles", [True, False], ids=["settles", "ignores the abort"])
+async def test_tasks_cancel_of_a_running_request_takes_it_out(tmp_path, settles):
+    """The SDK interrupts the turn only after cancel(), when omp is already gone."""
+    fake = FakeOmp(tmp_path)
+    fake.scenario = {"prompts": {"job": [{"reply": {}}, {"delta": "a"}, {"until_abort": True}]}}
+    if not settles:
+        fake.scenario["on_abort"] = []
+    adapter = OmpAdapter(
+        str(tmp_path),
+        omp_command=fake.command,
+        session_dir=str(tmp_path / "s"),
+        env_vars=fake.env,
+        cancel_grace_timeout=5 if settles else 0.2,
+    )
+    transport = httpx.ASGITransport(app=to_a2a(adapter))
+    async with adapter, httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        params = message("job", context_id="ctx")
+        params["configuration"] = {"returnImmediately": True}
+        task_id = (await call(client, "SendMessage", params))["task"]["id"]
+        await fake.wait_sent("message_update")
+        canceled = await call(client, "CancelTask", {"id": task_id})
+        assert canceled["status"]["state"] == "TASK_STATE_CANCELED"
+        assert not is_alive(fake.pid)
+
+        fake.scenario = scenario([said("a", "job", "aborted")], "a")
+        adapter.env_vars = fake.env
+        for text in ("next", "later"):
+            await call(client, "SendMessage", message(text, context_id="ctx"))
+    assert len(fake.received("abort")) == 1
+    assert [f["entryId"] for f in fake.received("navigate_tree")] == ["job"]
+    assert texts(fake) == ["job", _REMOVED_NOTE + "next", "later"]

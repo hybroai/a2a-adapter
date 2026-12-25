@@ -35,8 +35,8 @@ from .exceptions import CancelledByAdapterError, UserFacingError
 
 logger = logging.getLogger(__name__)
 
-# How long a cancel whose adapter.cancel() raised waits for the interrupted
-# run to unwind before it gives up and reports the task failed. Also bounds
+# How long a cancel whose adapter.cancel() raised waits for the run it
+# interrupted to unwind before it gives up and reports the task failed. Also bounds
 # the wait for a terminal-state enqueue that a cancellation interrupted.
 # Longer than base_adapter._POST_KILL_WAIT, so a killed CLI can be reaped.
 _CANCEL_SETTLE_TIMEOUT = 10.0
@@ -132,6 +132,7 @@ class _Run:
     """State of one execute() call, shared with a concurrent cancel()."""
 
     finished: asyncio.Event  # set when _execute() has unwound
+    task: asyncio.Task | None = None  # the asyncio task that runs execute()
     terminal: bool = False  # a terminal state was (or is being) enqueued
 
 
@@ -185,8 +186,8 @@ class AdapterAgentExecutor(AgentExecutor):
         self._adapter = adapter
         self._observer = observer
         self._expose_error_details = expose_error_details
-        # tasks/cancel calls in progress, by task id. The SDK cancels the
-        # running execute() before it calls cancel(), and closes the event
+        # tasks/cancel calls in progress, by task id. The run can end while
+        # adapter.cancel() is still at work, and the SDK closes the event
         # queue once execute() returns, so execute() waits for these: the
         # terminal state that cancel() sends would otherwise be dropped.
         self._cancelling: dict[str, asyncio.Future[None]] = {}
@@ -217,7 +218,7 @@ class AdapterAgentExecutor(AgentExecutor):
             context: Request context with user input, task_id, context_id.
             event_queue: Queue for publishing A2A lifecycle events.
         """
-        run = _Run(asyncio.Event())
+        run = _Run(asyncio.Event(), asyncio.current_task())
         self._runs[context.task_id] = run
         self._recent_task_ids.append(context.task_id)
         try:
@@ -649,8 +650,9 @@ class AdapterAgentExecutor(AgentExecutor):
 
         Called by DefaultRequestHandler when a tasks/cancel request arrives.
         Delegates to the adapter's cancel() method, then emits canceled state.
-        If adapter.cancel() raises, this waits (up to
-        ``_CANCEL_SETTLE_TIMEOUT``) for the interrupted run to unwind. If it
+        The run is still going then: the SDK interrupts it when this returns.
+        If adapter.cancel() raises, this interrupts the run itself and waits
+        (up to ``_CANCEL_SETTLE_TIMEOUT``) for it to unwind. If it
         stopped (invoke() returned or raised, or the stream() generator was
         closed), the task is canceled and the error is only logged.
         Otherwise the work may still be running, so the task is not
@@ -659,8 +661,8 @@ class AdapterAgentExecutor(AgentExecutor):
         returns that failed task instead of a JSON-RPC error. The decision
         and its enqueue finish even if this call is cancelled.
 
-        The interrupted execute() waits until this returns, so the event
-        queue is still open for the terminal state even when
+        An execute() that ends meanwhile waits until this returns, so the
+        event queue is still open for the terminal state even when
         adapter.cancel() awaits. While a cancel is in progress, execute()
         sends no terminal state and no late artifact of its own. If the
         in-flight execute() had already sent one, this sends nothing; a
@@ -714,9 +716,10 @@ class AdapterAgentExecutor(AgentExecutor):
     async def _cancel_idle(self, context: RequestContext, event_queue: EventQueue) -> None:
         """Cancel a task that waits for the client, with no execute() in flight.
 
-        The SDK cancels the task's idle producer just before calling
-        cancel(), and the producer closes ``event_queue`` as soon as it next
-        runs, so the canceled state is enqueued before anything here awaits
+        The canceled state makes the task's idle producer in the SDK close its
+        queues, and the SDK interrupts that producer when this returns. One
+        interrupted in the middle of closing never ends, and its task stays in
+        memory. So the state is enqueued before anything here awaits
         (TaskUpdater only suspends to put the event). adapter.cancel() then
         runs for cleanup; with nothing of ours running, the task is canceled
         whatever it does, so its errors are only logged.
@@ -846,13 +849,16 @@ class AdapterAgentExecutor(AgentExecutor):
 
     @staticmethod
     async def _run_stopped(run: _Run | None) -> bool:
-        """Wait, bounded, for the interrupted run to unwind; True if it did.
+        """Interrupt the run and wait, bounded, for it to unwind; True if it did.
+
+        The SDK interrupts it only when cancel() returns.
 
         No run means no execute() is in flight, so nothing of ours runs.
         """
         if run is None:
             return True
         if not run.finished.is_set():
+            run.task.cancel()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(run.finished.wait(), _CANCEL_SETTLE_TIMEOUT)
         return run.finished.is_set()
