@@ -124,6 +124,29 @@ message. So in a stream:
 
 Other adapters send all their text as the result.
 
+## Task history
+
+A task's `history` holds, in this order:
+
+1. The user's message.
+2. The agent's progress messages.
+3. If the agent asked a question: the question, the user's reply, and the
+   progress messages after it.
+
+The last answer, or the open question, is in `status.message` and not in
+`history`. A client that sets `historyLength` gets only that many of the newest
+messages, which can be progress messages. `0` leaves `history` out, but not for
+a v0.3 client: there `0` means no limit.
+
+Files in the first message are kept without their content or link, only with
+their name and type. Files in a later message to the same task are kept as they
+were sent. Use a new `messageId` for each message: one that repeats an earlier
+id in the task is left out of `history`.
+
+The server keeps the messages as long as the task: in memory, or in your own
+`task_store`. Everyone who can read a task, for example with `ListTasks`, can
+read them. The first push of a task carries the user's message to the receiver.
+
 ## Push notifications
 
 Push notifications are off by default. Turn them on with

@@ -8,9 +8,10 @@ import httpx
 import pytest
 from a2a.compat.v0_3.jsonrpc_adapter import JSONRPC03Adapter
 
-from a2a_adapter import BaseA2AAdapter, InputRequired, to_a2a
+from a2a_adapter import BaseA2AAdapter, InputRequired, server, to_a2a
+from a2a_adapter.base_adapter import AgentMessages
 from tests.e2e.contracts import raw_part
-from tests.e2e.harness import V1, call, message, rpc
+from tests.e2e.harness import V1, call, message, rpc, send, status_text, stream
 
 
 class Agent(BaseA2AAdapter):
@@ -241,3 +242,95 @@ async def test_v03_file_is_refused(serve, method):
     assert error["message"] == "Attachment input is not enabled (part 2)."
     assert "SECRET" not in response.text
     assert agent.ran == []
+
+
+# ──── Task history ────
+
+
+class Talks(BaseA2AAdapter):
+    """Says one thing before its answer; the answer to "ask" is a question."""
+
+    def __init__(self) -> None:
+        self.contents: list = []
+
+    async def invoke(self, user_input, context_id=None, **kwargs):
+        raise NotImplementedError
+
+    async def stream(self, user_input, context_id=None, **kwargs):
+        self.contents = [part.raw or part.url for part in kwargs["context"].message.parts]
+        yield f"working on {user_input}"
+        if user_input == "ask":
+            yield AgentMessages("", "still on it")
+            yield InputRequired("which one?")
+        else:
+            yield AgentMessages("", "answer")
+
+
+def _said(task: dict) -> list[str]:
+    return ["".join(part["text"] for part in said["parts"]) for said in task.get("history", [])]
+
+
+HI = ["hi", "working on hi"]
+
+
+async def test_history_is_returned(serve, monkeypatch):
+    pushed: list[dict] = []
+
+    def receive(request):
+        pushed.append(json.loads(request.content))
+        return httpx.Response(200)
+
+    def push_client(**_):
+        return httpx.AsyncClient(transport=httpx.MockTransport(receive))
+
+    monkeypatch.setattr(server, "_make_push_client", push_client)
+    client = serve(Talks(), push_notifications=True, allow_private_push_urls=True)
+
+    push = {"configuration": {"taskPushNotificationConfig": {"url": "http://receiver/"}}}
+    sent = (await call(client, "SendMessage", message("hi") | push))["task"]
+    assert _said(sent) == HI
+    assert sent["history"][0]["role"] == "ROLE_USER"
+    assert _said(pushed[0]["task"]) == ["hi"]
+
+    assert _said(await call(client, "GetTask", {"id": sent["id"]})) == HI
+    assert _said((await call(client, "ListTasks", {}))["tasks"][0]) == HI
+    assert _said((await client.get(f"/tasks/{sent['id']}", headers=V1)).json()) == HI
+    old = await client.post("/", json=rpc("tasks/get", {"id": sent["id"]}))
+    assert _said(old.json()["result"]) == HI
+
+    events: list = []
+    await stream(client, "hi", events)
+    assert _said(events[0][1]["task"]) == ["hi"]
+
+
+@pytest.mark.parametrize(("length", "kept"), [(0, []), (1, HI[1:]), (2, HI), (9, HI)])
+async def test_history_length(serve, length, kept):
+    client = serve(Talks())
+    limit = {"historyLength": length}
+    sent = await call(client, "SendMessage", message("hi") | {"configuration": limit})
+    got = await call(client, "GetTask", {"id": sent["task"]["id"]} | limit)
+    listed = await call(client, "ListTasks", limit)
+    for task in (sent["task"], got, listed["tasks"][0]):
+        assert _said(task) == kept
+        assert ("history" in task) == bool(kept)
+
+
+async def test_history_after_a_question(serve):
+    client = serve(Talks())
+    asked = await send(client, "ask")
+    before = ["ask", "working on ask"]
+    assert _said(asked) == before
+    assert status_text(asked["status"]) == "which one?"
+    done = await send(client, "that one", task_id=asked["id"])
+    assert _said(done) == [*before, "which one?", "that one", "working on that one"]
+
+
+@pytest.mark.parametrize("kind", ["raw", "url"])
+async def test_file_content_is_not_kept(serve, kind):
+    agent = Talks()
+    client = serve(agent)
+    content = {"raw": "U0VDUkVU", "url": "https://files.example/a?sig=SECRET"}[kind]
+    names = {"filename": "a.pdf", "mediaType": "application/pdf"}
+    sent = await send(client, [{"text": "read"}, {kind: content, **names}])
+    assert sent["history"][0]["parts"] == [{"text": "read"}, {kind: "", **names}]
+    assert agent.contents[1] == (b"SECRET" if kind == "raw" else content)

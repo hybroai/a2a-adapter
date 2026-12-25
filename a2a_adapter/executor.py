@@ -27,7 +27,7 @@ from typing import Protocol
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
-from a2a.types import Part, Task, TaskState, TaskStatus
+from a2a.types import Message, Part, Task, TaskState, TaskStatus
 
 from ._image_input import NO_ATTACHMENTS, has_attachments
 from .base_adapter import AgentMessages, BaseA2AAdapter, InputRequired
@@ -125,6 +125,24 @@ def _log_dropped(task_id: str, dropped: Counter[str]) -> None:
             task_id,
             dict(sorted(dropped.items())),
         )
+
+
+def _first_history(message: Message | None) -> list[Message]:
+    """The user's message as a new task keeps it: files without content or link.
+
+    A link can hold a signature, and a ``data:`` URL the file itself. The empty
+    part keeps the file's name and type.
+    """
+    if not isinstance(message, Message):
+        return []
+    kept = Message()
+    kept.CopyFrom(message)
+    for part in kept.parts:
+        if part.HasField("raw"):
+            part.raw = b""
+        elif part.HasField("url"):
+            part.url = ""
+    return [kept]
 
 
 @dataclass
@@ -334,6 +352,8 @@ class AdapterAgentExecutor(AgentExecutor):
                         id=context.task_id,
                         context_id=context.context_id,
                         status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+                        # The SDK adds every later message, but not this one.
+                        history=_first_history(context.message),
                     )
                 )
             self._notify("task_submitted", context.task_id, context.context_id, user_input)

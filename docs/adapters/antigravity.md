@@ -115,8 +115,8 @@ Before you turn this on:
 - If agy skips a file for this or another reason, the task still
   completes. The prompt asks the agent to say when it cannot read a
   file, but the adapter does not detect it.
-- agy's saved conversation and the server's task history can keep the
-  content after the files are deleted.
+- agy's saved conversation can keep the content after the files are deleted.
+  The server's [task history](../server.md#task-history) does not.
 - The SDK parses the whole request before these limits apply. Set a
   request size limit at your proxy.
 - An Agent Card you supply yourself is not checked against the enabled

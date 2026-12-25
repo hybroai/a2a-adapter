@@ -422,6 +422,8 @@ The app serves JSON-RPC at `/` (A2A 1.0 methods plus the v0.3 names for older cl
 
 A message whose `taskId` names a task that is still running is refused with JSON-RPC `-32004` (HTTP 400 on REST). Wait for the task to end, or send only the `contextId` to start a new task in the same conversation. A reply to an `input-required` task runs; of two replies at once, one is refused.
 
+A task's `history` holds the user's message, the agent's progress messages, and after a question also the question and the reply; the last answer is only in `status.message`. Files of the first message are kept without content or link. `historyLength: N` returns the newest N, `0` none (for a v0.3 client `0` means no limit). Everyone who can read the task can read its history.
+
 ### `build_agent_card()` -- generate AgentCard
 
 ```python

@@ -89,8 +89,9 @@ discard stderr for the lifetime of an image-enabled process, so a later
 plain turn cannot reuse it.
 
 Set HTTP request size and concurrency limits at your proxy: the SDK
-parses the body before image validation. Native agent sessions and the
-server's task history may retain inputs.
+parses the body before image validation. Native agent sessions may retain
+inputs. The server's [task history](server.md#task-history) keeps the text, not
+the images.
 
 ## Codex image files
 
