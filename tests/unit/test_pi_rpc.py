@@ -13,7 +13,7 @@ from a2a_adapter.integrations.pi import (
     PiRpcError,
     PiRpcProcess,
 )
-from tests.omp_fake import MESSAGES, START, frames
+from tests.omp_fake import MESSAGES, START, frames, new_messages
 
 
 class QueueReader:
@@ -1057,8 +1057,10 @@ async def test_a_blank_line_separates_the_agents_messages(tmp_path, events, piec
     rpc = _rpc(tmp_path)
     with patch("a2a_adapter.integrations.pi.create_subprocess_exec", return_value=process):
         await rpc.start()
-        assert await _collect(rpc.prompt("go")) == pieces
+        said = await _collect(rpc.prompt("go"))
         await rpc.close()
+    assert said == pieces
+    assert new_messages(said) == [p for p in pieces if p.startswith("\n\n")]
 
 
 def test_an_image_turn_keeps_who_began_a_message():

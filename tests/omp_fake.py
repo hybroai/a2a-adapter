@@ -110,6 +110,11 @@ def frames(events: list[Any]) -> list[dict[str, Any]]:
     ]
 
 
+def new_messages(pieces: list[str]) -> list[str]:
+    """The pieces marked as the start of a message after the first."""
+    return [piece for piece in pieces if hasattr(piece, "messages")]
+
+
 # What the agent does, and the pieces of text the adapter yields.
 MESSAGES = {
     "one-message": ([START, "o", "ne"], ["o", "ne"]),

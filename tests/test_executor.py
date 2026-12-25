@@ -29,7 +29,7 @@ from a2a.types import (
 from google.protobuf.json_format import MessageToJson
 
 from a2a_adapter import executor as executor_module
-from a2a_adapter.base_adapter import BaseA2AAdapter, InputRequired
+from a2a_adapter.base_adapter import AgentMessages, BaseA2AAdapter, InputRequired
 from a2a_adapter.exceptions import AgentTimeoutError, UserFacingError
 from a2a_adapter.executor import AdapterAgentExecutor
 from a2a_adapter.integrations._framework import run_with_timeout
@@ -356,6 +356,28 @@ class TestExecuteStreaming:
             ("status", state),
         ]
 
+    @pytest.mark.parametrize("error", [None, RuntimeError("boom"), AgentTimeoutError("too slow")])
+    async def test_only_the_last_message_is_the_result(self, ctx, event_queue, error):
+        chunks = ["I'll check ", "the files.", AgentMessages("", '{"ok":'), " true}"]
+        adapter = FailingStreamAdapter(chunks, error) if error else StreamingStubAdapter(chunks)
+
+        await AdapterAgentExecutor(adapter).execute(ctx, event_queue)
+
+        events = await _collect_events(event_queue)
+        *sent, last = [_describe(e) for e in events[-8:]]
+        assert sent == [
+            ("status", WORKING, None),
+            ("artifact", "I'll check ", False, False),
+            ("artifact", "the files.", True, False),
+            ("status", WORKING, "I'll check the files."),
+            ("artifact", '{"ok":', False, False),
+            ("artifact", " true}", True, False),
+            ("artifact", "", True, True),
+        ]
+        assert last[1] == FAILED if error else last == ("status", COMPLETED, '{"ok": true}')
+        artifacts = [e for e in events if isinstance(e, TaskArtifactUpdateEvent)]
+        assert len({e.artifact.artifact_id for e in artifacts}) == 1
+
     async def test_streaming_failure_no_chunks_still_fails(self, ctx, event_queue):
         """When stream() raises immediately (no chunks emitted),
         the task should enter failed state without artifact cleanup."""
@@ -375,6 +397,77 @@ class TestExecuteStreaming:
             if hasattr(e, "status") and hasattr(getattr(e, "status", None), "state")
         ]
         assert TaskState.TASK_STATE_FAILED in states
+
+
+# ── the agent's messages ──────────────────────────────────────
+
+
+class TestAgentMessages:
+    async def _outcome(self, response, ctx, event_queue):
+        """(progress messages, the text left in the artifact, final text) of one run."""
+        stub = StreamingStubAdapter if isinstance(response, list) else StubAdapter
+        await AdapterAgentExecutor(stub(response)).execute(ctx, event_queue)
+        progress, artifact = [], ""
+        for event in await _collect_events(event_queue):
+            kind, value, *rest = _describe(event)
+            if kind == "artifact":
+                artifact = artifact + value if rest[0] else value
+            elif kind == "status" and value == WORKING and rest[0] is not None:
+                progress.append(rest[0])
+        return progress, artifact, rest[0]
+
+    async def test_invoke_with_several_messages(self, request_context, event_queue):
+        response = AgentMessages("one", "two", '{"ok": true}')
+        outcome = await self._outcome(response, request_context, event_queue)
+        assert outcome == (["one", "two"], '{"ok": true}', '{"ok": true}')
+
+    @pytest.mark.parametrize(
+        ("response", "result"),
+        [
+            (["\n", AgentMessages("", "a")], "a"),
+            (["a", AgentMessages("", " \n")], "a"),
+            (AgentMessages("\n", "a"), "a"),
+            (AgentMessages("a", " \n"), "a"),
+            # As without messages:
+            ([" "], " "),
+            (AgentMessages(" "), " "),
+            (["a"], "a"),
+            (AgentMessages("a"), "a"),
+            (["a", "\n\nb"], "a\n\nb"),
+        ],
+    )
+    async def test_a_blank_message_is_neither_progress_nor_the_result(
+        self, request_context, event_queue, response, result
+    ):
+        outcome = await self._outcome(response, request_context, event_queue)
+        assert outcome == ([], result, result)
+
+    @pytest.mark.parametrize("streaming", [True, False])
+    async def test_no_new_text_after_a_cancel_during_the_progress_message(
+        self, request_context, streaming
+    ):
+        if streaming:
+            pieces = ["one", AgentMessages("", "two"), AgentMessages("", "three")]
+            adapter = StreamingStubAdapter(pieces)
+        else:
+            adapter = StubAdapter(AgentMessages("one", "two", "three"))
+        executor = AdapterAgentExecutor(adapter)
+        queue = _BlockingQueue(lambda e: _is_status(WORKING)(e) and e.status.HasField("message"))
+        run = asyncio.create_task(executor.execute(request_context, queue))
+        await asyncio.wait_for(queue.blocked.wait(), 5)
+
+        # The run is still going when cancel() works, as with the SDK.
+        await asyncio.wait_for(executor.cancel(request_context, queue), 5)
+        queue.gate.set()
+        await asyncio.wait_for(run, 5)
+
+        events = [_describe(e) for e in queue.events if not isinstance(e, Task)]
+        # The message on its way when the cancel came lands in this queue; nothing else does.
+        assert sorted(events[1:], key=str) == sorted(
+            [("artifact", "one", False, False)] * streaming
+            + [("status", WORKING, "one"), ("status", CANCELED, None)],
+            key=str,
+        )
 
 
 # ── cancel ────────────────────────────────────────────────────
@@ -849,6 +942,7 @@ class TestCancelThroughHandler:
 
             async def stream(self, user_input, context_id=None, **kwargs):
                 yield "a"
+                yield AgentMessages("", "b")
                 self.started.set()
                 await self.stop.wait()
                 if end == "raises":
@@ -859,16 +953,18 @@ class TestCancelThroughHandler:
                     self.stop.set()
                     await asyncio.sleep(0.05)
 
-        _, payloads, _, stored = await _run_and_cancel(Says(), payloads_before_cancel=3)
+        _, payloads, _, stored = await _run_and_cancel(Says(), payloads_before_cancel=5)
 
         # No closing piece, and nothing after the terminal state.
         assert [_describe(p) for p in payloads] == [
             ("task", SUBMITTED),
             ("status", WORKING, None),
             ("artifact", "a", False, False),
+            ("status", WORKING, "a"),
+            ("artifact", "b", False, False),
             ("status", CANCELED, None),
         ]
-        assert [part.text for a in stored.artifacts for part in a.parts] == ["a"]
+        assert [part.text for a in stored.artifacts for part in a.parts] == ["b"]
 
     async def test_a_result_returned_while_cancelling_is_dropped(self):
         class Swallows(BaseA2AAdapter):

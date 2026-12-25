@@ -17,6 +17,7 @@ from .harness import (
     send,
     status_text,
     stream,
+    streamed_text,
 )
 
 
@@ -99,10 +100,5 @@ async def expect_stream(client: httpx.AsyncClient, text: Prompt, expected: str, 
     await stream(client, text, events, **ids)
     status = final_status(events)
     expect(status["state"] == "TASK_STATE_COMPLETED", f"stream ended {status}")
-    reply = "".join(
-        part.get("text", "")
-        for _, event in events
-        if "artifactUpdate" in event
-        for part in event["artifactUpdate"]["artifact"]["parts"]
-    )
+    reply = streamed_text(events)
     expect(reply == expected, f"streamed {reply!r}, expected {expected!r}")

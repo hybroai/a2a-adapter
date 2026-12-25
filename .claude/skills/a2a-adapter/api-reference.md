@@ -454,7 +454,7 @@ All methods receiving `**kwargs` get `context=RequestContext` from the bridge la
 **Behavioral notes:**
 - `invoke()` is the ONLY required method; all others are optional
 - `stream()` is auto-detected: if overridden, `supports_streaming()` returns `True`
-- When the adapter supports streaming, the bridge uses `stream()` for every request, including non-streaming `SendMessage`; the reply then holds all streamed text
+- When the adapter supports streaming, the bridge uses `stream()` for every request, including non-streaming `SendMessage`; the reply then holds all streamed text (for Claude Code, DeepSeek Harness, Pi and omp only the agent's last message, see below)
 - Exceptions in `invoke()`/`stream()` are caught and converted to failed tasks automatically
 - Raise `CancelledByAdapterError` from `invoke()`/`stream()` when `cancel()` stopped the task: the bridge treats it as already canceled, not failed, and sends nothing more
 - `context_id` enables multi-turn conversations (same ID = same conversation)
@@ -686,6 +686,7 @@ The `AdapterAgentExecutor` bridge handles:
 - Routing to `stream()` when `adapter.supports_streaming()`, else `invoke()`
 - Converting text/multimodal responses to A2A events via `TaskUpdater`
 - Filtering non-text parts by the client's `acceptedOutputModes` (text always passes; a response left with nothing fails)
+- Returning only the agent's last message as the result (Claude Code, Codex, DeepSeek Harness, Pi, omp): earlier messages are sent as `working` status messages and stay in the task's `history`. Other adapters return all their text
 - Error handling (exception -> Task with state=failed; the client gets a generic message with the task id and the exception goes to the server log, unless it is a `UserFacingError` or `expose_error_details=True`)
 - Cancellation (`adapter.cancel()` -> Task with state=canceled; if `adapter.cancel()` raises, the run is interrupted: state=canceled if it stops within 10 seconds, else state=failed with a "Cancel failed" message; the cancel request returns that task)
 
@@ -700,6 +701,7 @@ HTTP POST / (JSON-RPC) -> DefaultRequestHandler
     -> TaskUpdater.start_work()
     -> adapter.invoke(user_input, context_id, context=ctx)
     -> drop non-text parts outside acceptedOutputModes (fail if none is left)
+    -> each message of the agent before its last -> TaskUpdater.start_work(message)
     -> TaskUpdater.add_artifact(result)
     -> TaskUpdater.complete()
   -> returns the Task
@@ -715,6 +717,8 @@ HTTP POST / (JSON-RPC) -> DefaultRequestHandler
     -> adapter.stream(user_input, context_id, context=ctx)
       -> a chunk outside acceptedOutputModes is skipped, never sent
       -> each chunk -> TaskUpdater.add_artifact(chunk, artifact_id=<one id>, append=<not first chunk>), at once
+      -> the agent begins its next message -> the text so far -> TaskUpdater.start_work(message);
+         the new text replaces it in the artifact (append=False, same id)
     -> one empty text piece with last_chunk=True closes the artifact
     -> TaskUpdater.complete()
   -> events SSE-streamed to the client (SendStreamingMessage) or aggregated into the Task (SendMessage)

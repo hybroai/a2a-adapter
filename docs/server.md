@@ -91,6 +91,32 @@ The client can wait for the task to end, or send the message with only the
 A reply to a task that waits for input runs as before. If two replies
 arrive together, one runs and the other is refused.
 
+## How the reply is sent
+
+The result of a task is its artifact, and the final status message repeats the
+artifact's text. For Claude Code, Codex, DeepSeek Harness, Pi and omp the result
+is only the agent's last message. What the agent says before it, such as "I'll check the
+files.", is progress. If you ask for JSON only, the artifact holds the JSON and
+nothing else, as long as the agent ends with it.
+
+- Progress is sent as a `working` status with a message, and stays in the
+  task's `history`. A push receiver gets it too.
+- An agent that gives its answer, runs one more command and ends with "Done."
+  returns "Done.". Its answer is in `history`.
+- A streamed task that fails or is canceled keeps the last message so far as its artifact.
+
+An adapter that streams (Codex and the headless DeepSeek Harness adapter do not)
+sends text when the agent writes it, before anyone knows whether it is the last
+message. So in a stream:
+
+- `append: true` adds a piece to the artifact.
+- `append` false or missing starts the artifact's text again: drop what came
+  before.
+- The last piece has `lastChunk: true` and an empty text. A canceled task has no
+  such piece.
+
+Other adapters send all their text as the result.
+
 ## Push notifications
 
 Push notifications are off by default. Turn them on with

@@ -30,7 +30,7 @@ from a2a.server.tasks import TaskUpdater
 from a2a.types import Part, Task, TaskState, TaskStatus
 
 from ._image_input import NO_ATTACHMENTS, has_attachments
-from .base_adapter import BaseA2AAdapter, InputRequired
+from .base_adapter import AgentMessages, BaseA2AAdapter, InputRequired
 from .exceptions import CancelledByAdapterError, UserFacingError
 
 logger = logging.getLogger(__name__)
@@ -412,6 +412,12 @@ class AdapterAgentExecutor(AgentExecutor):
         else:
             raise TypeError(f"Unexpected type {type(chunk).__name__}. Expected str or Part.")
 
+    @staticmethod
+    async def _send_progress(updater: TaskUpdater, text: str) -> None:
+        """Send a message that was not the agent's last; the SDK keeps it in the history."""
+        if text.strip():
+            await updater.start_work(message=updater.new_agent_message([Part(text=text)]))
+
     async def _execute_invoke(
         self,
         updater: TaskUpdater,
@@ -421,6 +427,8 @@ class AdapterAgentExecutor(AgentExecutor):
     ) -> None:
         """Non-streaming execution: invoke() -> single artifact -> complete.
 
+        Of several ``AgentMessages`` only the last is the artifact; the others
+        are sent before it as working status messages.
         Handles both text-only (str) and multimodal (list[Part]) responses.
         A result that arrives while the task is being canceled is dropped.
         """
@@ -430,6 +438,13 @@ class AdapterAgentExecutor(AgentExecutor):
         if isinstance(result, InputRequired):
             await self._send_input_required(updater, result, context, run)
             return
+
+        if isinstance(result, AgentMessages):
+            *progress, result = [m for m in result.messages if m.strip()] or [str(result)]
+            for message in progress:
+                await self._send_progress(updater, message)
+                if self._drop_late_result(context, run):
+                    return
 
         # Type detection: str (backward compatible) or list[Part] (multimodal)
         if isinstance(result, str):
@@ -493,6 +508,11 @@ class AdapterAgentExecutor(AgentExecutor):
         Handles both text chunks (str) and multimodal chunks (Part). Each is
         sent when it arrives; empty text chunks are silently dropped.
 
+        When the agent begins its next message (``AgentMessages``), the text so
+        far was progress: it is sent as a working status message, and the new
+        text replaces it in the same artifact (``append=False``). So the
+        artifact ends up with the agent's last message only.
+
         One more piece with empty text and ``last_chunk=True`` closes the
         artifact when the stream ends, also when it raises. While the task is
         being canceled nothing more is sent, so the artifact is left open:
@@ -542,6 +562,15 @@ class AdapterAgentExecutor(AgentExecutor):
                         dropped[_part_type(chunk) or "untyped"] += 1
                         continue
 
+                    if isinstance(chunk, AgentMessages):
+                        chunk = chunk.messages[-1]
+                        if not chunk.strip():
+                            continue  # must not replace a real result
+                        if chunks:
+                            await self._send_progress(updater, self._concatenate_chunks(chunks))
+                            chunks.clear()  # the next piece replaces the artifact's text
+                            if self._cancel_owns(context.task_id, run):
+                                break
                     await send(chunk)
                     chunks.append(chunk)
         except CancelledByAdapterError:

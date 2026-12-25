@@ -26,6 +26,7 @@ from .._image_input import (
 )
 from ..base_adapter import (
     AdapterMetadata,
+    AgentMessages,
     BaseA2AAdapter,
     CommandResult,
     ParseResult,
@@ -343,8 +344,7 @@ class CodexAdapter(BaseA2AAdapter):
         if not text_parts:
             raise RuntimeError("Codex returned no visible output")
 
-        response_text = "\n\n".join(text_parts)
-        return ParseResult(text=response_text, session_id=thread_id)
+        return ParseResult(text=AgentMessages(*text_parts), session_id=thread_id)
 
     def _session_id_in(self, line: str) -> str | None:
         try:

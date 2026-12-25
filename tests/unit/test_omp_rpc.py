@@ -32,7 +32,7 @@ from a2a_adapter.integrations.omp import (
     OmpTurnError,
     OmpTurnTimeoutError,
 )
-from tests.omp_fake import MESSAGES, RESTART, START, FakeOmp, frames, is_sent
+from tests.omp_fake import MESSAGES, RESTART, START, FakeOmp, frames, is_sent, new_messages
 from tests.process_helpers import is_alive, wait_dead
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="the fake omp needs POSIX")
@@ -1647,7 +1647,9 @@ async def test_a_blank_line_separates_the_agents_messages(make, events, pieces):
     said = [{"frame": frame} for frame in frames(events)]
     end = [{"result": {"status": "completed"}}, {"settled": True}]
     _, rpc = await started(make, {"prompts": {"*": [{"reply": {}}, *said, *end]}})
-    assert await collect(rpc.prompt("go")) == pieces
+    yielded = await collect(rpc.prompt("go"))
+    assert yielded == pieces
+    assert new_messages(yielded) == [p for p in pieces if p.startswith("\n\n")]
 
 
 async def test_a_blank_line_precedes_a_wake_up_runs_message(make):

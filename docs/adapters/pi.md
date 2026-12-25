@@ -4,6 +4,9 @@
 Streaming is supported. Example:
 [examples/pi_agent.py](../../examples/pi_agent.py).
 
+The result is Pi's last message; earlier ones are sent as progress. See
+[How the reply is sent](../server.md#how-the-reply-is-sent).
+
 ## CLI
 
 ```bash

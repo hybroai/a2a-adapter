@@ -54,6 +54,7 @@ from .harness import (
     send,
     status_text,
     stream,
+    streamed_text,
 )
 from .http_agents import scenario_n8n, scenario_ollama
 
@@ -83,7 +84,7 @@ async def scenario_claude(ws: Workspace) -> None:
             text = artifact_text(task)
             expect("echo=hello" in text and "turn=1" in text, f"unexpected reply: {text!r}")
 
-        async with check("claude: stream delivers chunks in order, then completes"):
+        async with check("claude: messages stream in order; the last one is the result"):
             events: list = []
             await stream(client, "mode:slow", events)
             chunks = [
@@ -92,10 +93,13 @@ async def scenario_claude(ws: Workspace) -> None:
                 if "artifactUpdate" in e
                 for p in e["artifactUpdate"]["artifact"]["parts"]
             ]
-            joined = "".join(text for _, text in chunks)
-            want = "\n\n".join(f"chunk {i}" for i in range(1, 6))
-            expect(joined == want, f"chunks {joined!r}, want {want!r}")
-            expect(len(chunks) == 6, f"{len(chunks)} artifact events, want 5 and the closing one")
+            said = [f"chunk {i}" for i in range(1, 6)]
+            texts = [text for _, text in chunks]
+            expect(texts == [*said, ""], f"artifact events {texts}, want 5 and the closing one")
+            expect(streamed_text(events) == "chunk 5", f"result {streamed_text(events)!r}")
+            updates = [e["statusUpdate"]["status"] for _, e in events if "statusUpdate" in e]
+            progress = [status_text(update) for update in updates[:-1] if "message" in update]
+            expect(progress == said[:-1], f"progress {progress}")
             spread = chunks[4][0] - chunks[0][0]
             expect(spread > 0.2, f"chunks arrived together ({spread:.2f}s): not streamed")
             status = final_status(events)

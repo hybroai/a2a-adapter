@@ -475,6 +475,7 @@ class TestParseResult:
         assert "Part 2" in result.text
         # Parts joined with double newline
         assert result.text == "Part 1\n\nPart 2"
+        assert result.text.messages == ("Part 1", "Part 2")
 
     def test_turn_failed_raises(self, adapter):
         stdout = json.dumps(_turn_failed_event("something went wrong"))

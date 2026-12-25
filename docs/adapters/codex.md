@@ -3,6 +3,9 @@
 `CodexAdapter` runs Codex as an A2A server. Streaming is not supported.
 Example: [examples/codex_agent.py](../../examples/codex_agent.py).
 
+The result is Codex's last message; earlier ones are sent as progress. See
+[How the reply is sent](../server.md#how-the-reply-is-sent).
+
 ## CLI
 
 ```bash

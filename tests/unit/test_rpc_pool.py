@@ -10,7 +10,7 @@ import pytest
 from a2a.types import Message, Part
 
 from a2a_adapter import OmpAdapter, PiAdapter, _image_input, to_a2a
-from a2a_adapter.base_adapter import _STOPPED_NOTE
+from a2a_adapter.base_adapter import _STOPPED_NOTE, AgentMessages
 from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 from a2a_adapter.integrations import omp, pi
 from a2a_adapter.integrations._rpc_pool import RpcPoolAdapter, digest_name
@@ -102,7 +102,7 @@ class FakeRpc:
         except (asyncio.CancelledError, GeneratorExit):
             await self.close()
             raise
-        yield "end"
+        yield AgentMessages("", "answer") if text == "two messages" else "end"
 
 
 class Turn:
@@ -628,6 +628,14 @@ class Served:
                 await asyncio.sleep(0.01)
         assert task["status"]["state"] == "TASK_STATE_COMPLETED"
         return artifact_text(task)
+
+
+@pytest.mark.parametrize("image", [False, True], ids=["text", "image"])
+async def test_a_client_gets_only_the_agents_last_message(world, image):
+    app = Served(world.adapter())
+    async with app.client:
+        task_id = await app.send("two messages", "A", image)
+        assert await app.finish(task_id) == "answer"
 
 
 @pytest.mark.parametrize("image", [False, True], ids=["text", "image"])

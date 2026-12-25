@@ -56,6 +56,8 @@ A2A Client → HTTP POST /
           → fail if the message has files the adapter can't read
           → adapter.invoke(user_input, context_id)
           → drop non-text parts outside acceptedOutputModes (fail if none is left)
+          → an agent's messages before its last one (AgentMessages):
+            TaskUpdater.start_work(message), kept in the task's history
           → TaskUpdater.add_artifact(text)
           → TaskUpdater.complete()
       → ResultAggregator collects events → returns Task
@@ -70,6 +72,9 @@ A2A Client → HTTP POST /
       → adapter.stream(user_input, context_id)
         → each yielded chunk outside acceptedOutputModes → skipped, never sent
         → each yielded chunk → TaskUpdater.add_artifact(), at once
+        → the agent begins its next message (AgentMessages) → the text so far
+          is sent with TaskUpdater.start_work(message), and the new text
+          replaces it in the same artifact (append=False)
       → one empty text piece with last_chunk=True closes the artifact
       → TaskUpdater.complete()
 ```
@@ -415,6 +420,7 @@ Bridge between `BaseA2AAdapter` and A2A SDK's `AgentExecutor`:
 - Fails a message with `raw` or `url` parts (the `UserFacingError` "Attachment input is not enabled.") before calling the adapter when `adapter._rejects_attachments` is set. The built-in adapters that pass the agent only text set it, `N8nAdapter` unless `multimodal_mode` is on and `AntigravityAdapter` unless `file_input` is on. Adapters with image or file input check their own attachments. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of a text-only built-in that reads them must set it to `False`
 - Calls `adapter.invoke()` or `adapter.stream()`
 - Converts results to A2A events via `TaskUpdater`
+- Makes the agent's last message the result. Adapters that know where a message begins say so with `AgentMessages` (`base_adapter.py`): `invoke()` returns all messages in one, `stream()` yields `AgentMessages("", text)` at the start of each later one. Nobody knows while it streams which message is the last, so text always goes into the artifact at once; when the next message begins, the finished one is sent as a `working` status message (the SDK moves it to `history`) and the first new piece has `append=False` with the same artifact id. A blank message is neither progress nor the result. After a cancel during the progress message no new text is sent. Claude Code, Codex, DeepSeek Harness (SDK), Pi and omp do this. As a string `AgentMessages` is the messages with a blank line between them, which is what Python callers of `invoke()` and `stream()` see
 - Honours the client's `SendMessageConfiguration.accepted_output_modes` (both wire versions). With no list, or only blank entries, nothing is filtered. Otherwise `url`, `raw` and `data` parts are kept only if an entry is `*/*`, their exact media type, or their major type's `type/*`; text (a `str` or a text part) always passes. Entries are lowercased with MIME parameters dropped; a bare token means `token/*` (`text` → `text/*`, so a raw `text/html` or `text/csv` file part passes `["text"]`) and `*` means `*/*`; parameters such as `q=0` are ignored; a comma-joined entry matches nothing. A part's type is its `media_type` without parameters; an untyped data part counts as `application/json`, and an untyped `url`/`raw` part matches only `*/*`. On `invoke()` the filter runs after empty parts are dropped; if it removes every part, the run fails with the `UserFacingError` "The agent's response has no parts in the accepted output modes." (the adapter has already run). On `stream()` a rejected chunk is skipped like an empty chunk, so it is never sent; if every non-empty chunk was rejected (and the stream did not pause), the run fails the same way before any artifact event. An `InputRequired` message is filtered too, falling back to `[Input required]`. Dropped parts are logged as counts by media type, never URLs, filenames or bytes. Requests are never rejected up front against the Agent Card
 - An `InputRequired` result from `invoke()`, or as the last item of `stream()`, ends the run with `TaskUpdater.requires_input()` (its message as the status message) instead of `complete()`; streamed output stays in the closed artifact. The task stays open, and the client's reply to it runs the adapter again
 - Handles errors → `TaskUpdater.failed()`. Exception text never goes to the client by default, because it can hold URLs, paths, tokens or tool output. The client gets `Agent execution failed (task <id>). Details are in the server log.` (`Cancel failed …` on the cancel path). The task id is the correlation id: a failed task is terminal and ids are server-generated. The server log keeps the message and traceback; the CLI's failed row shows the full task id and the error at every verbosity, but its traceback needs `--debug`. `UserFacingError` messages, and all messages with `expose_error_details=True`, are sent as `<prefix>: <text>`. An adapter's own deadline (`AgentTimeoutError`) is user-facing too: a client can act on it and the text holds only a number of seconds. Other timeouts, such as n8n's or httpx's, hold URLs and stay generic

@@ -333,6 +333,20 @@ def artifact_text(task: dict) -> str:
     return "".join(p.get("text", "") for a in task.get("artifacts", []) for p in a["parts"])
 
 
+def streamed_text(events: list) -> str:
+    """The artifact's text after a stream; the second item of each event is its content.
+
+    A piece without ``append`` replaces what came before it.
+    """
+    text = ""
+    for _, event in events:
+        update = event.get("artifactUpdate", event)
+        if "artifact" in update:
+            piece = artifact_text({"artifacts": [update["artifact"]]})
+            text = text + piece if update.get("append") else piece
+    return text
+
+
 async def call(client: httpx.AsyncClient, method: str, params: dict, **headers) -> dict:
     resp = await client.post("/", json=rpc(method, params), headers={**V1, **headers})
     expect(resp.status_code == 200, f"{method} returned HTTP {resp.status_code}: {resp.text}")

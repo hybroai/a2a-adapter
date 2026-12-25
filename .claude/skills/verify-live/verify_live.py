@@ -727,17 +727,18 @@ async def check_stream(run: Run, server: Server) -> Result:
     if error:
         return failed("stream", "an SSE stream", "JSON-RPC error", redact(json.dumps(error)))
     states = [s for s in (event_state(e) for e in events) if s]
-    chunks = [
-        part.get("text", "")
-        for e in events
-        if "artifactUpdate" in e
-        for part in e["artifactUpdate"].get("artifact", {}).get("parts", [])
-    ]
+    chunks = 0
+    text = ""
+    for update in (e["artifactUpdate"] for e in events if "artifactUpdate" in e):
+        pieces = [part.get("text", "") for part in update.get("artifact", {}).get("parts", [])]
+        chunks += len(pieces)
+        # Without append, the agent began its next message: that replaces the last one.
+        text = "".join([text if update.get("append") else "", *pieces])
     final = events[-1] if events else {}
     terminal_at = [i for i, e in enumerate(events) if event_state(e) in TERMINAL]
-    # Exactly once: output streamed twice (a duplicated final chunk) must fail.
-    in_order = re.findall(r"\d+", "".join(chunks)) == ["1", "2", "3", "4", "5"]
-    evidence = f"states={states} chunks={len(chunks)}"
+    # Exactly once: a duplicated piece of the last message must fail.
+    in_order = re.findall(r"\d+", text) == ["1", "2", "3", "4", "5"]
+    evidence = f"states={states} chunks={chunks}"
     if not terminal_at or terminal_at[0] != len(events) - 1:
         return failed(
             "stream", "exactly one terminal status, as the last event", evidence, str(terminal_at)
@@ -755,10 +756,10 @@ async def check_stream(run: Run, server: Server) -> Result:
         return failed(
             "stream",
             "1..5 once, in order, across chunks",
-            redact(repr("".join(chunks)), 120),
+            redact(repr(text), 120),
             evidence,
         )
-    return passed("stream", f"{len(chunks)} chunk(s) in order, ended {event_state(final)}")
+    return passed("stream", f"{chunks} chunk(s) in order, ended {event_state(final)}")
 
 
 async def check_cancel(run: Run, server: Server) -> Result:

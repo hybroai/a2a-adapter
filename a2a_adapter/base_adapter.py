@@ -599,6 +599,21 @@ class _WatchedStdout:
         return b"".join(chunks)
 
 
+class AgentMessages(str):
+    """An agent's messages as one text, a blank line between them.
+
+    The executor sends the last one as the result and the others as progress.
+    A stream marks the start of a new message with ``AgentMessages("", text)``.
+    """
+
+    messages: tuple[str, ...]
+
+    def __new__(cls, *messages: str) -> "AgentMessages":
+        self = super().__new__(cls, "\n\n".join(messages))
+        self.messages = messages
+        return self
+
+
 @dataclass(frozen=True, slots=True)
 class ParseResult:
     """Output of _parse_invoke_output() — response text + optional session ID.
@@ -620,13 +635,13 @@ class StreamEvent:
     text: str | None = None
     session_id: str | None = None
     error: str | None = None
-    # ``text`` starts a new message: after earlier text it is sent as a new
-    # paragraph (preceded by a blank line), not run on.
+    # ``text`` starts a new message: the text before it was progress, and only
+    # the last message is the task's result (see AgentMessages).
     new_message: bool = False
 
 
 class _MessageTexts:
-    """Puts a blank line between the messages of an agent that streams words."""
+    """Marks where the messages of an agent that streams words begin."""
 
     def __init__(self) -> None:
         self._said = False
@@ -646,7 +661,7 @@ class _MessageTexts:
         if not self._held.strip():
             return ""
         text, self._held = self._held.lstrip("\r\n"), None
-        return f"\n\n{text}"
+        return AgentMessages("", text)
 
 
 class BaseA2AAdapter(ABC):
@@ -1301,7 +1316,7 @@ class BaseA2AAdapter(ABC):
                 if event.text:
                     text = event.text
                     if event.new_message and yielded_any:
-                        text = f"\n\n{text}"
+                        text = AgentMessages("", text)
                     yielded_any = True
                     yield text
 

@@ -3,6 +3,9 @@
 `ClaudeCodeAdapter` runs Claude Code as an A2A server. Streaming is
 supported. Example: [examples/claude_code_agent.py](../../examples/claude_code_agent.py).
 
+The result is Claude Code's last message; earlier ones are sent as progress. See
+[How the reply is sent](../server.md#how-the-reply-is-sent).
+
 ## CLI
 
 ```bash

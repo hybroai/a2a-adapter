@@ -781,6 +781,7 @@ class TestStream:
         # Only assistant text is yielded; result.result is metadata-only.
         # The second message starts a new paragraph.
         assert chunks == ["chunk1", "\n\nchunk2"]
+        assert chunks[1].messages == ("", "chunk2")
         assert adapter._sessions["ctx-s"] == "sess-stream"
 
     @pytest.mark.asyncio

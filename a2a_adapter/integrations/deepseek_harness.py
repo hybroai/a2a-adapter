@@ -33,6 +33,7 @@ from .._image_input import (
 )
 from ..base_adapter import (
     AdapterMetadata,
+    AgentMessages,
     BaseA2AAdapter,
     _cancel_and_wait,
     _finish_cleanup,
@@ -298,7 +299,8 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
                     # cancel() already reported the task; send nothing more.
                     continue
                 self._check_image_deadline(deadline)
-                yield f"\n\n{getter.result()}" if streamed else getter.result()
+                text = getter.result()
+                yield AgentMessages("", text) if streamed else text
                 streamed = True
             if _cancelled(turn):
                 raise turn.exception()
@@ -308,7 +310,7 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
                 self._raise_if_cancelled_late(task_id)
                 self._check_image_deadline(deadline)
                 text = chunks.get_nowait()
-                yield f"\n\n{text}" if streamed else text
+                yield AgentMessages("", text) if streamed else text
                 streamed = True
             self._check_image_deadline(deadline)
             text = self._check_result(turn.result(), session_id)

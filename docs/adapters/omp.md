@@ -6,6 +6,10 @@ supported. Example: [examples/omp_agent.py](../../examples/omp_agent.py).
 Each A2A conversation has its own long-lived `omp --mode rpc` process and its
 own omp session, like Pi. See [Sessions](#sessions).
 
+The result is omp's last message; earlier ones are sent as progress. See
+[How the reply is sent](../server.md#how-the-reply-is-sent). When a
+background job reports after the answer, that report is the result.
+
 ## CLI
 
 ```bash
