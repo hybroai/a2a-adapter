@@ -297,7 +297,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         accumulated: list[str] = []
         session_id: str | None = None
 
-        for line in stdout_text.splitlines():
+        for line in stdout_text.split("\n"):
             line = line.strip()
             if not line:
                 continue
@@ -388,7 +388,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         return None
 
     def _extract_error(self, stdout_text: str) -> str | None:
-        for line in reversed(stdout_text.splitlines()):
+        for line in reversed(stdout_text.split("\n")):
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError:
@@ -444,7 +444,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
     @classmethod
     def _transcript_shows_started_work(cls, stdout_text: str) -> bool:
         """Whether stream-json output shows the turn got past startup."""
-        for line in stdout_text.splitlines():
+        for line in stdout_text.split("\n"):
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError:
@@ -495,7 +495,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
     def _error_records(cls, stdout_text: str) -> list[str]:
         """Messages of ``error`` events and ``is_error`` results in stream-json output."""
         records = []
-        for line in stdout_text.splitlines():
+        for line in stdout_text.split("\n"):
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError:

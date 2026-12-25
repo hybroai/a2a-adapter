@@ -62,7 +62,7 @@ def _missing_thread(stdout: str, stderr: str, thread_id: str) -> bool:
     phrases = "|".join(map(re.escape, _STALE_SESSION_PATTERNS))
     missing = re.compile(rf"(?:{phrases}){re.escape(thread_id)}(?![\w-])", re.IGNORECASE)
     messages = []
-    for line in stdout.splitlines():
+    for line in stdout.split("\n"):
         if not line.strip():
             continue
         try:
@@ -319,7 +319,7 @@ class CodexAdapter(BaseA2AAdapter):
         thread_id: str | None = None
         text_parts: list[str] = []
 
-        for line in stdout_text.splitlines():
+        for line in stdout_text.split("\n"):
             line = line.strip()
             if not line:
                 continue
@@ -357,7 +357,7 @@ class CodexAdapter(BaseA2AAdapter):
 
     def _extract_error(self, stdout_text: str) -> str | None:
         error_msg: str | None = None
-        for line in stdout_text.splitlines():
+        for line in stdout_text.split("\n"):
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:

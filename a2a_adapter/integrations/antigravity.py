@@ -438,7 +438,7 @@ def _warn_if_not_resumed(resumed_id: str | None, conversation_id: str | None) ->
 
 def _events(stdout_text: str) -> Iterator[dict[str, Any]]:
     """The JSON object lines of stream-json output; other lines are skipped."""
-    for line in stdout_text.splitlines():
+    for line in stdout_text.split("\n"):
         line = line.strip()
         if not line:
             continue
