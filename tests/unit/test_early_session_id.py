@@ -12,8 +12,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from a2a_adapter import ClaudeCodeAdapter, CodexAdapter
+from a2a_adapter import ClaudeCodeAdapter, CodexAdapter, base_adapter
 from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError
+from tests.process_helpers import TreeCliAdapter
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the fake CLI needs a shebang")
 
@@ -187,3 +188,31 @@ async def test_a_failing_line_hook_does_not_leave_the_agent_running(agent, monke
     with pytest.raises(RecursionError):
         await agent.send("hang")
     assert len(seen) == 1 and seen[0].returncode is not None
+
+
+async def test_the_lines_after_the_session_are_not_looked_at(tmp_path):
+    adapter = CodexAdapter(str(tmp_path), session_store_path=str(tmp_path / "sessions.json"))
+    seen = []
+
+    def see(line):
+        seen.append(line)
+        return adapter._see_session("ctx", line)
+
+    stdout = asyncio.StreamReader()
+    named = json.dumps({"type": "thread.started", "thread_id": "s1"})
+    stdout.feed_data(f"first\n{named}\nin the same read\nno line end".encode())
+    watched = base_adapter._WatchedStdout(stdout, see)
+    first = asyncio.create_task(watched.read())
+    await asyncio.sleep(0)
+    stdout.feed_data(b", then a second read\n")
+    stdout.feed_eof()
+    output = (await first).decode()
+    assert output.endswith("in the same read\nno line end, then a second read\n")
+    assert seen == ["first", named]
+    assert adapter._sessions == {"ctx": "s1"}
+
+
+async def test_an_agent_that_names_no_session_early_is_read_directly(tmp_path, monkeypatch):
+    monkeypatch.setattr(base_adapter, "_WatchedStdout", MagicMock(side_effect=AssertionError))
+    async with TreeCliAdapter(tmp_path, script="echo hello") as adapter:
+        assert await adapter.invoke("hi", context_id="new") == "hello"

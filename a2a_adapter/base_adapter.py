@@ -572,20 +572,28 @@ class CommandResult:
 
 
 class _WatchedStdout:
-    """A CLI's stdout for ``communicate()``: shows each full line while it is read."""
+    """A CLI's stdout for ``communicate()``: shows each full line while it is read.
 
-    def __init__(self, stdout: asyncio.StreamReader, see_line: Callable[[str], None]) -> None:
+    Only until ``see_line`` returns True: it has what it looks for.
+    """
+
+    def __init__(self, stdout: asyncio.StreamReader, see_line: Callable[[str], bool]) -> None:
         self._stdout = stdout
         self._see_line = see_line
 
     async def read(self) -> bytes:
         chunks: list[bytes] = []
         line: list[bytes] = []  # the pieces of the line that is not complete yet
+        done = False
         while chunk := await self._stdout.read(65536):
             chunks.append(chunk)
+            if done:
+                continue
             *ends, rest = chunk.split(b"\n")
             for end in ends:
-                self._see_line(b"".join([*line, end]).decode("utf-8", errors="replace"))
+                done = self._see_line(b"".join([*line, end]).decode("utf-8", errors="replace"))
+                if done:
+                    break
                 line = []
             line.append(rest)
         return b"".join(chunks)
@@ -935,7 +943,8 @@ class BaseA2AAdapter(ABC):
 
         # 4. Track
         new_conversation = context_key is not None and context_key not in self._sessions
-        if new_conversation and proc.stdout is not None:
+        names_session = type(self)._session_id_in is not BaseA2AAdapter._session_id_in
+        if new_conversation and names_session and proc.stdout is not None:
             proc.stdout = _WatchedStdout(
                 proc.stdout, lambda line: self._see_session(context_key, line)
             )
@@ -1423,18 +1432,21 @@ class BaseA2AAdapter(ABC):
             del self._sessions[next(iter(self._sessions))]
         self._save_sessions()
 
-    def _see_session(self, context_key: str | None, line: str) -> None:
+    def _see_session(self, context_key: str | None, line: str) -> bool:
         """Save the session a running CLI names, if the conversation has none yet.
+
+        Returns whether there is nothing more to look for in later lines.
 
         So a first message that is stopped keeps its session. A saved session
         is not replaced before the run has finished: a stopped run may have
         named a new one that the CLI never wrote.
         """
         if context_key is None or context_key in self._sessions:
-            return
+            return True
         session_id = self._session_id_in(line)
         if session_id:
             self._remember_session(context_key, session_id)
+        return bool(session_id)
 
     def _load_sessions(self) -> None:
         """Load session mapping from disk. Missing/corrupt -> empty dict."""
