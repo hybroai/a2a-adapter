@@ -58,7 +58,11 @@ from a2a.types import (
     Task,
     TaskState,
 )
-from a2a.utils.errors import InvalidParamsError, UnsupportedOperationError
+from a2a.utils.errors import (
+    InvalidParamsError,
+    PushNotificationNotSupportedError,
+    UnsupportedOperationError,
+)
 from a2a.utils.constants import (
     AGENT_CARD_WELL_KNOWN_PATH,
     PROTOCOL_VERSION_CURRENT,
@@ -485,7 +489,7 @@ def _create_compat_agent_card_routes(agent_card: AgentCard) -> list[Route]:
 
 
 class _RequestHandler(DefaultRequestHandler):
-    """Refuses messages to a running task, and counts the streams that may wait forever.
+    """Refuses messages it cannot serve, and counts the streams that may wait forever.
 
     Those are the SubscribeToTask streams that wait for an event. Every other
     request ends by itself. So does a subscription to a task that ran in this
@@ -495,6 +499,15 @@ class _RequestHandler(DefaultRequestHandler):
     """
 
     idle_subscriptions = 0
+
+    def _check_send(self, params) -> None:
+        """Refuse what this server cannot do, before a task exists or is reserved."""
+        if not self._agent_card.capabilities.push_notifications and params.configuration.HasField(
+            "task_push_notification_config"
+        ):
+            raise PushNotificationNotSupportedError(
+                message="Push notifications are not supported by the agent"
+            )
 
     @asynccontextmanager
     async def _claim(self, params, context):
@@ -539,10 +552,13 @@ class _RequestHandler(DefaultRequestHandler):
             executor.unclaim(task_id, claim)
 
     async def on_message_send(self, params, context):
+        self._check_send(params)
         async with self._claim(params, context):
             return await super().on_message_send(params, context)
 
     async def on_message_send_stream(self, params, context):
+        if self._agent_card.capabilities.streaming:  # else the SDK refuses the method itself
+            self._check_send(params)
         async with self._claim(params, context):
             stream = super().on_message_send_stream(params, context)
             async with contextlib.aclosing(stream):

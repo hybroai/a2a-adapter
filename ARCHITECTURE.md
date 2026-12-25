@@ -477,7 +477,9 @@ environment unless the adapter's own `env_vars` set it.
 Push notifications are opt-in (`push_notifications=True`). The card's
 `capabilities.push_notifications` is the single switch: when it is off,
 `to_a2a` passes the SDK no push store and no sender (the SDK stores inline
-configs whenever a store exists). When it is on, the adapter's config store
+configs whenever a store exists), and `_RequestHandler._check_send` refuses a
+message with an inline config (`-32003`, HTTP 400 on REST), which the SDK would
+silently ignore. When it is on, the adapter's config store
 rejects URLs that are not http(s), point at `localhost`, or resolve to any
 non-public address (loopback, private, link-local/metadata, CGNAT,
 IPv4-embedding IPv6 forms such as mapped and NAT64, site-local, multicast)

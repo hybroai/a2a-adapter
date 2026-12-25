@@ -1268,18 +1268,14 @@ class TestPushNotifications:
         assert "error" in reply
         assert "push" in reply["error"]["message"].lower()
 
-    async def test_push_disabled_ignores_inline_config(self, no_real_push_post):
+    async def test_push_disabled_refuses_inline_config(self):
         async with _client(to_a2a(StubAdapter())) as client:
             reply = await _send_task(
                 client, pushNotificationConfig={"url": "https://example.com/i"}
             )
-            v1_reply = await _send_task_with_push_v1(client, "https://example.com/j")
-            await _settle()
-        assert reply["result"]["status"]["state"] == "completed"
-        assert v1_reply["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
-        assert no_real_push_post == []
+        assert reply["error"]["code"] == -32003
 
-    async def test_push_disabled_ignores_inline_config_when_streaming(self, no_real_push_post):
+    async def test_push_disabled_refuses_inline_config_when_streaming(self):
         payload = {
             "jsonrpc": "2.0",
             "id": "st",
@@ -1296,9 +1292,8 @@ class TestPushNotifications:
         app = to_a2a(StreamingStubAdapter(["a", "b"]))
         async with _client(app) as client:
             response = await client.request("POST", "/", json=payload)
-            await _settle()
-        assert "completed" in response.text
-        assert no_real_push_post == []
+        (line,) = [line for line in response.text.splitlines() if line.startswith("data:")]
+        assert '"code":-32003' in line.replace(" ", "")
 
     @pytest.mark.parametrize("url", _PUBLIC_PUSH_URLS)
     async def test_validate_push_url_accepts_public(self, fake_dns, url):

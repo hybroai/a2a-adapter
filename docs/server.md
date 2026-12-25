@@ -124,6 +124,10 @@ Push notifications are off by default. Turn them on with
 `to_a2a(..., push_notifications=True)`. On the CLI, pass
 `--push-notifications`.
 
+While they are off, a message that carries a push config is refused, and the
+agent does not see it: JSON-RPC `-32003`, on the A2A 1.0 methods and the v0.3
+names, or HTTP 400 on REST.
+
 Once they are on, push URLs on localhost, private networks, and
 cloud-metadata addresses are rejected unless you also pass
 `allow_private_push_urls=True` (`--allow-private-push-urls`). A request
