@@ -116,6 +116,47 @@ jobs:
       - name: Verify offline image contracts
         run: uv run --extra images python -m tests.image_runtime
 
+  # The lock covers one a2a-sdk version. This covers both ends of the range in
+  # pyproject.toml: we use a few of its private names, which any release can change.
+  a2a-sdk:
+    name: a2a-sdk ${{ matrix.sdk }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: ['1.4.0', newest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: '0.7.13'
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: uv sync --locked --extra dev --extra all --extra images
+
+      - name: Install the lowest a2a-sdk
+        if: matrix.sdk != 'newest'
+        run: |
+          uv pip install --upgrade-package a2a-sdk 'a2a-sdk[http-server]==${{ matrix.sdk }}'
+          uv pip show a2a-sdk | grep -Fx 'Version: ${{ matrix.sdk }}'
+
+      - name: Install the newest a2a-sdk
+        if: matrix.sdk == 'newest'
+        run: |
+          uv sync --upgrade-package a2a-sdk --extra dev --extra all --extra images
+          uv pip show a2a-sdk
+
+      # --no-sync keeps the version installed above; plain "uv run" goes back to the lock.
+      - name: Run tests
+        run: uv run --no-sync python -m pytest
+
+      - name: Verify offline adapter contracts
+        run: uv run --no-sync python -m tests.e2e.runtime
+
   dsh-minimum:
     name: DeepSeek Harness minimum SDK
     runs-on: ubuntu-latest

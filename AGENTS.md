@@ -17,6 +17,7 @@ Run these from the repo root; they match `.github/workflows/ci.yml`.
 - Lint: `uv run ruff check .`
 - Format check: `uv run black --check .` (line length 100).
 - Tests: `uv run pytest` (runs everything under `tests/`). CI runs the tests on Python 3.11, 3.12 and 3.13 and lint on 3.12.
+- `a2a-sdk` versions: CI also runs the tests and `tests.e2e.runtime` on the lowest version that `pyproject.toml` allows and on the newest one. To run the lowest one locally: `uv run --no-sync --with 'a2a-sdk[http-server]==<lowest version>' python -m pytest` (always `python -m pytest`; plain `pytest` tests the locked version).
 - Run a single file with `uv run pytest tests/unit/test_v02_n8n.py`.
 - Before committing a change to the runtime, CLI or HTTP adapters, run `uv run python -m tests.e2e.runtime` (also available through `.claude/skills/verify/verify.py`). It drives real A2A servers against local fakes. A failure means fixing the code; change a check only when the behaviour is meant to change, in the same commit.
 - mypy is configured in `pyproject.toml` but CI does not run it; do not treat a mypy result as a CI gate.

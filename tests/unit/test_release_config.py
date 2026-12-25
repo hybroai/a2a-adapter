@@ -15,6 +15,8 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
+from packaging.version import Version
 
 import a2a_adapter
 
@@ -73,6 +75,22 @@ def test_release_please_config_and_lock_sync():
     # publish.yml checks the tag against v<version>.
     assert config["include-component-in-tag"] is False
     assert config.get("include-v-in-tag", True) is True
+
+
+def test_ci_runs_the_lowest_sdk():
+    with open(ROOT / "pyproject.toml", "rb") as f:
+        requirements = map(Requirement, tomllib.load(f)["project"]["dependencies"])
+    (lowest,) = (
+        spec.version
+        for requirement in requirements
+        if requirement.name == "a2a-sdk"
+        for spec in requirement.specifier
+        if spec.operator == ">="
+    )
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    tested = re.search(r"^ +sdk: \['(.+)', newest\]", workflow, re.M)
+    assert tested, "no a2a-sdk job in ci.yml"
+    assert Version(tested.group(1)) == Version(lowest)
 
 
 # ── publish.yml ref check ────────────────────────────────────
