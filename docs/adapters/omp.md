@@ -64,6 +64,11 @@ serve_agent(adapter, port=9015)
 - When an omp turn fails, the client gets a generic error. At omp's cost
   cap, that message is the fixed "cost cap" text. omp's message, which
   can hold provider URLs, goes to the server log.
+  - omp goes on running and still sees the failed request. So the next message
+    starts with a short note that it failed, and omp does not run it unasked.
+    To have it done, send it again or ask omp to try again. The note also
+    comes after a `/retry`. Once omp was started again, the rules for a
+    stopped request below apply.
 - A cancel aborts the turn, then stops the omp of that conversation with
   every job it still runs, also one that an earlier turn left running. Other
   conversations go on. The next message starts omp again on the same session.
@@ -91,7 +96,8 @@ serve_agent(adapter, port=9015)
     without text, a request followed by `/compact` or `/clear`, and any
     request that omp cannot take out (an older omp, or more than 1 MiB in one
     reply, such as all user text of the session). The note then says that the
-    request was stopped and is withdrawn. A server restart forgets this note.
+    request was stopped and is withdrawn, or that it failed. A server restart
+    forgets this note.
 - Processes run by omp's daemon (`omp ps`) are not stopped. Jobs are
   left running if omp exits on its own.
 - `--model` wins over the model a resumed session recorded. Give it as

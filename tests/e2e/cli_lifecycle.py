@@ -10,7 +10,7 @@ import sys
 import uuid
 from pathlib import Path
 
-from a2a_adapter.base_adapter import _STOPPED_NOTE
+from a2a_adapter.base_adapter import _FAILED_NOTE, _STOPPED_NOTE
 from a2a_adapter.integrations._rpc_pool import digest_name
 from tests.omp_fake import (
     FAKE_SCRIPT,
@@ -127,6 +127,7 @@ def _fake_pi(ws: Workspace) -> FakeOmp:
     begun = [START, "I'll run it.", ended("toolUse"), *pi_failure(_LOST_MODEL, "al", retry=True)]
     lost = [*begun, *pi_failure(_LOST_MODEL), SETTLED]
     saved = [*begun, START, "all clear", ended("stop"), SETTLED]
+    lost_turn = [{"reply": {}}, *({"frame": frame} for frame in frames(lost))]
     return FakeOmp(
         ws.root / "pi",
         {
@@ -140,7 +141,8 @@ def _fake_pi(ws: Workspace) -> FakeOmp:
                     {"hang": True},
                 ],
                 "crash": [{"reply": {}}, {"exit": 3}],
-                "lost": [{"reply": {}}, *({"frame": frame} for frame in frames(lost))],
+                "lost": lost_turn,
+                _FAILED_NOTE + "lost": lost_turn,
                 "saved": [{"reply": {}}, *({"frame": frame} for frame in frames(saved))],
                 "hold": [{"reply": {}}, {"delta": "held "}, {"until_file": "go"}, {"delta": "on"}]
                 + [settled],
@@ -209,9 +211,12 @@ async def scenario_pi(ws: Workspace) -> None:
             text = streamed_text(events)  # of the last message that had any
             expect(text == "al", f"the sent text did not stay: {text!r}")
             expect(_LOST_MODEL in server.log_path.read_text(), "the log does not say why")
-            await expect_reply(client, "saved", "all clear", context_id=context)
+            for text in ("after lost", "saved", "after saved"):
+                await expect_reply(client, text, "all clear", context_id=context)
             prompts = [frame["message"] for frame in fake.received("prompt")]
-            expect(prompts[-3:] == ["lost", "lost", "saved"], f"unexpected prompts: {prompts}")
+            want = ["lost", _FAILED_NOTE + "lost", _FAILED_NOTE + "after lost"]
+            want += ["saved", "after saved"]
+            expect(prompts[-5:] == want, f"the failed request was not named once: {prompts}")
             expect(fake.pid == pid, "Pi was restarted")
 
         async with check("pi: a busy turn times out and retires the process"):

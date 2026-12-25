@@ -30,6 +30,7 @@ class FakePiRpcProcess:
         self.abort_calls = 0
         self.close_calls = 0
         self.running = False
+        self.run_started = False
         self.prompt_started = asyncio.Event()
         self.release_prompt = asyncio.Event()
         self.block_prompt = False

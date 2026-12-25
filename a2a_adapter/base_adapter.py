@@ -48,6 +48,13 @@ _STOPPED_NOTE = (
     "was finished, and it is withdrawn. Do not carry it out, continue it or repeat it, unless "
     "the message below asks for that. Answer the message below.]\n\n"
 )
+# The same for a request that failed while the agent went on running, for example because
+# its model could not be reached: nobody withdrew it, and the client may ask to try again.
+_FAILED_NOTE = (
+    "[Note from the server: the previous request in this conversation failed before it was "
+    "finished. Do not carry it out, continue it or repeat it, unless the message below asks for "
+    "that. Answer the message below.]\n\n"
+)
 
 # ──── Process-tree management ────
 #

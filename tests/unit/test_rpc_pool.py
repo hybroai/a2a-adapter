@@ -28,7 +28,7 @@ class FakeRpc:
     def __init__(self, world: "World", name: str) -> None:
         self.world, self.name = world, name
         self.alive = self.ready = self.killed = False
-        self.removed_request = False
+        self.removed_request = self.run_started = False
         self.ended = asyncio.Event()  # it was told to stop
         self.closing: asyncio.Task | None = None
         world.processes.append(self)

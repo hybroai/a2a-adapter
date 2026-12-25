@@ -7,9 +7,9 @@ import httpx
 import pytest
 
 from a2a_adapter import OmpAdapter, to_a2a
-from a2a_adapter.base_adapter import _STOPPED_NOTE
+from a2a_adapter.base_adapter import _FAILED_NOTE, _STOPPED_NOTE
 from a2a_adapter.integrations._rpc_pool import digest_name
-from a2a_adapter.integrations.omp import _REMOVED_NOTE, OmpProcessLostError
+from a2a_adapter.integrations.omp import _REMOVED_NOTE, OmpProcessLostError, OmpTurnError
 from tests.e2e.harness import call, message
 from tests.omp_fake import FakeOmp
 from tests.process_helpers import is_alive
@@ -281,6 +281,27 @@ async def test_the_note_survives_a_new_process_that_finds_nothing(tmp_path):
         await ask("later", "B", UNSTOPPED)
     assert moves(fake) == [str(tmp_path / "s" / digest_name("A"))]
     assert texts(fake) == ["/compact", "other", _REMOVED_NOTE + "next", "later"]
+
+
+@pytest.mark.parametrize(
+    "entries, leaf, note",
+    [
+        ([said("e", "job", "error")], "e", _REMOVED_NOTE),
+        ([said("c", "job", "toolUse", CALL), RESULT, said("e", "r", "error")], "e", _FAILED_NOTE),
+    ],
+    ids=["no answer", "a command ran"],
+)
+async def test_a_failed_request_gets_one_note_after_an_idle_close(tmp_path, entries, leaf, note):
+    fake, adapter, ask = server(tmp_path)
+    lost = [{"reply": {}}, {"frame": {"type": "agent_start"}}, {"result": {"status": "error"}}]
+    async with adapter:
+        with pytest.raises(OmpTurnError):
+            await ask("job", "A", {"prompts": {"job": lost}})
+        adapter._start_closing(adapter._conversations[digest_name("A")])
+        await asyncio.wait(adapter._closers)
+        for text in ("next", "later"):
+            await ask(text, "A", scenario(entries, leaf))
+    assert texts(fake) == ["job", note + "next", "later"]
 
 
 async def test_a_forgotten_conversation_still_loses_only_its_own_request(tmp_path, monkeypatch):

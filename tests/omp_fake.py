@@ -151,7 +151,7 @@ def pi_failure(error: str, *text: str, retry: bool = False) -> list[Any]:
     end = ended("error", error)
     turn_end = {"type": "turn_end", "message": end["message"], "toolResults": []}
     agent_end = {"type": "agent_end", "messages": [end["message"]], "willRetry": retry}
-    return [START, *text, end, turn_end, agent_end, notice]
+    return [{"type": "agent_start"}, START, *text, end, turn_end, agent_end, notice]
 
 
 # ──── The fake process ────
