@@ -91,6 +91,13 @@ The client can wait for the task to end, or send the message with only the
 A reply to a task that waits for input runs as before. If two replies
 arrive together, one runs and the other is refused.
 
+## Requests without an id
+
+In JSON-RPC, a request without an `id` is a notification. An A2A 1.0 one runs,
+but the client gets HTTP 204 and no body, also when it fails. A failure is in the
+server log. A v0.3 one does not run and gets an error. To get a reply, send an
+`id`.
+
 ## How the reply is sent
 
 The result of a task is its artifact, and the final status message repeats the

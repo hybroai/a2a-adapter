@@ -1,4 +1,8 @@
-"""Keep A2A wire payloads out of diagnostics, including before adapter dispatch."""
+"""Wrap the SDK's routes: keep wire payloads out of diagnostics, follow JSON-RPC where it does not.
+
+The payloads are kept out before adapter dispatch too. The JSON-RPC rules are that
+a notification gets no reply, and that 0.3 method names do not exist in A2A 1.x.
+"""
 
 import json
 import logging
@@ -7,12 +11,15 @@ from contextvars import ContextVar
 from typing import Any
 
 from a2a.compat.v0_3.jsonrpc_adapter import JSONRPC03Adapter
+from a2a.server.routes.jsonrpc_dispatcher import JsonRpcDispatcher
 from google.protobuf.json_format import ParseError
 from packaging.version import InvalidVersion, Version
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Route, request_response
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+logger = logging.getLogger(__name__)
 
 # These loggers include request bodies, validation errors and their tracebacks.
 DISPATCHER_LOGGERS = {
@@ -150,6 +157,19 @@ async def _legacy_events(events: AsyncIterator, *, rpc: bool) -> AsyncIterator:
         }
 
 
+def _rpc_failure(response: Response) -> dict | None:
+    """The JSON-RPC envelope of a response that is an error."""
+    if not isinstance(response, JSONResponse):
+        return None
+    # Success envelopes start with a result key. Do not reparse
+    # artifacts or task history, even if they contain error keys.
+    raw = response.body
+    result = raw.find(b'"result":')
+    if raw.find(b'"error":', 0, result if result >= 0 else len(raw)) < 0:
+        return None
+    return json.loads(raw)
+
+
 def _is_1x(request: Request) -> bool:
     """Whether the client speaks A2A 1.x, by the SDK's own reading of the header."""
     try:
@@ -163,6 +183,7 @@ def _private_endpoint(route: Route) -> Callable:
 
     async def dispatch(request: Request) -> Response:
         body = None
+        notification = False
         if rpc:
             # Starlette caches this object for the dispatcher. Intercept bad
             # JSON here: SDK 1.x prints a traceback directly to stderr.
@@ -176,24 +197,34 @@ def _private_endpoint(route: Route) -> Callable:
                         "error": {"code": -32700, "message": "Parse error"},
                     }
                 )
-            if isinstance(body, dict) and _is_1x(request):
-                method = body.get("method")
-                if isinstance(method, str) and method in JSONRPC03Adapter.METHOD_TO_MODEL:
+            method = body.get("method") if isinstance(body, dict) else None
+            if isinstance(method, str):
+                v03_name = method in JSONRPC03Adapter.METHOD_TO_MODEL
+                if v03_name and _is_1x(request):
                     # The SDK tries 0.3 names first, whatever the version, and then
                     # answers "Invalid params" or "Internal error". It answers a
                     # name that does not exist with "Method not found".
                     body["method"] = "UnknownMethod"
+                    v03_name = False
+                # The SDK cannot run a 0.3 request without an id: its error is the answer.
+                notification = not v03_name and "id" not in body and body.get("jsonrpc") == "2.0"
         response = await route.endpoint(request)
+        if notification:
+            if failure := _rpc_failure(response):
+                # Nobody else hears of it. The client wrote the method's name.
+                known = method in JsonRpcDispatcher.METHOD_TO_MODEL
+                logger.warning(
+                    "A JSON-RPC notification failed: %s, code %s",
+                    method if known else "unknown method",
+                    failure["error"]["code"],
+                )
+            # A run goes on without a reader, so a stream is dropped unread.
+            return Response(status_code=204)
         if isinstance(response, JSONResponse):
             if rpc:
-                # Success envelopes start with a result key. Do not reparse
-                # artifacts or task history, even if they contain error keys.
-                raw = response.body
-                result = raw.find(b'"result":')
-                if raw.find(b'"error":', 0, result if result >= 0 else len(raw)) >= 0:
-                    data = json.loads(raw)
-                    if _rpc_error(data, attachment=has_attachment(body)):
-                        return JSONResponse(data, status_code=response.status_code)
+                failure = _rpc_failure(response)
+                if failure and _rpc_error(failure, attachment=has_attachment(body)):
+                    return JSONResponse(failure, status_code=response.status_code)
             elif response.status_code == 400:
                 data = json.loads(response.body)
                 error = data.get("error", {})

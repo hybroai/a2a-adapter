@@ -1,10 +1,13 @@
 """What the A2A 1.0 spec asks of the server beyond the SDK, through the real app."""
 
+import asyncio
+import logging
+
 import httpx
 import pytest
 from a2a.compat.v0_3.jsonrpc_adapter import JSONRPC03Adapter
 
-from a2a_adapter import BaseA2AAdapter, to_a2a
+from a2a_adapter import BaseA2AAdapter, InputRequired, to_a2a
 from tests.e2e.harness import V1, call, message, rpc
 
 
@@ -108,3 +111,98 @@ async def test_v03_names_are_found_for_v03_clients(serve, method, headers):
         "/", json=rpc(method, _v03_params(method)), headers=headers
     )
     assert "-32601" not in response.text
+
+
+# ──── JSON-RPC notifications: requests without an id ────
+
+
+async def _notify(client, method: str, params, headers: dict = V1) -> httpx.Response:
+    body = {"jsonrpc": "2.0", "method": method, "params": params}
+    return await client.post("/", json=body, headers=headers)
+
+
+@pytest.mark.parametrize(
+    ("method", "params", "ran"),
+    [
+        ("GetTask", {"id": "t"}, []),
+        ("ListTasks", {}, []),
+        ("SendMessage", message("hi"), ["hi"]),
+        ("SendMessage", {"message": "bad"}, []),
+        ("NoSuchMethod", {}, []),
+        ("message/send", _v03_params("message/send"), []),
+    ],
+    ids=["refused", "answered", "send", "bad-params", "unknown", "v03-name"],
+)
+async def test_notification_gets_no_body(serve, method, params, ran):
+    agent = Agent()
+    response = await _notify(serve(agent), method, params)
+    assert (response.status_code, response.content) == (204, b"")
+    assert agent.ran == ran
+
+
+async def test_stream_notification_runs_and_frees_its_stream(caplog):
+    class Slow(Agent):
+        async def stream(self, user_input, context_id=None, **kwargs):
+            await asyncio.sleep(0.02)  # still at work when the client has its 204
+            yield InputRequired("?") if user_input == "ask" else "answer"
+
+    app = to_a2a(Slow())
+    caplog.clear()
+
+    async def notify(method: str, params: dict) -> None:
+        response = await _notify(client, method, params)
+        assert (response.status_code, response.content) == (204, b"")
+
+    async def reached(state: str) -> str:
+        while True:
+            (task,) = (await call(client, "ListTasks", {}))["tasks"]
+            if task["status"]["state"] == state:
+                return task["id"]
+            await asyncio.sleep(0.01)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with asyncio.timeout(5):
+            await notify("SendStreamingMessage", message("ask"))
+            task_id = await reached("TASK_STATE_INPUT_REQUIRED")
+            await notify("SubscribeToTask", {"id": task_id})
+            while app.state.idle_streams():
+                await asyncio.sleep(0.01)
+            await notify("SendStreamingMessage", message("hi", task_id=task_id))
+            await reached("TASK_STATE_COMPLETED")
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.parametrize(
+    ("method", "params", "logged"),
+    [
+        ("GetTask", {"id": "SECRET"}, "GetTask, code -32001"),
+        ("SubscribeToTask", {"id": "SECRET"}, "SubscribeToTask, code -32001"),
+        ("SECRET", {}, "unknown method, code -32601"),
+    ],
+)
+async def test_failed_notification_is_logged(serve, caplog, method, params, logged):
+    await _notify(serve(Agent()), method, params)
+    (record,) = [r for r in caplog.records if r.name.startswith("a2a_adapter")]
+    assert record.levelno == logging.WARNING
+    assert logged in record.getMessage()
+    assert "SECRET" not in caplog.text
+
+
+async def test_null_id_still_gets_a_reply(serve):
+    body = rpc("ListTasks", {}) | {"id": None}
+    response = await serve(Agent()).post("/", json=body, headers=V1)
+    assert response.json()["result"]["tasks"] == []
+
+
+async def test_a_body_that_is_not_json_rpc_2_still_gets_a_reply(serve):
+    body = {"jsonrpc": "1.0", "method": "ListTasks", "params": {}}
+    response = await serve(Agent()).post("/", json=body, headers=V1)
+    assert response.json()["error"]["code"] == -32600
+
+
+async def test_v03_request_without_id_keeps_its_error(serve):
+    agent = Agent()
+    response = await _notify(serve(agent), "message/send", _v03_params("message/send"), {})
+    assert response.json()["error"]["code"] == -32602
+    assert agent.ran == []

@@ -465,9 +465,16 @@ whether it is done with a run, so `_claim` reads private fields of its
 when they change.
 
 `_sdk_privacy.py` wraps the SDK's POST routes, for its private diagnostics and
-for one JSON-RPC rule: a 0.3 method name in a 1.x request (by the `A2A-Version`
-header) is an unknown method, `-32601`. The SDK would try its 0.3 adapter first
-and answer "Invalid params" or "Internal error".
+for two JSON-RPC rules:
+
+- A 0.3 method name in a 1.x request (by the `A2A-Version` header) is an unknown
+  method, `-32601`. The SDK would try its 0.3 adapter first and answer "Invalid
+  params" or "Internal error".
+- A request without an `id` is a notification. The SDK runs it as usual, but the
+  client gets HTTP 204 and no body, for errors too. So `SendMessage` still
+  answers when the run ends, and a stream is dropped unread after its first event
+  while the run goes on. An error is logged as one warning with its code. A 0.3
+  request without an `id` keeps its error, because the SDK cannot run it.
 
 `serve_agent()` binds `127.0.0.1` by default. `to_a2a(auth_token=...)` /
 `serve_agent(auth_token=...)` add a pure-ASGI bearer-token middleware,
