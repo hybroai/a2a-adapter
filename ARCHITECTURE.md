@@ -464,6 +464,11 @@ whether it is done with a run, so `_claim` reads private fields of its
 `ActiveTask` and of that task's event queue; the CI job for the newest SDK shows
 when they change.
 
+`_sdk_privacy.py` wraps the SDK's POST routes, for its private diagnostics and
+for one JSON-RPC rule: a 0.3 method name in a 1.x request (by the `A2A-Version`
+header) is an unknown method, `-32601`. The SDK would try its 0.3 adapter first
+and answer "Invalid params" or "Internal error".
+
 `serve_agent()` binds `127.0.0.1` by default. `to_a2a(auth_token=...)` /
 `serve_agent(auth_token=...)` add a pure-ASGI bearer-token middleware,
 outermost (before the activity middleware, which buffers and may log request

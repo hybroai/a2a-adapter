@@ -6,7 +6,9 @@ from collections.abc import AsyncIterator, Callable
 from contextvars import ContextVar
 from typing import Any
 
+from a2a.compat.v0_3.jsonrpc_adapter import JSONRPC03Adapter
 from google.protobuf.json_format import ParseError
+from packaging.version import InvalidVersion, Version
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Route, request_response
@@ -148,6 +150,14 @@ async def _legacy_events(events: AsyncIterator, *, rpc: bool) -> AsyncIterator:
         }
 
 
+def _is_1x(request: Request) -> bool:
+    """Whether the client speaks A2A 1.x, by the SDK's own reading of the header."""
+    try:
+        return Version(request.headers.get("A2A-Version", "")).major == 1
+    except InvalidVersion:
+        return False
+
+
 def _private_endpoint(route: Route) -> Callable:
     rpc = route.path == "/"
 
@@ -166,6 +176,13 @@ def _private_endpoint(route: Route) -> Callable:
                         "error": {"code": -32700, "message": "Parse error"},
                     }
                 )
+            if isinstance(body, dict) and _is_1x(request):
+                method = body.get("method")
+                if isinstance(method, str) and method in JSONRPC03Adapter.METHOD_TO_MODEL:
+                    # The SDK tries 0.3 names first, whatever the version, and then
+                    # answers "Invalid params" or "Internal error". It answers a
+                    # name that does not exist with "Method not found".
+                    body["method"] = "UnknownMethod"
         response = await route.endpoint(request)
         if isinstance(response, JSONResponse):
             if rpc:
