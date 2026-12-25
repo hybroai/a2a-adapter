@@ -44,6 +44,22 @@ def _assistant_event(text: str) -> dict:
     }
 
 
+def _subagent_event(text: str) -> dict:
+    """Text of a background subagent, as claude 2.1.358 prints it."""
+    return {
+        "type": "assistant",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": text}],
+        },
+        "parent_tool_use_id": "toolu_1",
+        "agent_id": "a1",
+        "session_id": "sess-abc",
+        "subagent_type": "general-purpose",
+        "task_description": "Compute 8*8",
+    }
+
+
 def _result_event(result_text: str, session_id: str = "sess-abc") -> dict:
     return {
         "type": "result",
@@ -576,21 +592,34 @@ class TestInvokeStreamConsistency:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "messages,assistant_text",
+        "events,assistant_text",
         [
-            (["The answer is 42."], "The answer is 42."),
+            ([_assistant_event("The answer is 42.")], "The answer is 42."),
             (
-                ["Let me check the file.", "Now fixing it."],
+                [_assistant_event("Let me check the file."), _assistant_event("Now fixing it.")],
                 "Let me check the file.\n\nNow fixing it.",
             ),
+            ([_subagent_event("64"), _assistant_event("Done.")], "Done."),
+            (
+                [_assistant_event("Started."), _subagent_event("64"), _assistant_event("Done.")],
+                "Started.\n\nDone.",
+            ),
+            ([_assistant_event('{"started": true}'), _subagent_event("64")], '{"started": true}'),
+            # Claude's own records carry the field too, as null.
+            ([{**_assistant_event("Done."), "parent_tool_use_id": None}], "Done."),
+        ],
+        ids=[
+            "one_message",
+            "two_messages",
+            "subagent_before",
+            "subagent_between",
+            "subagent_after",
+            "null_parent",
         ],
     )
-    async def test_same_output_gives_same_response(self, adapter, messages, assistant_text):
+    async def test_same_output_gives_same_response(self, adapter, events, assistant_text):
         """Given identical Claude output, invoke and stream produce the same text."""
-        events = [
-            *(_assistant_event(m) for m in messages),
-            _result_event("result metadata ignored", "sess-cons"),
-        ]
+        events = [*events, _result_event("result metadata ignored", "sess-cons")]
 
         # invoke path
         stdout = "\n".join(json.dumps(e) for e in events)
@@ -640,6 +669,28 @@ class TestInvokeStreamConsistency:
 
         # Both paths should produce the same visible text
         assert invoke_result == stream_result == assistant_text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["invoke", "stream"])
+    async def test_only_a_subagent_spoke_is_no_output(self, adapter, path):
+        """A subagent's text is not Claude's answer: the run fails like any silent one."""
+        lines = [_json_line(_subagent_event("64")), _json_line(_result_event(""))]
+        proc = AsyncMock()
+        proc.communicate = AsyncMock(return_value=(b"".join(lines), b""))
+        proc.returncode = 0
+        proc.pid = 1
+        proc.stdout = AsyncLineIterator(lines)
+        proc.stderr = AsyncChunkReader(b"")
+        proc.stdin = _stdin_stub()
+        proc.kill = MagicMock()
+
+        with patch("a2a_adapter.base_adapter.create_subprocess_exec", return_value=proc):
+            with pytest.raises(RuntimeError, match="returned no output"):
+                if path == "invoke":
+                    await adapter.invoke("hi", context_id="c", context=_make_context("t"))
+                else:
+                    async for _ in adapter.stream("hi", context_id="c", context=_make_context("t")):
+                        pass
 
 
 # ──── Test: invoke() with mock subprocess ────
@@ -1367,6 +1418,7 @@ class TestStaleSessionRetry:
             [_tool_use_event(), _tool_result_event()],
             [_tool_progress_event()],
             [_tool_use_summary_event()],
+            [_subagent_event("64")],
         ],
         ids=[
             "tool_use_alone",
@@ -1374,6 +1426,7 @@ class TestStaleSessionRetry:
             "tool_use_and_result",
             "tool_progress_alone",
             "tool_use_summary_alone",
+            "subagent_text_alone",
         ],
     )
     async def test_stream_no_retry_after_tool_activity(self, adapter, events):
@@ -1753,8 +1806,16 @@ class TestStaleSessionRetry:
             _tool_result_event(),
             _tool_progress_event(),
             _tool_use_summary_event(),
+            _subagent_event("64"),
         ],
-        ids=["assistant_text", "tool_use", "tool_result", "tool_progress", "tool_use_summary"],
+        ids=[
+            "assistant_text",
+            "tool_use",
+            "tool_result",
+            "tool_progress",
+            "tool_use_summary",
+            "subagent_text",
+        ],
     )
     async def test_invoke_no_retry_after_work_on_zero_exit_stale_result(self, adapter, work_event):
         """A zero-exit is_error stale result after work started is not retried.

@@ -533,8 +533,14 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
 
     @staticmethod
     def _extract_text(obj: dict) -> list[str]:
-        """Extract text from an assistant event's message.content blocks."""
+        """Text Claude itself wrote in an assistant event.
+
+        A subagent's events have ``parent_tool_use_id`` set (it is null on
+        Claude's own); its text is a report to Claude, not to the client.
+        """
         chunks: list[str] = []
+        if obj.get("parent_tool_use_id"):
+            return chunks
         message = obj.get("message", {})
         if not isinstance(message, dict):
             return chunks
