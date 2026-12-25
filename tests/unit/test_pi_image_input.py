@@ -24,6 +24,7 @@ from a2a_adapter.integrations.pi import (
 )
 from a2a_adapter.loader import load_adapter
 from a2a_adapter.server import build_agent_card
+from tests.omp_fake import SETTLED, START, ended, frames, pi_failure
 from tests.process_helpers import only_conversation
 
 PI_VERSION = "1.10.0"
@@ -796,6 +797,42 @@ async def test_pi_stderr_is_not_reused_on_later_plain_crash(tmp_path, caplog):
         with caplog.at_level(logging.DEBUG), pytest.raises(PiRpcError) as error:
             await adapter.stream("plain", context_id="c").__anext__()
         assert marker not in str(error.value) + caplog.text
+
+
+@pytest.mark.parametrize("image", [True, False], ids=["image-turn", "text-turn"])
+async def test_a_failed_model_is_seen_without_its_detail_in_image_mode(tmp_path, caplog, image):
+    marker = "PI-PRIVATE-DETAIL"
+    process, rpc, command = _factory(tmp_path)
+    failing = [START, "Look", ended("toolUse"), *pi_failure(marker), SETTLED]
+    saved = [*pi_failure(marker, retry=True), START, "seen", ended("stop"), SETTLED]
+    turns = [failing, saved]
+
+    def on_prompt(cmd, proc):
+        reply = {"id": cmd["id"], "type": "response", "command": "prompt", "success": True}
+        content = [{"type": "image"}] * len(cmd.get("images", []))
+        user = {"type": "message_start", "message": {"role": "user", "content": content}}
+        ack = {**reply, "data": {"disposition": "started"}}
+        for frame in [ack, user, *frames(turns.pop(0))]:
+            proc.stdout.feed_json(frame)
+        return True
+
+    process.on_prompt = on_prompt
+    adapter = _adapter(tmp_path, rpc)
+    part = Part(raw=_png(), media_type="image/png") if image else Part(text="go")
+
+    async def run() -> str:
+        return await adapter.invoke("go", context_id="c", context=_ctx(part))
+
+    with (
+        patch(
+            "a2a_adapter.integrations.pi.create_subprocess_exec", AsyncMock(return_value=process)
+        ),
+        caplog.at_level(logging.DEBUG),
+    ):
+        with pytest.raises(RuntimeError) as error:
+            await run()
+        assert await run() == "seen"
+    assert marker not in str(error.value) + caplog.text
 
 
 async def test_pi_reader_limit_rejects_oversized_echo_and_recovers(tmp_path, caplog):

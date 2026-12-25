@@ -107,6 +107,17 @@ class _ProcessExitedError(PiRpcError):
     """Internal process-exit signal used by pending requests and event readers."""
 
 
+def _message_error(message: dict[str, Any]) -> PiRpcError | None:
+    """The error an assistant message ended with; None when it is complete."""
+    reason = message.get("stopReason")
+    if reason == "aborted":
+        return PiTurnAbortedError("Pi turn was aborted")
+    if reason == "error":
+        detail = str(message.get("errorMessage") or "").strip()
+        return PiRpcError(f"Pi turn failed: {detail}" if detail else "Pi turn failed")
+    return None
+
+
 class _ImageTurn:
     def __init__(self, expected: int, deadline: float | None) -> None:
         self.expected = expected
@@ -418,21 +429,21 @@ class PiRpcProcess:
                     event_type = event.get("type")
                     if event_type == "message_update":
                         delta = event.get("assistantMessageEvent", {})
-                        delta_type = delta.get("type")
-                        if delta_type == "text_delta":
+                        if delta.get("type") == "text_delta":
                             text = delta.get("delta", "")
                             if text and (piece := texts.add(str(text))):
+                                if piece.strip():
+                                    turn_error = None
                                 yield piece
-                        elif delta_type == "error":
-                            reason = str(delta.get("reason", "error"))
-                            if reason == "aborted":
-                                turn_error = PiTurnAbortedError("Pi turn was aborted")
-                            else:
-                                turn_error = PiRpcError(f"Pi assistant stream failed: {reason}")
                     elif event_type == "message_start":
                         begun = event.get("message")
                         if isinstance(begun, dict) and begun.get("role") == "assistant":
                             texts.start()
+                    elif event_type == "message_end":
+                        # Pi retries by itself: an error stands until it says more.
+                        done = event.get("message")
+                        if isinstance(done, dict) and done.get("role") == "assistant":
+                            turn_error = _message_error(done) or turn_error
                     elif event_type == "agent_settled":
                         if turn_error:
                             raise turn_error
@@ -620,8 +631,6 @@ class PiRpcProcess:
                 safe: dict[str, Any] = {"type": event.get("type")}
                 if event.get("type") == "text_delta":
                     safe["delta"] = event.get("delta", "")
-                elif event.get("type") == "error":
-                    safe["reason"] = "aborted" if event.get("reason") == "aborted" else "error"
                 return {"type": kind, "assistantMessageEvent": safe}
             return {"type": kind}
         if kind == "message_start":
@@ -641,6 +650,11 @@ class PiRpcProcess:
                     "type": kind,
                     "message": {"role": message.get("role"), "image_count": count},
                 }
+        if kind == "message_end":
+            message = value.get("message")
+            if isinstance(message, dict):
+                kept = {key: message.get(key) for key in ("role", "stopReason")}
+                return {"type": kind, "message": kept}
         return {"type": kind} if isinstance(kind, str) else {}
 
     async def _read_stderr(self) -> None:

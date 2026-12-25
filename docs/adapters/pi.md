@@ -7,6 +7,11 @@ Streaming is supported. Example:
 The result is Pi's last message; earlier ones are sent as progress. See
 [How the reply is sent](../server.md#how-the-reply-is-sent).
 
+Pi repeats a failed model request by itself. If it still gets no answer, the
+task fails, also when Pi had already said something. The client gets a generic
+error. Pi's own message, which can hold provider URLs, goes to the server log;
+with image input on it is left out there too.
+
 ## CLI
 
 ```bash

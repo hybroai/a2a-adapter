@@ -182,6 +182,13 @@ owns the process, the turn gate and the stopped-request note:
   the least recently used ones without a turn or process are dropped. That loses
   their note, never their session.
 
+Pi repeats a failed model request by itself. So an assistant message that ended
+with an error (`stopReason` in `message_end`) fails the task, also when text was
+already sent, unless Pi says something after it and that message ends well.
+Pi's `errorMessage` is part of the error, which only the server log shows by
+default; image mode drops it. Pi keeps running, and the adapter does not send
+the prompt again.
+
 A cancel that finds no running CLI queues a per-task marker; the executor
 calls `_release_task(task_id)` once the task's `execute()` and `cancel()`
 have both finished, so unconsumed markers do not pile up. Adapters that keep

@@ -128,6 +128,32 @@ MESSAGES = {
 }
 
 
+# ──── How Pi (1.10.0) reports a model that fails ────
+
+SETTLED = {"type": "agent_settled", "aborted": False}
+
+
+def ended(stop_reason: str, error: str = "") -> dict[str, Any]:
+    """The end of an assistant message."""
+    message = {"role": "assistant", "content": [], "stopReason": stop_reason}
+    if error:
+        message["errorMessage"] = error
+    return {"type": "message_end", "message": message}
+
+
+def pi_failure(error: str, *text: str, retry: bool = False) -> list[Any]:
+    """One failed attempt; after the last one (not ``retry``) Pi gives up."""
+    notice = (
+        {"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "errorMessage": error}
+        if retry
+        else {"type": "auto_retry_end", "success": False, "attempt": 1, "finalError": error}
+    )
+    end = ended("error", error)
+    turn_end = {"type": "turn_end", "message": end["message"], "toolResults": []}
+    agent_end = {"type": "agent_end", "messages": [end["message"]], "willRetry": retry}
+    return [START, *text, end, turn_end, agent_end, notice]
+
+
 # ──── The fake process ────
 
 
