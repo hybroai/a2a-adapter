@@ -1,6 +1,7 @@
 """What omp does with a stopped request when it opens the saved session again."""
 
 import asyncio
+import signal
 
 import pytest
 
@@ -194,6 +195,70 @@ async def test_a_request_with_an_answer_stays(tmp_path, entries, leaf):
 )
 async def test_the_usual_note_when_omp_cannot_take_it_out(tmp_path, replies):
     fake, sent = await prompts(tmp_path, scenario([], "job", **replies), "next", stopped=True)
+    assert sent == [_STOPPED_NOTE + "next"]
+
+
+@pytest.fixture
+def no_endless_loop():
+    """A loop that never awaits blocks every asyncio timeout: end it with a signal."""
+
+    def fail(*_):
+        raise AssertionError("omp's reply is read in an endless loop")
+
+    before = signal.signal(signal.SIGALRM, fail)
+    signal.alarm(30)  # far more than the test needs on a loaded machine
+    yield
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, before)
+
+
+@pytest.mark.parametrize(
+    "replies",
+    [
+        {"get_entries": tail([entry("x", "y"), entry("y", "x")], "x")},
+        {"get_entries": tail([{"type": "custom"}, {"type": "custom", "id": "x"}], "x")},
+        {
+            "get_branch_messages": {"data": {"messages": [{"text": "no id"}]}},
+            "get_entries": tail([], None),
+        },
+        {"get_branch_messages": {"data": {"messages": ["job"]}}},
+        {"get_branch_messages": {"data": ["job"]}},
+        {"get_branch_messages": {"data": {"messages": 1}}},
+        {"get_entries": {"data": ["x"]}},
+        {"get_entries": tail(["x"], "x")},
+        {"get_entries": tail(1, "x")},
+        {"get_entries": tail([], ["job"])},
+        {"get_entries": tail([entry(["x"], "job")], "job")},
+        {"get_entries": tail([{"id": "x", "parentId": "job"}], "x")},
+        {"get_entries": tail([{**RESULT, "parentId": "job", "message": "text"}], "r")},
+        {"get_entries": tail([entry("c", "job", role="assistant", stopReason="toolUse")], "c")},
+        {"get_entries": tail([said("c", "job", "toolUse", "text")], "c")},
+        {"get_entries": tail([said("c", "job", "toolUse", {"type": "text", "text": 1})], "c")},
+        {"navigate_tree": {"data": "moved"}},
+    ],
+    ids=[
+        "cycle",
+        "entry without id",
+        "request without id",
+        "request is no object",
+        "requests reply is no object",
+        "requests are no list",
+        "entries reply is no object",
+        "entry is no object",
+        "entries are no list",
+        "end is no id",
+        "id is no text",
+        "entry without type",
+        "message is no object",
+        "message without content",
+        "block is no object",
+        "text is no text",
+        "move reply is no object",
+    ],
+)
+async def test_a_damaged_reply_leaves_the_request_in(tmp_path, replies, no_endless_loop):
+    fake, sent = await prompts(tmp_path, scenario([], "job", **replies), "next", stopped=True)
+    assert len(fake.received("navigate_tree")) == ("navigate_tree" in replies)
     assert sent == [_STOPPED_NOTE + "next"]
 
 

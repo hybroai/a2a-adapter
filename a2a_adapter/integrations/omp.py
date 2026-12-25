@@ -295,15 +295,18 @@ def _is_unanswered(request_id: str, data: dict[str, Any]) -> bool:
     ``data`` is a ``get_entries`` reply for what came after the request. An
     aborted or failed message, also its text, and a tool call without a result
     are no answer: omp normally hides them from the model when it reopens.
+    Raises AttributeError, KeyError or TypeError if the reply is damaged.
     """
+    if not request_id or not isinstance(request_id, str):
+        return False
     entries = {entry.get("id"): entry for entry in data.get("entries") or []}
     at = data.get("leafId")
-    while at in entries:
-        entry = entries[at]
+    # Each entry once: the parents of a damaged session can form a circle.
+    while at is not None and (entry := entries.pop(at, None)) is not None:
         at = entry.get("parentId")
-        if entry.get("type") in ("compaction", "reset_boundary"):
+        if entry["type"] in ("compaction", "reset_boundary"):
             return False  # taking the request out would undo a /compact or /clear
-        if entry.get("type") != "message":
+        if entry["type"] != "message":
             continue
         message = entry.get("message") or {}
         if message.get("role") == "fileMention":
@@ -317,7 +320,7 @@ def _is_unanswered(request_id: str, data: dict[str, Any]) -> bool:
             continue
         if message.get("stopReason") != "toolUse":
             return False
-        for block in message.get("content") or []:
+        for block in message["content"]:
             if block.get("type") == "text" and (block.get("text") or "").strip():
                 return False
     return at == request_id
@@ -612,6 +615,8 @@ class OmpRpcProcess:
                 removed = True
         except OmpCommandError as error:  # an older omp, or a reply over its 1 MiB limit
             logger.warning("omp could not check for a stopped request: %s", error)
+        except (AttributeError, KeyError, TypeError):  # leave a damaged session as it is
+            logger.warning("omp's reply about a stopped request is damaged", exc_info=True)
         return removed
 
     # ──── Requests ────
