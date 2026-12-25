@@ -12,6 +12,7 @@ from a2a_adapter import OmpAdapter, PiAdapter, _image_input
 from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 from a2a_adapter.integrations.omp import OmpRpcError
 from a2a_adapter.integrations.pi import PiRpcError
+from tests.process_helpers import only_conversation
 
 
 def _request(task):
@@ -143,4 +144,4 @@ async def test_close_joins_decoder_and_prevents_dispatch(adapter, monkeypatch):
     assert finished.is_set()
     with pytest.raises(RuntimeError, match="closed"):
         await task
-    assert adapter._rpc is None
+    assert only_conversation(adapter)._rpc is None

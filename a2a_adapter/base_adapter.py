@@ -35,7 +35,7 @@ from .exceptions import AgentTimeoutError, CancelledByAdapterError
 
 logger = logging.getLogger(__name__)
 
-# Why Pi and omp, which hold one session, refuse a second A2A context.
+# Why Pi with a fixed session_id refuses a second A2A context.
 _ONE_CONVERSATION = (
     "This agent serves one conversation at a time and is already in use by another one. "
     "To continue that conversation, send its contextId; for a second one, use another server."

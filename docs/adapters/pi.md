@@ -1,6 +1,7 @@
 # Pi
 
-`PiAdapter` runs Pi as an A2A server. Streaming is supported. Example:
+`PiAdapter` runs Pi as an A2A server, with one Pi session per conversation.
+Streaming is supported. Example:
 [examples/pi_agent.py](../../examples/pi_agent.py).
 
 ## CLI
@@ -44,29 +45,51 @@ image-only messages. Shared limits and failure cases are in
 
 ## Sessions
 
-Pi keeps one long-lived process and its single session (`--session-id`)
-for the working directory. See [../cli.md](../cli.md#session-state).
+Each A2A conversation (`contextId`) has its own Pi process and its own Pi
+session. A new `contextId`, or none, starts a new session that knows nothing
+of the others. A known one continues its session, also after a server
+restart. The sessions of all conversations are in `--session-dir`; see
+[../cli.md](../cli.md#session-state).
 
-The server serves one A2A conversation: the first `contextId` it receives,
-until it restarts. A message with another `contextId`, or with none, fails
-with a message that the agent is already in use by another conversation.
-After a restart, the next conversation continues the same saved session. For
-a second conversation, run another server with its own `--session-id` or
-`--session-dir`.
+- At most 8 turns run at the same time. A message over that waits until one
+  of them has ended. Messages of one conversation always run one by one.
+- At most 4 processes without a running turn stay open, each for up to 10
+  minutes. The next message of a closed one starts Pi again on the same
+  session, which takes under a second.
+- Closing an idle process also stops programs Pi started in the background
+  that it still owns, for example a dev server.
+- All conversations work in the same `--cwd` folder and as the same user.
+  Separate sessions are not a security boundary.
+- A Pi process takes about 150 MB of memory.
+- Pi reads the start of every session file at each start, so it starts more
+  slowly once there are thousands of conversations. The adapter never deletes
+  a session.
+- Two servers must not share a `--session-dir`.
+
+With `--session-id <id>` the server has one fixed session and serves one
+conversation: the first `contextId` it receives, until it restarts. A message
+of another conversation fails with a message that the agent is already in use.
+
+**After an upgrade from 0.4 or earlier**, conversations start with new
+sessions. The old session is still there, and this continues it for one
+conversation: `a2a-adapter pi --session-id a2a-pi-agent`. In Python,
+`enforce_single_context=False` puts all conversations into that session.
 
 ## Cancel
 
-A cancel or a turn timeout stops Pi and the commands it runs. The next
-message starts Pi again on the same session. It begins with a short note that
-the previous request was stopped, so that Pi does not answer that request
-again. This also happens after a crash. A message that starts with `/`, also a
-path, is sent unchanged, and the note waits for the next other message. A
-server restart forgets it.
+A cancel or a turn timeout stops the Pi process of that conversation and the
+commands it runs. Other conversations go on. The next message of the
+conversation starts Pi again on the same session. It begins with a short
+note that the previous request was stopped, so that Pi does not answer that
+request again. This also happens after a crash. A message that starts with
+`/`, also a path, is sent unchanged, and the note waits for the next other
+message. A server restart forgets it.
 
-A process keeps running if the
-command that started it has already exited (for example `npm run dev &`).
+A process keeps running if the command that started it has already exited
+(for example `npm run dev &`).
 
 ## Configuration
 
-Pi reads its own settings and installed extensions. It keeps one process
-running, so restart the server after changing Pi's config.
+Pi reads its own settings and installed extensions when a process starts.
+Processes stay open between messages, so restart the server after changing
+Pi's config.

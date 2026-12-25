@@ -24,6 +24,7 @@ from a2a_adapter.integrations.pi import (
 )
 from a2a_adapter.loader import load_adapter
 from a2a_adapter.server import build_agent_card
+from tests.process_helpers import only_conversation
 
 PI_VERSION = "1.10.0"
 VISION_MODEL = {"provider": "p", "id": "vision", "input": ["text", "image"]}
@@ -454,7 +455,7 @@ async def test_pi_image_turn_timeout_is_agent_timeout_and_recovers(tmp_path):
                 "", context_id="c", context=_ctx(Part(raw=_png(), media_type="image/png"))
             )
         assert first.returncode is not None
-        assert adapter._rpc is None
+        assert only_conversation(adapter)._rpc is None
         assert await adapter.invoke("after", context_id="c") == "plain"
 
 
@@ -694,11 +695,13 @@ async def test_image_model_check_bounds_blocked_drain(tmp_path):
     with patch(
         "a2a_adapter.integrations.pi.create_subprocess_exec", AsyncMock(return_value=process)
     ):
-        await adapter._ensure_started()
+        await adapter._enter("c")._ensure_started()
         process.stdin.drain = asyncio.Event().wait
         async with asyncio.timeout(2):
             with pytest.raises(AgentTimeoutError):
-                await adapter.invoke("", context=_ctx(Part(raw=_png(), media_type="image/png")))
+                await adapter.invoke(
+                    "", context_id="c", context=_ctx(Part(raw=_png(), media_type="image/png"))
+                )
     assert process.returncode is not None
     assert not any(c["type"] == "prompt" for c in process.commands)
 
@@ -877,7 +880,7 @@ async def test_pi_paused_stream_can_close_and_release(tmp_path):
         assert process.returncode is not None
         await stream.aclose()
         await adapter.close()
-        assert not adapter._active_task_id
+        assert not only_conversation(adapter)._active_task_id
 
 
 def test_pi_timeout_exception_is_safe():

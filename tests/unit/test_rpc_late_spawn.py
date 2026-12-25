@@ -13,6 +13,7 @@ from a2a_adapter.base_adapter import _spawn_owned
 from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError
 from a2a_adapter.integrations.omp import OmpAdapter, OmpRpcProcess
 from a2a_adapter.integrations.pi import PiAdapter, PiRpcProcess
+from tests.process_helpers import only_conversation
 
 
 def _png() -> bytes:
@@ -110,7 +111,7 @@ async def test_stop_joins_inflight_image_startup(tmp_path, adapter_type, module,
         async with asyncio.timeout(3), adapter:
             turn = asyncio.create_task(adapter.invoke("", context=ctx))
             await entered.wait()
-            check = adapter._checking_request
+            check = only_conversation(adapter)._checking_request
             assert check is not None
             first = asyncio.create_task(stop_turn())
             await asyncio.sleep(0)
@@ -126,7 +127,7 @@ async def test_stop_joins_inflight_image_startup(tmp_path, adapter_type, module,
             error = CancelledByAdapterError if stop == "cancel" else RuntimeError
             with pytest.raises(error, match="cancelled" if stop == "cancel" else "closed"):
                 await turn
-            assert not adapter._cancelled_tasks and adapter._rpc is None
+            assert not adapter._cancelled_tasks and only_conversation(adapter)._rpc is None
 
 
 @pytest.mark.parametrize("kind", ["pi", "omp"])
@@ -185,5 +186,5 @@ async def test_late_spawn_is_killed_when_image_start_times_out(tmp_path, kind):
                 await task
 
     assert process.killed and process.returncode == -9
-    assert adapter._rpc is None
+    assert only_conversation(adapter)._rpc is None
     assert adapter._cancelled_tasks == set()

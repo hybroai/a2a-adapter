@@ -5,8 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, closing
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+    closing,
+)
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -243,10 +248,15 @@ async def await_image_worker(worker: asyncio.Future[_T]) -> _T:
 
 
 class RpcTurnGate:
-    """Serialize RPC turns. Image queueing and preparation are interruptible."""
+    """Serialize RPC turns. Image queueing and preparation are interruptible.
 
-    def __init__(self) -> None:
+    ``place`` returns the context manager of a turn's place among the running
+    ones. It is entered after the lock, so a queued turn takes no place.
+    """
+
+    def __init__(self, place: Callable[[], AbstractAsyncContextManager[None]]) -> None:
         self._lock = asyncio.Lock()
+        self._place = place
         self._pending: dict[str, asyncio.Task] = {}
         self._closed = False
 
@@ -271,7 +281,7 @@ class RpcTurnGate:
         timeout: float | None,
     ) -> AsyncIterator[tuple[str, tuple[dict[str, str], ...], float | None]]:
         if not has_attachments(context):
-            async with self._lock:
+            async with self._lock, self._place():
                 yield text, (), None
             return
         if not policy.enabled:
@@ -290,11 +300,12 @@ class RpcTurnGate:
 
         async def prepare() -> tuple[dict[str, str], ...]:
             async with asyncio.timeout_at(deadline):
-                # Queue before decoding: only one turn retains encoded images.
+                # Queue before decoding: only running turns retain encoded images.
                 await stack.enter_async_context(self._lock)
+                await stack.enter_async_context(self._place())
                 return await await_image_worker(asyncio.create_task(asyncio.to_thread(encode)))
 
-        # Keep the lock through the turn but never put the caller's yield
+        # Keep the lock and the place through the turn but never put the caller's yield
         # inside timeout_at, nor cancel the consumer while it handles a chunk.
         async with AsyncExitStack() as stack:
             task = asyncio.create_task(prepare())

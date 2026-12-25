@@ -14,6 +14,7 @@ from a2a_adapter import OmpAdapter, PiAdapter, _image_input
 from a2a_adapter.base_adapter import _STOPPED_NOTE
 from a2a_adapter.exceptions import CancelledByAdapterError
 from a2a_adapter.integrations import omp, pi
+from tests.process_helpers import only_conversation
 
 
 class ScriptedRpc:
@@ -166,10 +167,12 @@ async def test_a_failed_cleanup_does_not_lose_the_note(adapter, sent, monkeypatc
     stream = adapter.stream("crash", context_id="ctx")
     await stream.__anext__()
     with monkeypatch.context() as patch:
-        patch.setattr(adapter._rpc, "close", AsyncMock(side_effect=OSError("close failed")))
+        patch.setattr(
+            only_conversation(adapter)._rpc, "close", AsyncMock(side_effect=OSError("close failed"))
+        )
         with pytest.raises(OSError, match="close failed"):
             await stream.__anext__()
-    assert adapter._rpc is None  # kept, its error would fail every later message
+    assert only_conversation(adapter)._rpc is None  # kept, its error would fail every later message
     await run(adapter, "second")
     assert sent == ["crash", _STOPPED_NOTE + "second"]
 

@@ -140,9 +140,32 @@ and start the next one only then: also when repeated cancels ended the turn
 earlier, two processes never write one session.
 A stopped request stays unanswered in the session, and Pi and omp answer it again
 after the restart. So after a cancel, timeout or crash both adapters put a fixed
-note (`_STOPPED_NOTE`) before the next message. Slash commands go out unchanged;
-the note then waits for the next other message, and stays until a turn that
+note (`_STOPPED_NOTE`) before the next message of that conversation. Slash
+commands go out unchanged; the note then waits for the next other message, and stays until a turn that
 carried it has finished. It is kept in memory only: a server restart forgets it.
+
+Pi and omp run one process and one session per A2A conversation
+(`integrations/_rpc_pool.py`). `RpcPoolAdapter`, the base of both adapters, maps
+a context to a conversation object (`_PiConversation`, `_OmpConversation`), which
+owns the process, the turn gate and the stopped-request note:
+
+- The session name is a digest of the `contextId` (`digest_name`): Pi's
+  `--session-id`, or a folder in omp's `session_dir`. So no list is stored, and a
+  context finds its session after a restart. A message without a context gets a
+  random name. `enforce_single_context=False` gives all contexts one name, and
+  Pi's `session_id` fixes the name and refuses a second context.
+- A turn takes the conversation's gate, then one of `_MAX_RUNNING` (8) places,
+  then the startup lock. A queued turn of the same conversation takes no place.
+- A process whose turn has ended is idle: it is closed after `_IDLE_SECONDS`
+  (600), or earlier when `_MAX_IDLE` (4) others became idle after it. The close
+  holds the startup lock, so a message that arrives meanwhile waits for it and
+  then starts a new process.
+- `kill_children_now()` also marks the adapter as closed. The server drains
+  after Ctrl+C, and a freed place would otherwise start a waiting message.
+- Conversation objects stay after their process is closed; over `_MAX_SESSIONS`
+  the least recently used ones without a turn or process are dropped. That loses
+  their note, never their session.
+
 A cancel that finds no running CLI queues a per-task marker; the executor
 calls `_release_task(task_id)` once the task's `execute()` and `cancel()`
 have both finished, so unconsumed markers do not pile up. Adapters that keep
@@ -283,7 +306,7 @@ It does not run a native agent or validate model inference.
 ### Pi and omp RPC inline images
 
 The turn gate queues image requests **before** decoding, under their original
-deadline. Cancelling a queued request does not abort the active session.
+deadline, first for the conversation's turn and then for a place. Cancelling a queued request does not abort the active session.
 Closing waits for any in-flight decoder. Both writers recheck time while
 holding the write lock; even completed turns cannot deliver buffered image
 responses after their deadline.
@@ -297,7 +320,7 @@ sends a prompt. Closing during the check reports shutdown, not a model error.
 Pi's deadline callback, prompt and shutdown join the same process teardown.
 
 `PiAdapter` and `OmpAdapter` apply the same shared MIME/count/bytes/decoder
-policy under the turn lock before starting the RPC process. Text comes
+policy under the turn lock, holding a place, before starting the RPC process. Text comes
 from the current request's `get_user_input()` joining rules, not the separate
 `user_input` argument; Pi and omp send text first and then the ordered image
 blocks (`{type: "image", data, mimeType}`) in one prompt JSON frame. A pure
@@ -488,8 +511,8 @@ Each adapter extends `BaseA2AAdapter` with framework-specific logic:
 | `OpenClawAdapter` | Subprocess exec + JSON parse + cancel (kill); with `media_output`, public `https` media references become URL parts | No |
 | `HermesAdapter` | Gateway pattern: `SessionDB` + `AIAgent.run_conversation()` in a thread pool; requires Hermes on `PYTHONPATH`. A canceled run keeps its conversation's lock until its thread ends, so the next message waits, with no limit, for a tool call that has not returned | Yes (callback → queue) |
 | `OllamaAdapter` | Wraps `OllamaClient` HTTP client (`/api/chat`) | Yes (NDJSON streaming) |
-| `PiAdapter` | One persistent `pi --mode rpc` process and session | Yes (JSONL events) |
-| `OmpAdapter` | One persistent `omp --mode rpc` process and session; the stdout reader drives each turn's state, one abort per turn, then a kill | Yes (JSONL events) |
+| `PiAdapter` | One `pi --mode rpc` process and session per conversation, kept open between turns | Yes (JSONL events) |
+| `OmpAdapter` | One `omp --mode rpc` process and session per conversation, kept open between turns; the stdout reader drives each turn's state, one abort per turn, then a kill | Yes (JSONL events) |
 | `DeepSeekHarnessAdapter` | One `deepseek-harness-sdk` runtime (`dsh` over stdio JSON-RPC) on a single worker thread; one durable session per `context_id`; streams each assistant message | Yes |
 | `DeepSeekHarnessHeadlessAdapter` | `dsh --profile headless` subprocess, task on stdin; stateless by design, every turn is a fresh dsh session | No |
 | `CallableAdapter` | Direct function call | Optional |
@@ -538,6 +561,7 @@ a2a_adapter/
     ├── hermes.py        # HermesAdapter (Hermes Agent gateway pattern)
     ├── deepseek_harness.py  # DeepSeekHarnessAdapter (DeepSeek Harness SDK runtime)
     ├── deepseek_harness_headless.py  # DeepSeekHarnessHeadlessAdapter (stateless dsh CLI)
+    ├── _rpc_pool.py     # RpcPoolAdapter: the conversations of Pi and omp, their processes and limits
     ├── omp.py           # OmpAdapter (oh-my-pi) and its persistent JSONL RPC runtime
     └── pi.py            # PiAdapter and internal persistent JSONL RPC runtime
 ```

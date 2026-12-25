@@ -121,6 +121,12 @@ def kill_pids(tmp_path: Path) -> None:
             os.kill(pid, signal.SIGKILL)
 
 
+def only_conversation(adapter):
+    """The one conversation a Pi or omp adapter has: its process, turn gate and state."""
+    (conversation,) = adapter._conversations.values()
+    return conversation
+
+
 async def cancel_and_wait(task: asyncio.Task | None, timeout: float = 5) -> None:
     if task is None:
         return

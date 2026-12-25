@@ -65,8 +65,8 @@ export ANTHROPIC_API_KEY="your-key"
 | `claude_code_agent.py` | Claude Code | Yes | 9010 | Claude Code CLI -> A2A server (streaming, multi-turn) |
 | `codex_agent.py` | Codex | - | 9011 | Codex CLI -> A2A server (multi-turn) |
 | `antigravity_agent.py` | Antigravity CLI | Yes | 9014 | Antigravity CLI (agy) -> A2A server (streaming, multi-turn) |
-| `pi_agent.py` | Pi | Yes | 9012 | One persistent Pi RPC session -> A2A server |
-| `omp_agent.py` | omp (oh-my-pi) | Yes | 9015 | One persistent omp RPC session -> A2A server |
+| `pi_agent.py` | Pi | Yes | 9012 | Pi RPC, one session per conversation -> A2A server |
+| `omp_agent.py` | omp (oh-my-pi) | Yes | 9015 | omp RPC, one session per conversation -> A2A server |
 | `custom_adapter.py` | Custom | - | 8003 | Custom BaseA2AAdapter (sentiment analyzer) |
 | `single_agent_client.py` | httpx | - | - | **Client**: test any A2A agent |
 | `quickstart.py` | Mixed | - | 9000 | Quick start: callable, n8n, custom |

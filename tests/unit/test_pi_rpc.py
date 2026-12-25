@@ -629,7 +629,7 @@ async def test_adapter_kill_children_now_kills_pi_group(tmp_path):
         rpc = _rpc(tmp_path, timeout=0.2)
         rpc._process = proc
         adapter = PiAdapter(working_dir=str(tmp_path))
-        adapter._rpc = rpc
+        adapter._enter("c")._rpc = rpc
         adapter.kill_children_now()
         assert await wait_dead(grandchild), "grandchild survived kill_children_now()"
         assert await wait_dead(leader), "Pi survived kill_children_now()"

@@ -41,17 +41,15 @@ def adapter_for(run, label, **options):
     return serve.call_args.args[0]
 
 
-def test_omp_uses_server_model_and_reopens_only_the_main_session(live):
+def test_omp_uses_server_model_and_a_session_per_check(live):
     run = make_run(live, "omp", "--model", "vendor/name", "--", "--thinking", "high")
     main = adapter_for(run, "main")
     assert main.model == "vendor/name"
     assert main.cli_args == ["--thinking", "high"]
-    assert run.context("send") == run.context("session") == run.context("cancel")
-    assert Path(main.session_dir).is_relative_to(run.dir)
-    assert adapter_for(run, "restart").session_dir == main.session_dir
-    bad = adapter_for(run, "error-model", model="invalid")
-    assert bad.model == "invalid"
-    assert bad.session_dir != main.session_dir
+    # A remembered model or a canceled tool of one check cannot change the next one.
+    assert len({run.context(name) for name in ("session", "cancel", "error-model")}) == 3
+    assert Path(run.env()["XDG_STATE_HOME"]).is_relative_to(run.dir)
+    assert adapter_for(run, "error-model", model="invalid").model == "invalid"
 
 
 def test_agy_forwards_native_model_without_inherited_permission_bypass(live, monkeypatch):

@@ -78,8 +78,9 @@ Send at most 10 images, 3 MiB each and 16 MiB total before base64, up to
 
 Pi and omp image JSON frames use a 64 MiB project input cap. Pi raises
 its stdout reader limit to 128 MiB for image mode. These are safety
-limits, not protocol guarantees. Provider limits may be lower, especially
-with conversation history.
+limits, not protocol guarantees. Up to 8 conversations can run a turn at the
+same time, each with images of its own in memory. Provider limits may be
+lower, especially with conversation history.
 
 Pi, omp, and Claude image turns do not retry after acceptance. Pi and omp
 discard stderr for the lifetime of an image-enabled process, so a later

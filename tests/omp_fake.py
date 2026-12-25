@@ -35,6 +35,7 @@ string ``"$PROMPT"`` is replaced by the current prompt id), ``result``
 (``session_settled``), ``abort_reply`` (``{}`` or ``{"success": false}``),
 ``sleep``, ``wait`` (a command matching the given keys, received after the
 current prompt), ``until_abort`` (end the script once an abort arrives),
+``until_file`` (wait until the named file exists in ``$OMP_FAKE_DIR``),
 ``hang``, ``exit``, ``batch`` (the frames of the inner actions in one write),
 ``spawn_detached`` / ``spawn_inherit`` (a 60 s sleep in a session of its
 own, with its pid written to the named file; ``spawn_inherit`` keeps the
@@ -85,6 +86,20 @@ _command_groups: list[int] = []  # the running spawn_moved commands
 
 
 # ──── The fake process ────
+
+
+def _publish(path: Path, pid: int) -> None:
+    """Write *pid* in one step; two fakes may do it at the same time."""
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(str(pid))
+    os.replace(temporary, path)
+
+
+def _session_id() -> str:
+    """Pi opens the session of its ``--session-id``."""
+    if "--session-id" in sys.argv:
+        return sys.argv[sys.argv.index("--session-id") + 1]
+    return "fake-session"
 
 
 class _Fake:
@@ -190,6 +205,9 @@ class _Fake:
             elif "until_abort" in action:
                 self.wait_for({"type": "abort"}, start)
                 return
+            elif "until_file" in action:
+                while not (self.dir / action["until_file"]).exists():
+                    time.sleep(0.02)
             elif "hang" in action:
                 while True:
                     time.sleep(60)
@@ -209,8 +227,7 @@ class _Fake:
                     **streams,
                 )
                 path = self.dir / name
-                path.with_suffix(".tmp").write_text(str(child.pid))
-                os.replace(path.with_suffix(".tmp"), path)
+                _publish(path, child.pid)
             elif "spawn_moved" in action:
                 name = action["spawn_moved"]
                 null = subprocess.DEVNULL
@@ -293,7 +310,7 @@ class _Fake:
             self.emit([self.response(request_id, "get_state", success=False, error="busy")])
             return
         data = {
-            "sessionId": "fake-session",
+            "sessionId": _session_id(),
             "sessionFile": str(self.dir / "session.jsonl"),
             "isSettled": bool(answer),
             "model": model,
@@ -311,7 +328,7 @@ class _Fake:
             data = {
                 "cancelled": spec.get("cancelled", False),
                 "resumed": spec.get("resumed", False),
-                "sessionId": "fake-session",
+                "sessionId": _session_id(),
                 "sessionFile": str(self.dir / "session.jsonl"),
             }
             frame = self.response(command.get("id"), "open_session", data=data)
@@ -340,8 +357,7 @@ def _main() -> None:
     (directory / "argv.json").write_text(json.dumps(sys.argv[1:]))
     with open(directory / "pids", "a") as pids:
         pids.write(f"{os.getpid()}\n")
-    (directory / "pid.tmp").write_text(str(os.getpid()))
-    os.replace(directory / "pid.tmp", directory / "pid")
+    _publish(directory / "pid", os.getpid())
 
     def on_term(*_: Any) -> None:
         (directory / "sigterm").touch()

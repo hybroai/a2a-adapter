@@ -1,4 +1,4 @@
-"""Tests for the single-process, single-session Pi adapter."""
+"""Tests for the Pi adapter: one conversation, on one Pi process and session."""
 
 import asyncio
 import os
@@ -9,10 +9,11 @@ import httpx
 import pytest
 
 from a2a_adapter.base_adapter import default_state_dir
-from a2a_adapter.exceptions import CancelledByAdapterError, UserFacingError
+from a2a_adapter.exceptions import CancelledByAdapterError
 from a2a_adapter.integrations.pi import PiAdapter, PiTurnAbortedError
 from a2a_adapter.loader import load_adapter
 from a2a_adapter.server import to_a2a
+from tests.process_helpers import only_conversation
 
 
 def _context(task_id: str) -> MagicMock:
@@ -86,6 +87,10 @@ class TestPiAdapter:
         assert not a.session_dir.startswith(str(proj_a) + os.sep)
         assert a.session_dir != b.session_dir
 
+    def test_an_empty_session_id_is_refused(self, tmp_path):
+        with pytest.raises(ValueError, match="session_id"):
+            PiAdapter(working_dir=str(tmp_path), session_id="")
+
     def test_explicit_session_dir_wins(self, tmp_path):
         a = PiAdapter(working_dir=str(tmp_path), session_dir=str(tmp_path / "s"))
         assert a.session_dir == str(tmp_path / "s")
@@ -109,22 +114,6 @@ class TestPiAdapter:
         ]
 
         assert chunks == ["hello", " world"]
-
-    @pytest.mark.asyncio
-    async def test_rejects_a_different_a2a_context(self, adapter, fake_rpc, caplog):
-        await adapter.invoke("first", context_id="ctx-1", context=_context("task-1"))
-
-        with pytest.raises(UserFacingError, match="one conversation at a time") as invoked:
-            await adapter.invoke("second", context_id="ctx-2", context=_context("task-2"))
-        with pytest.raises(UserFacingError) as streamed:
-            async for _ in adapter.stream("third", context_id="ctx-2", context=_context("task-3")):
-                pass
-
-        assert str(invoked.value) == str(streamed.value)
-        assert "ctx-" not in str(invoked.value)
-        assert "'ctx-1'" in caplog.text and "'ctx-2'" in caplog.text
-        assert await adapter.invoke("on", context_id="ctx-1", context=_context("task-4"))
-        assert fake_rpc.prompt_calls == ["first", "on"]
 
     @pytest.mark.asyncio
     async def test_same_process_turns_are_serialized(self, adapter, fake_rpc):
@@ -269,7 +258,7 @@ class _LostPiRpcProcess(FakePiRpcProcess):
         self.rpc_held_during_close = False
 
     async def close(self) -> None:
-        self.rpc_held_during_close = self.adapter is not None and self.adapter._rpc is self
+        self.rpc_held_during_close = only_conversation(self.adapter)._rpc is self
         await super().close()
 
     async def prompt(self, message: str) -> AsyncIterator[str]:
@@ -293,13 +282,13 @@ async def test_stream_closes_a_dead_rpc_before_dropping_it(tmp_path, raise_lost)
     lost.adapter = adapter
     if raise_lost:
         with pytest.raises(PiProcessLostError):
-            await adapter.invoke("hi")
+            await adapter.invoke("hi", "ctx")
     else:
-        assert await adapter.invoke("hi") == "partial"
+        assert await adapter.invoke("hi", "ctx") == "partial"
     assert lost.close_calls == 1
     assert lost.rpc_held_during_close, "kill_children_now() must still reach it while closing"
-    assert adapter._rpc is None
-    assert await adapter.invoke("again") == "ok"
+    assert only_conversation(adapter)._rpc is None
+    assert await adapter.invoke("again", "ctx") == "ok"
 
 
 async def test_stream_cancelled_while_closing_a_dead_rpc_still_closes_it(tmp_path):

@@ -1541,7 +1541,9 @@ class TestOmpCancelThroughHandler:
             if timed_out:
                 await fake.wait_received("abort")
             if order == "adapter-first":
-                context = SimpleNamespace(task_id=adapter._active_task_id)
+                context = SimpleNamespace(
+                    task_id=process_helpers.only_conversation(adapter)._active_task_id
+                )
                 early.append(asyncio.create_task(adapter.cancel(context=context)))
                 await fake.wait_received("abort")
 

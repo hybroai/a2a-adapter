@@ -71,8 +71,6 @@ class Profile:
     model_option: str | None = None
     # Native args that let the agent run JOB, used by cancel and timeout.
     tool_args: tuple[str, ...] = ()
-    # Pi and omp bind the server to the first context_id they see.
-    single_context: bool = False
     # Keeps one runtime process alive between turns (Pi/omp RPC, dsh runtime).
     persistent: bool = False
     # cli.py rejects native args after "--" for dsh.
@@ -89,10 +87,8 @@ PROFILES: dict[str, Profile] = {
     ),
     "codex": Profile("codex", streaming=False, model_flag="--model"),
     "antigravity": Profile("agy", streaming=True, model_flag="--model"),
-    "pi": Profile("pi", streaming=True, model_flag="--model", single_context=True, persistent=True),
-    "omp": Profile(
-        "omp", streaming=True, model_option="--model", single_context=True, persistent=True
-    ),
+    "pi": Profile("pi", streaming=True, model_flag="--model", persistent=True),
+    "omp": Profile("omp", streaming=True, model_option="--model", persistent=True),
     "openclaw": Profile("openclaw", streaming=False),
     "dsh": Profile(
         "dsh",
@@ -274,7 +270,6 @@ class Run:
         # Codex refuses to run outside a git repository.
         subprocess.run(["git", "init", "-q", str(self.workspace)], check=False)
         self.tag = secrets.token_hex(4)
-        self.shared_context = f"verify-live-{self.tag}"
         self.markers: list[str] = []
         self.servers: list[Server] = []
         self.teardown_leftovers: list[str] = []
@@ -283,8 +278,6 @@ class Run:
         self.gaps: list[str] = []
 
     def context(self, name: str) -> str:
-        if self.profile.single_context:
-            return self.shared_context
         return f"verify-live-{name}-{self.tag}"
 
     def marker(self) -> str:
@@ -315,16 +308,10 @@ class Run:
             env["DSH_HOME"] = str(self.dir / "dsh")
         return env
 
-    def server_args(self, label: str) -> list[str]:
-        """Only a restart should reopen a previous Pi/omp RPC session."""
-        if self.profile.single_context:
-            session = "main" if label == "restart" else label
-            options = ["--session-dir", str(self.dir / self.adapter / session)]
-            if self.adapter == "pi":
-                options += ["--session-id", self.shared_context]
-            return options
+    def server_args(self) -> list[str]:
+        """OpenClaw's default session is random per server; a restart must find it again."""
         if self.adapter == "openclaw":
-            return ["--session-id", self.shared_context]
+            return ["--session-id", f"verify-live-{self.tag}"]
         return []
 
     def model_args(self, model: str | None) -> tuple[list[str], list[str]]:
@@ -354,7 +341,7 @@ class Run:
             self,
             label,
             timeout=timeout or self.args.agent_timeout,
-            options=[*self.server_args(label), *server_opts],
+            options=[*self.server_args(), *server_opts],
             native=native_args,
         )
 

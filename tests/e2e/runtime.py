@@ -19,8 +19,13 @@ import httpx
 from a2a_adapter.base_adapter import _STOPPED_NOTE
 from tests.omp_fake import FakeOmp
 
-from .cli_lifecycle import rpc_executable, scenario_antigravity, scenario_pi
-from .contracts import expect_card, expect_one_conversation, expect_reply, raw_part
+from .cli_lifecycle import (
+    check_parallel_conversations,
+    rpc_executable,
+    scenario_antigravity,
+    scenario_pi,
+)
+from .contracts import expect_card, expect_reply, raw_part
 from .gateways import scenario_dsh, scenario_dsh_headless, scenario_openclaw
 from .harness import (
     CARD_PATH,
@@ -256,7 +261,7 @@ async def scenario_codex(ws: Workspace) -> None:
 
 
 async def scenario_omp(ws: Workspace) -> None:
-    """One persistent RPC process across turns; a cancel, a crash or a timeout replaces it."""
+    """One RPC process across a conversation; a cancel, a crash or a timeout replaces it."""
     fake = FakeOmp(ws.root)
     executable = rpc_executable(ws, fake)
     fake.scenario = {
@@ -271,6 +276,14 @@ async def scenario_omp(ws: Workspace) -> None:
             ],
             "crash": [{"reply": {}}, {"exit": 1}],
             "hang": [{"reply": {}}, {"spawn_detached": "child-hang"}, {"until_abort": True}],
+            "hold": [
+                {"reply": {}},
+                {"delta": "held "},
+                {"until_file": "go"},
+                {"delta": "on"},
+                {"result": {"status": "completed"}},
+                {"settled": True},
+            ],
         }
     }
     ws.track_pids(fake.dir / "child")
@@ -284,9 +297,6 @@ async def scenario_omp(ws: Workspace) -> None:
             await expect_reply(client, "first", "ok", context_id=context)
             await expect_reply(client, "second", "ok", context_id=context)
             expect(len(fake.pids) == 1, f"expected one omp process, got {fake.pids}")
-
-        async with check("omp: a second conversation fails with the reason; the first goes on"):
-            await expect_one_conversation(client, context, "ok")
 
         async with check(
             "omp: cancel mid-stream kills omp and its tool; the next turn restarts it"
@@ -335,6 +345,9 @@ async def scenario_omp(ws: Workspace) -> None:
             expect(await server.stop(), f"server did not stop on SIGINT in {STOP_TIMEOUT}s")
             alive = await ws.wait_dead(fake.pids)
             expect(not alive, f"omp processes still alive after shutdown: {alive}")
+
+    args = cli_args("omp", ws, executable=executable)
+    await check_parallel_conversations(ws, args, fake, "omp", "--session-dir", "ok")
 
 
 async def scenario_timeout(ws: Workspace) -> None:

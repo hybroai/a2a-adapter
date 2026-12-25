@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import uuid
 
 import httpx
 
@@ -65,7 +66,7 @@ async def expect_user_error(client: httpx.AsyncClient, text: Prompt, message: st
 
 
 async def expect_one_conversation(client: httpx.AsyncClient, context: str, expected: str) -> None:
-    """Pi and omp refuse a second conversation, say why, and go on with the first."""
+    """Pi with a fixed session refuses a second conversation, says why, and goes on."""
     reason = (
         "This agent serves one conversation at a time and is already in use by another one. "
         "To continue that conversation, send its contextId; for a second one, use another server."
@@ -73,6 +74,15 @@ async def expect_one_conversation(client: httpx.AsyncClient, context: str, expec
     await expect_user_error(client, "second conversation", reason, context_id="second")
     # Without a contextId, A2A starts a new conversation.
     await expect_user_error(client, "no context", reason)
+    await expect_reply(client, "first conversation", expected, context_id=context)
+
+
+async def expect_separate_conversations(
+    client: httpx.AsyncClient, context: str, expected: str
+) -> None:
+    """Another conversation, also one without a contextId, is answered; the first goes on."""
+    await expect_reply(client, "second conversation", expected, context_id=uuid.uuid4().hex)
+    await expect_reply(client, "no context", expected)
     await expect_reply(client, "first conversation", expected, context_id=context)
 
 

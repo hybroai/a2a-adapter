@@ -86,14 +86,10 @@ new child of the server survives the cancel or timeout.
 | `claude` | streams; driver adds `--allowedTools=Bash(./job.sh:*)` so `claude -p` may run that script (nothing else is allowed) |
 | `codex` | `streaming=false`: `stream` passes when the server rejects it with `-32004`; `cancel` uses `SendMessage` with `returnImmediately` |
 | `antigravity` | streams; uses `agy` with native `--model`; a separate conversation per context. Headless auto mode can run shell commands and edit files without asking. Restrictive modes may prevent the sleep probe. |
-| `pi` | streams; a single context per server, with `--session-id` and a private `--session-dir`. A cancel stops the RPC process and the next message starts it again; only the `sleep` marker is checked, not the process. |
-| `omp` | streams; persistent RPC and a single context like Pi, stopped by a cancel and checked in the same way, but only `--session-dir`. `--model provider/id` is a server option. Tools run without prompting by default. To avoid paid background requests, disable `providers.cacheWarming` in omp settings or pass `-- --config /absolute/path/to/overlay.yml` with that setting disabled. |
+| `pi` | streams; one RPC process and session per context. A cancel stops the process and the next message starts it again; only the `sleep` marker is checked, not the process. |
+| `omp` | streams; one RPC process and session per context like Pi, stopped by a cancel and checked in the same way. `--model provider/id` is a server option. Tools run without prompting by default. To avoid paid background requests, disable `providers.cacheWarming` in omp settings or pass `-- --config /absolute/path/to/overlay.yml` with that setting disabled. |
 | `openclaw` | `streaming=false` as for codex; `error-model` skipped (no confirmed model flag); driver passes `--session-id`, because the default is random per server and a restart would start a new session |
 | `dsh` | streams; native args are rejected, so `error-flag` is skipped and `--model` is a server option. A fresh `DSH_HOME` replaces any inherited one; use `DEEPSEEK_API_KEY` rather than relying on config in that home. The runtime is persistent, so only the marker is checked. |
-
-Pi and omp reuse the main session directory for the restart check only.
-Timeout and error probes get their own directories so a remembered model or
-a canceled tool cannot change the next probe.
 
 ## Before a release
 
