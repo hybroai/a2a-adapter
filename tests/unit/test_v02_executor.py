@@ -212,22 +212,12 @@ async def test_execute_streaming_basic():
         await executor.execute(ctx, queue)
 
         updater_instance.start_work.assert_awaited_once()
-        # 3 chunks → 3 add_artifact calls
-        assert updater_instance.add_artifact.await_count == 3
         updater_instance.complete.assert_awaited_once()
 
-        # First chunk: append=False, rest: append=True
+        # One call per chunk and the one that closes the artifact.
         calls = updater_instance.add_artifact.call_args_list
-        assert (
-            calls[0].kwargs.get("append", calls[0][1].get("append") if len(calls[0]) > 1 else None)
-            is not True
-            or calls[0] == calls[0]
-        )  # first call
-        # Verify first chunk has append=False (not True)
-        first_call_kwargs = calls[0][1] if len(calls[0]) > 1 else calls[0].kwargs
-        assert (
-            first_call_kwargs.get("append") is False or first_call_kwargs.get("append") is not True
-        )
+        assert [c.kwargs["append"] for c in calls] == [False, True, True, True]
+        assert [c.kwargs["last_chunk"] for c in calls] == [False, False, False, True]
 
 
 @pytest.mark.asyncio
@@ -323,10 +313,10 @@ async def test_execute_stream_error():
 
 @pytest.mark.asyncio
 async def test_execute_stream_cancelled_sends_nothing_more():
-    """A stream cancelled by the adapter must not flush its held-back chunk.
+    """A stream cancelled by the adapter must not close its artifact.
 
-    cancel() has already emitted the canceled state, so an artifact sent now
-    would follow the task's terminal state.
+    cancel() has already emitted the canceled state, so a closing piece sent
+    now would follow the task's terminal state.
     """
     adapter = CancelledStreamAdapter()
     executor = AdapterAgentExecutor(adapter)
@@ -340,7 +330,8 @@ async def test_execute_stream_cancelled_sends_nothing_more():
 
         await executor.execute(ctx, queue)
 
-        updater_instance.add_artifact.assert_not_awaited()
+        updater_instance.add_artifact.assert_awaited_once()
+        assert updater_instance.add_artifact.call_args.kwargs["last_chunk"] is False
         updater_instance.failed.assert_not_awaited()
         updater_instance.complete.assert_not_awaited()
 
@@ -576,7 +567,7 @@ async def test_stream_input_required_closes_artifact_then_reports_input_required
     updater = await _run_with_updater(adapter, observer)
 
     calls = updater.add_artifact.call_args_list
-    assert [c.args[0][0].text for c in calls] == ["draft ", "ready"]
+    assert [c.args[0][0].text for c in calls] == ["draft ", "ready", ""]
     assert calls[-1].kwargs["last_chunk"] is True
     updater.requires_input.assert_awaited_once()
     updater.complete.assert_not_awaited()
@@ -600,7 +591,7 @@ async def test_stream_stops_reading_after_input_required():
     updater = await _run_with_updater(adapter)
 
     sent = [c.args[0][0].text for c in updater.add_artifact.call_args_list]
-    assert sent == ["a"]
+    assert sent == ["a", ""]
     assert adapter.closed
     updater.requires_input.assert_awaited_once()
 

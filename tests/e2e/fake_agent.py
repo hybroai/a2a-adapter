@@ -11,11 +11,11 @@ The prompt picks the behaviour: ``mode:<name> tag:<tag> <text>``.
   reply   one answer naming the session and turn (the default)
   slow    five answers, 0.1 s apart (Claude streams each one)
   long    print "started" and "working", then "finished" 3.5 s later
-  child   print "started" and "working", start a child in the same group and a
+  child   print "started", start a child in the same group and a
           tool command in a session of its own (as claude 2.1.336 and codex
           0.162.1 run them), then sleep forever
-  orphan  print both, start a child that keeps stdout open, then exit 0
-  linger  print both, close stdout, keep running (stderr stays open)
+  orphan  print "started", start a child that keeps stdout open, then exit 0
+  linger  print "started", close stdout, keep running (stderr stays open)
   drip    print "tick N" every 0.2 s forever (never quiet long enough for a per-line timeout)
   crash   write a secret marker to stderr and exit 3
 
@@ -259,10 +259,7 @@ def main() -> int:
             dialect.say(f"tick {i}")
             time.sleep(0.2)
     elif mode in ("child", "orphan", "linger"):
-        # Two answers: the executor holds the latest chunk back until the next
-        # one arrives, so the client sees "started" while the agent hangs.
         dialect.say("started")
-        dialect.say("working")
         children = [start_child()] if mode in ("child", "orphan") else []
         if mode == "child":
             children.append(start_tool())

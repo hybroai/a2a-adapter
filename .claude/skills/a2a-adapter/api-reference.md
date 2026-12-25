@@ -714,8 +714,8 @@ HTTP POST / (JSON-RPC) -> DefaultRequestHandler
     -> TaskUpdater.start_work()
     -> adapter.stream(user_input, context_id, context=ctx)
       -> a chunk outside acceptedOutputModes is skipped, never sent
-      -> each chunk -> TaskUpdater.add_artifact(chunk, artifact_id=<one id>, append=<not first chunk>)
-         (one chunk is held back so the last can be marked last_chunk=True)
+      -> each chunk -> TaskUpdater.add_artifact(chunk, artifact_id=<one id>, append=<not first chunk>), at once
+    -> one empty text piece with last_chunk=True closes the artifact
     -> TaskUpdater.complete()
   -> events SSE-streamed to the client (SendStreamingMessage) or aggregated into the Task (SendMessage)
 ```

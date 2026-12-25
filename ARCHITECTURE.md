@@ -69,7 +69,8 @@ A2A Client → HTTP POST /
     → same flow, but events are SSE-streamed
       → adapter.stream(user_input, context_id)
         → each yielded chunk outside acceptedOutputModes → skipped, never sent
-        → each yielded chunk → TaskUpdater.update_status()
+        → each yielded chunk → TaskUpdater.add_artifact(), at once
+      → one empty text piece with last_chunk=True closes the artifact
       → TaskUpdater.complete()
 ```
 

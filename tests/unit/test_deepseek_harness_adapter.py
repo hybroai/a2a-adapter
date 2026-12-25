@@ -1345,7 +1345,7 @@ class TestA2AIntegration:
             for part in event.get("result", {}).get("artifact", {}).get("parts", [])
             if "text" in part
         ]
-        assert chunks == ["step one", "\n\ndone"]
+        assert chunks == ["step one", "\n\ndone", ""]
         assert events[-1]["result"]["status"]["state"] == "completed"
 
     @pytest.mark.asyncio

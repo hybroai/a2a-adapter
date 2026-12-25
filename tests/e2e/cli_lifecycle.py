@@ -118,12 +118,10 @@ def _fake_pi(ws: Workspace) -> FakeOmp:
             "startup": {"no_ready": True},
             "prompts": {
                 "*": [{"reply": {}}, {"delta": "all "}, {"delta": "clear"}, settled],
-                # Two deltas so the executor can release the first before the cancel.
                 "slow": [
                     {"reply": {}},
                     {"spawn_moved": "moved"},
                     {"delta": "partial"},
-                    {"delta": "pending"},
                     {"hang": True},
                 ],
                 "crash": [{"reply": {}}, {"exit": 3}],

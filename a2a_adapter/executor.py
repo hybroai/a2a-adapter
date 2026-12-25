@@ -385,10 +385,8 @@ class AdapterAgentExecutor(AgentExecutor):
     def _is_empty_chunk(chunk: str | Part) -> bool:
         """Check if a chunk carries no meaningful content.
 
-        Empty text chunks (``text=""``) carry no meaningful content and should
-        be filtered out before reaching the wire. Also catches Parts where no
-        ``oneof content`` variant was set at all (e.g. ``Part()``), which
-        serialize to ``{}`` on the wire.
+        That is empty text, and a Part where no ``oneof content`` variant was
+        set at all (e.g. ``Part()``), which serializes to ``{}`` on the wire.
         """
         if isinstance(chunk, str):
             return chunk == ""
@@ -446,7 +444,7 @@ class AdapterAgentExecutor(AgentExecutor):
                 f"Expected str, list[Part] or InputRequired."
             )
 
-        # Match the streaming path: Parts with no content serialize to {}.
+        # Match the streaming path, which skips empty parts.
         parts = [p for p in parts if not self._is_empty_chunk(p)]
         dropped: Counter[str] = Counter()
         parts = _drop_unaccepted(parts, _accepted_output_modes(context), dropped)
@@ -458,7 +456,6 @@ class AdapterAgentExecutor(AgentExecutor):
         if self._drop_late_result(context, run):
             return
 
-        # Part(text="") would also serialize to {} in the completion message.
         message = updater.new_agent_message([Part(text=response_text or "[Empty response]")])
         await self._send_terminal(
             run,
@@ -493,15 +490,13 @@ class AdapterAgentExecutor(AgentExecutor):
     ) -> None:
         """Streaming execution: stream() -> incremental artifacts -> complete.
 
-        Handles both text chunks (str) and multimodal chunks (Part).
-        Empty text chunks are silently dropped to avoid producing malformed
-        wire-format Parts (protobuf omits default-value fields).
+        Handles both text chunks (str) and multimodal chunks (Part). Each is
+        sent when it arrives; empty text chunks are silently dropped.
 
-        If the stream raises mid-flight, the open artifact is closed with
-        ``last_chunk=True`` before the exception propagates so downstream
-        consumers never see an unclosed artifact. While the task is being
-        canceled nothing more is sent, so the artifact is left open
-        (``last_chunk=False``): no event may follow the canceled state.
+        One more piece with empty text and ``last_chunk=True`` closes the
+        artifact when the stream ends, also when it raises. While the task is
+        being canceled nothing more is sent, so the artifact is left open:
+        no event may follow the canceled state.
 
         An ``InputRequired`` item ends the stream: nothing after it is read,
         the artifact is closed and the task ends in input-required.
@@ -512,10 +507,17 @@ class AdapterAgentExecutor(AgentExecutor):
         """
         chunks: list[str | Part] = []
         paused: InputRequired | None = None
-        prev_chunk: str | Part | None = None
         artifact_id = uuid.uuid4().hex
         modes = _accepted_output_modes(context)
         dropped: Counter[str] = Counter()
+
+        async def send(chunk: str | Part, last: bool = False) -> None:
+            await updater.add_artifact(
+                self._to_parts(chunk),
+                artifact_id=artifact_id,
+                append=bool(chunks),
+                last_chunk=last,
+            )
 
         stream = self._adapter.stream(user_input, context.context_id, context=context)
         # Close the generator before returning, also when cancelled, so its
@@ -540,49 +542,24 @@ class AdapterAgentExecutor(AgentExecutor):
                         dropped[_part_type(chunk) or "untyped"] += 1
                         continue
 
-                    if prev_chunk is not None:
-                        chunks.append(prev_chunk)
-
-                        await updater.add_artifact(
-                            self._to_parts(prev_chunk),
-                            artifact_id=artifact_id,
-                            append=len(chunks) > 1,
-                            last_chunk=False,
-                        )
-                    prev_chunk = chunk
+                    await send(chunk)
+                    chunks.append(chunk)
         except CancelledByAdapterError:
-            # cancel() already emitted the canceled state; sending the
-            # held-back chunk now would follow the task's terminal state.
+            # cancel() already emitted the canceled state: send nothing more.
             raise
         except Exception:
-            # Close the artifact with the held-back chunk, which has not
-            # been sent yet; re-sending chunks[-1] would duplicate content.
-            if prev_chunk is not None and not self._cancel_owns(context.task_id, run):
-                chunks.append(prev_chunk)
-                await updater.add_artifact(
-                    self._to_parts(prev_chunk),
-                    artifact_id=artifact_id,
-                    append=len(chunks) > 1,
-                    last_chunk=True,
-                )
+            if chunks and not self._cancel_owns(context.task_id, run):
+                await send("", last=True)
             raise
         finally:
             _log_dropped(context.task_id, dropped)
 
         if self._drop_late_result(context, run):
             return
-        if paused is None and prev_chunk is None and dropped:
-            # Nothing reached add_artifact: only prev_chunk is ever sent.
+        if paused is None and not chunks and dropped:
             raise UserFacingError(_NO_ACCEPTED_PARTS)
-        if prev_chunk is not None:
-            chunks.append(prev_chunk)
-
-            await updater.add_artifact(
-                self._to_parts(prev_chunk),
-                artifact_id=artifact_id,
-                append=len(chunks) > 1,
-                last_chunk=True,
-            )
+        if chunks:
+            await send("", last=True)
 
         if self._drop_late_result(context, run):
             return

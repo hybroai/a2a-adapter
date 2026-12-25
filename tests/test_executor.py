@@ -29,8 +29,8 @@ from a2a.types import (
 from google.protobuf.json_format import MessageToJson
 
 from a2a_adapter import executor as executor_module
-from a2a_adapter.base_adapter import BaseA2AAdapter
-from a2a_adapter.exceptions import UserFacingError
+from a2a_adapter.base_adapter import BaseA2AAdapter, InputRequired
+from a2a_adapter.exceptions import AgentTimeoutError, UserFacingError
 from a2a_adapter.executor import AdapterAgentExecutor
 from a2a_adapter.integrations._framework import run_with_timeout
 from a2a_adapter.integrations.claude_code import ClaudeCodeAdapter
@@ -46,6 +46,14 @@ from .conftest import (
     StreamingStubAdapter,
     StubAdapter,
 )
+
+
+def _artifact_texts(events) -> list[str]:
+    return [
+        "".join(part.text for part in e.artifact.parts)
+        for e in events
+        if isinstance(e, TaskArtifactUpdateEvent)
+    ]
 
 
 async def _collect_events(queue: EventQueue) -> list:
@@ -235,8 +243,7 @@ class TestExecuteStreaming:
         await executor.execute(ctx, event_queue)
 
         events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert len(artifact_events) == 3
+        assert _artifact_texts(events) == ["Hello", ", ", "world!", ""]
 
     async def test_streaming_filters_empty_chunks(self, ctx, event_queue):
         """Empty string chunks must be silently dropped."""
@@ -246,8 +253,7 @@ class TestExecuteStreaming:
         await executor.execute(ctx, event_queue)
 
         events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert len(artifact_events) == 2
+        assert _artifact_texts(events) == ["Hello", "world", ""]
 
     async def test_streaming_filters_empty_text_parts(self, ctx, event_queue):
         """Part(text="") must also be filtered."""
@@ -262,8 +268,7 @@ class TestExecuteStreaming:
         await executor.execute(ctx, event_queue)
 
         events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert len(artifact_events) == 2
+        assert _artifact_texts(events) == ["Hello", "world", ""]
 
     async def test_streaming_all_empty_produces_no_artifacts(self, ctx, event_queue):
         """A stream of only empty chunks should still complete gracefully."""
@@ -286,8 +291,7 @@ class TestExecuteStreaming:
         await executor.execute(ctx, event_queue)
 
         events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert len(artifact_events) == 1
+        assert _artifact_texts(events) == ["only", ""]
 
     async def test_streaming_part_objects(self, ctx, event_queue):
         chunks = [
@@ -300,57 +304,57 @@ class TestExecuteStreaming:
         await executor.execute(ctx, event_queue)
 
         events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert len(artifact_events) == 2
+        assert _artifact_texts(events) == ["foo", "bar", ""]
 
-    async def test_streaming_failure_closes_artifact(self, ctx, event_queue):
-        """When the stream raises after yielding chunks, the open artifact
-        must be closed (last_chunk=True) and the task must enter failed state."""
-        adapter = FailingStreamAdapter(["Hello", " world"])
-        executor = AdapterAgentExecutor(adapter)
+    async def test_a_chunk_is_sent_before_the_next_one_exists(self, ctx):
+        more = asyncio.Event()
 
-        await executor.execute(ctx, event_queue)
+        class Waits(StreamingStubAdapter):
+            async def stream(self, user_input, context_id=None, **kwargs):
+                yield "a"
+                await more.wait()
+                yield "b"
+
+        queue = _BlockingQueue(lambda e: False)
+        run = asyncio.create_task(AdapterAgentExecutor(Waits([])).execute(ctx, queue))
+        await asyncio.sleep(0.05)
+        while_waiting = [_describe(e) for e in queue.events]
+        more.set()
+        await asyncio.wait_for(run, 5)
+
+        assert while_waiting[-1] == ("artifact", "a", False, False)
+
+    @pytest.mark.parametrize(
+        ("end", "state"),
+        [
+            (None, TaskState.TASK_STATE_COMPLETED),
+            (RuntimeError("stream exploded"), TaskState.TASK_STATE_FAILED),
+            (AgentTimeoutError("too slow"), TaskState.TASK_STATE_FAILED),
+            (InputRequired("Approve?"), TaskState.TASK_STATE_INPUT_REQUIRED),
+        ],
+        ids=["success", "failure", "timeout", "input-required"],
+    )
+    async def test_the_closing_piece(self, ctx, event_queue, end, state):
+        """Every end of a run closes the artifact with one empty piece."""
+        if isinstance(end, Exception):
+            adapter = FailingStreamAdapter(["a", "b"], end)
+        else:
+            adapter = StreamingStubAdapter(["a", "b"] + ([end] if end else []))
+
+        await AdapterAgentExecutor(adapter).execute(ctx, event_queue)
 
         events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert len(artifact_events) >= 1
-
-        status_events = [e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"]
-        states = [
-            getattr(e.status, "state", None)
-            for e in status_events
-            if hasattr(e, "status") and hasattr(getattr(e, "status", None), "state")
+        assert [_describe(e)[:4] for e in events[-4:-1]] == [
+            ("artifact", "a", False, False),
+            ("artifact", "b", True, False),
+            ("artifact", "", True, True),
         ]
-        assert TaskState.TASK_STATE_FAILED in states
-
-    async def test_streaming_failure_flushes_held_chunk(self, ctx, event_queue):
-        """On failure the held-back chunk is sent once to close the artifact;
-        no earlier chunk is duplicated."""
-        adapter = FailingStreamAdapter(["A", "B", "C"])
-        executor = AdapterAgentExecutor(adapter)
-
-        await executor.execute(ctx, event_queue)
-
-        events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert [e.artifact.parts[0].text for e in artifact_events] == ["A", "B", "C"]
-        assert [e.append for e in artifact_events] == [False, True, True]
-        assert [e.last_chunk for e in artifact_events] == [False, False, True]
-        assert len({e.artifact.artifact_id for e in artifact_events}) == 1
-
-    async def test_streaming_failure_after_single_chunk(self, ctx, event_queue):
-        """A single chunk followed by a failure is delivered as a closed
-        artifact instead of being dropped."""
-        adapter = FailingStreamAdapter(["only"])
-        executor = AdapterAgentExecutor(adapter)
-
-        await executor.execute(ctx, event_queue)
-
-        events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert [e.artifact.parts[0].text for e in artifact_events] == ["only"]
-        assert artifact_events[0].append is False
-        assert artifact_events[0].last_chunk is True
+        assert len({e.artifact.artifact_id for e in events[-4:-1]}) == 1
+        assert _states(events)[-1] == ("status", state)
+        assert [s for s in _states(events) if s[0] == "status"] == [
+            ("status", WORKING),
+            ("status", state),
+        ]
 
     async def test_streaming_failure_no_chunks_still_fails(self, ctx, event_queue):
         """When stream() raises immediately (no chunks emitted),
@@ -817,7 +821,7 @@ class TestCancelThroughHandler:
                     raise RuntimeError("converted") from None
 
         result, payloads, _, stored = await _run_and_cancel(
-            ConvertsStream(), payloads_before_cancel=3
+            ConvertsStream(), payloads_before_cancel=4
         )
 
         assert result.status.state == CANCELED
@@ -826,9 +830,45 @@ class TestCancelThroughHandler:
             ("task", SUBMITTED),
             ("status", WORKING, None),
             ("artifact", "a", False, False),
+            ("artifact", "b", True, False),
             ("status", CANCELED, None),
         ]
         assert stored.status.state == CANCELED
+
+    @pytest.mark.parametrize("end", ["interrupted", "raises", "returns"])
+    async def test_a_cancel_keeps_what_was_said(self, end):
+        """Also when adapter.cancel() ends the stream and is still at work itself."""
+
+        class Says(BaseA2AAdapter):
+            def __init__(self):
+                self.started = asyncio.Event()
+                self.stop = asyncio.Event()
+
+            async def invoke(self, user_input, context_id=None, **kwargs):
+                raise NotImplementedError
+
+            async def stream(self, user_input, context_id=None, **kwargs):
+                yield "a"
+                self.started.set()
+                await self.stop.wait()
+                if end == "raises":
+                    raise RuntimeError("killed")
+
+            async def cancel(self, context_id=None, **kwargs):
+                if end != "interrupted":
+                    self.stop.set()
+                    await asyncio.sleep(0.05)
+
+        _, payloads, _, stored = await _run_and_cancel(Says(), payloads_before_cancel=3)
+
+        # No closing piece, and nothing after the terminal state.
+        assert [_describe(p) for p in payloads] == [
+            ("task", SUBMITTED),
+            ("status", WORKING, None),
+            ("artifact", "a", False, False),
+            ("status", CANCELED, None),
+        ]
+        assert [part.text for a in stored.artifacts for part in a.parts] == ["a"]
 
     async def test_a_result_returned_while_cancelling_is_dropped(self):
         class Swallows(BaseA2AAdapter):
@@ -1000,14 +1040,21 @@ class TestCancelThroughHandler:
                     raise cancel_error
 
         adapter = StubbornStream()
-        result, payloads, stream, _ = await _run_and_cancel(adapter, wait_stream=False)
+        result, payloads, stream, _ = await _run_and_cancel(
+            adapter, wait_stream=False, payloads_before_cancel=3
+        )
         try:
             expected = CANCELED if cancel_error is None else FAILED
             assert result.status.state == expected
         finally:
             await _finish(adapter, stream)
         assert stream.exception() is None
-        assert _states(payloads) == [("task", SUBMITTED), ("status", WORKING), ("status", expected)]
+        assert _states(payloads) == [
+            ("task", SUBMITTED),
+            ("status", WORKING),
+            ("artifact",),
+            ("status", expected),
+        ]
 
 
 class _BlockingQueue:

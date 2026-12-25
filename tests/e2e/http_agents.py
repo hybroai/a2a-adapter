@@ -78,9 +78,6 @@ class _Upstream:
                 if text == "error":
                     writer.write(b'{"error":"private model error"}\n')
                     return
-                if text == "cancel":
-                    # The executor holds one chunk back until the next arrives.
-                    writer.write(b'{"message":{"content":" second"},"done":false}\n')
             if text == "drop":
                 # No webhook response, or EOF before Ollama's done record.
                 return

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import json
 import os
 import signal
 import sys
@@ -94,11 +95,18 @@ async def scenario_claude(ws: Workspace) -> None:
             joined = "".join(text for _, text in chunks)
             want = "\n\n".join(f"chunk {i}" for i in range(1, 6))
             expect(joined == want, f"chunks {joined!r}, want {want!r}")
-            expect(len(chunks) == 5, f"{len(chunks)} artifact events, want 5")
-            spread = chunks[-1][0] - chunks[0][0]
+            expect(len(chunks) == 6, f"{len(chunks)} artifact events, want 5 and the closing one")
+            spread = chunks[4][0] - chunks[0][0]
             expect(spread > 0.2, f"chunks arrived together ({spread:.2f}s): not streamed")
             status = final_status(events)
             expect(status["state"] == "TASK_STATE_COMPLETED", f"final status {status}")
+
+        async with check("claude: the text before a long tool call arrives while the tool runs"):
+            async with streaming(client, "mode:long") as (task, events):
+                deadline = time.monotonic() + 2  # the agent works for 3.5 s
+                while not any("working" in json.dumps(e.get("artifactUpdate")) for _, e in events):
+                    expect(time.monotonic() < deadline, "the last text was held back")
+                    await asyncio.sleep(0.02)
 
         async with check("claude: cancel mid-stream kills the agent, its child and its tool"):
             tag = "claude-cancel"
@@ -133,16 +141,16 @@ async def scenario_claude(ws: Workspace) -> None:
         async with server, client_for(server) as client:
             events: list = []
             tag = "claude-shutdown"
-            streaming = asyncio.create_task(stream(client, f"mode:child tag:{tag}", events))
+            running = asyncio.create_task(stream(client, f"mode:child tag:{tag}", events))
             try:
                 pids = await ws.pids(tag)
                 expect(await server.stop(), f"server did not stop on SIGINT in {STOP_TIMEOUT}s")
                 alive = await ws.wait_dead(pids)
                 expect(not alive, f"processes still alive after shutdown: {alive}")
             finally:
-                streaming.cancel()
+                running.cancel()
                 with contextlib.suppress(BaseException):
-                    await streaming
+                    await running
 
 
 async def scenario_sigterm(ws: Workspace) -> None:
@@ -266,12 +274,10 @@ async def scenario_omp(ws: Workspace) -> None:
     executable = rpc_executable(ws, fake)
     fake.scenario = {
         "prompts": {
-            # The executor holds the newest chunk back to mark the last one.
             "slow": [
                 {"reply": {}},
                 {"spawn_detached": "child"},
                 {"delta": "partial"},
-                {"delta": "pending"},
                 {"until_abort": True},
             ],
             "crash": [{"reply": {}}, {"exit": 1}],

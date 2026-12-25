@@ -93,7 +93,6 @@ class Session:
         if prompt in ("stream", "hang"):
             on_notification(_notification("other-session", "unrelated"))
             on_notification(_notification(self.id, "checking"))
-            # The executor holds the latest message until another arrives or the turn ends.
             on_notification(_notification(self.id, "ready"))
             if prompt == "hang":
                 if not self.closed.wait(15):
