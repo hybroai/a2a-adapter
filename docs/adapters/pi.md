@@ -60,7 +60,7 @@ restart. The sessions of all conversations are in `--session-dir`; see
   that it still owns, for example a dev server.
 - All conversations work in the same `--cwd` folder and as the same user.
   Separate sessions are not a security boundary.
-- A Pi process takes about 150 MB of memory.
+- A Pi process takes about 150 to 200 MB of memory.
 - Pi reads the start of every session file at each start, so it starts more
   slowly once there are thousands of conversations. The adapter never deletes
   a session.

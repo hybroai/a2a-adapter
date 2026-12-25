@@ -1269,10 +1269,11 @@ class OmpAdapter(RpcPoolAdapter):
       the provider's prompt cache warm; every open process does. Turn it off in omp's settings, or with
       ``cli_args=["--config", "<overlay.yml>"]``.
     - Messages starting with ``/`` run as omp slash commands, from any A2A
-      client, including ``/new``, ``/fork``, ``/resume``, plugin installs and
-      model switches; they do not go through ``approval_mode``. A command
-      that switches sessions moves its conversation to that session (a restart
-      of omp reopens the newest non-empty session in the conversation's folder).
+      client, including plugin installs and model switches; they do not go
+      through ``approval_mode``. Commands that need omp's terminal (``/new``,
+      ``/fork``, ``/resume``) reach the model as normal text (omp 19.8.14).
+      ``/move`` and ``/wt`` move the session out of the conversation's folder:
+      once its process is closed, the next request starts a new session.
     - Work omp runs after a reply (background jobs, goals) is part of the
       task until omp settles, bounded by ``timeout``; the task fails if the
       last such run fails. A turn that ends with no text fails (a local
@@ -1282,11 +1283,10 @@ class OmpAdapter(RpcPoolAdapter):
       omp's cost cap the client gets the fixed ``OmpCostCapError`` message.
     - A cancel sends one ``abort``, waits until omp has settled, then kills
       omp (SIGKILL) with every job it still runs, also one that an earlier
-      turn left. The next request starts omp again on the newest session, so
-      cancelling a command such as ``/resume <old>`` can lead back to the
-      newer one. The next message that is no slash command starts with a
-      fixed note that the previous request was stopped, also after a timeout
-      or a crash: omp would answer that request again. The kill comes without waiting longer after
+      turn left. The next request starts omp again on the newest session. The
+      next message that is no slash command starts with a fixed note that the
+      previous request was stopped, also after a timeout or a crash: omp would
+      answer that request again. The kill comes without waiting longer after
       ``cancel_grace_timeout``, if the abort cannot be written, or on a second
       cancellation. A turn timeout does the same, but the abort gets at most 2
       seconds; close kills omp without an abort.

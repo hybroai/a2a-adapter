@@ -166,12 +166,17 @@ images may lack it (Debian package `procps`). Ctrl+C or closing the
 terminal stops running agents immediately.
 
 SIGTERM refuses new connections and lets in-flight requests and streams finish
-before the server exits. An agent that does not finish stops at its own timeout
-(`--timeout`), if it has one. There is no other limit: pass
-`timeout_graceful_shutdown` to `serve_agent` to set one, or send a second
-signal to stop the agents at once. Give a process supervisor a longer stop
-timeout than the agent's: after a SIGKILL nothing stops the agents. This applies
-to the CLI and `serve_agent`. If you serve `to_a2a()` with your own uvicorn,
+before the server exits. Messages that still wait for their turn also start
+after the signal, as long as a client is connected. An agent that does not
+finish stops at its own timeout (`--timeout`), if it has one. So with waiting
+messages the shutdown can take several agent timeouts.
+
+There is no other limit: pass `timeout_graceful_shutdown` to `serve_agent` to
+set one, or send SIGINT (Ctrl+C) after the SIGTERM to stop the agents and end
+the server at once. A second SIGTERM also stops the running agents; with Pi and
+omp no waiting message starts after it. Give a process supervisor a stop timeout
+that is long enough: after a SIGKILL nothing stops the agents. This applies to
+the CLI and `serve_agent`. If you serve `to_a2a()` with your own uvicorn,
 SIGTERM cuts streams without a final state.
 
 Agents run detached from the server's terminal, so a tool that prompts on

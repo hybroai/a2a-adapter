@@ -41,13 +41,17 @@ serve_agent(adapter, port=9015)
   ones, for up to 10 minutes. Turn it off in omp's settings or with
   `-- --config <overlay.yml>`.
 - Messages starting with `/` run as omp slash commands, from any A2A
-  client. That includes `/new`, `/fork`, `/resume`, plugin installs, and
-  model switches. None of them go through `--approval-mode`.
-- A command that switches sessions moves this conversation to that session.
-  After its process was closed (idle, a cancel or a server restart), omp
-  reopens the newest non-empty session in the conversation's folder. So
-  after `/resume <old>` or an empty `/new` it can continue in the other one.
-  `/resume` may also open the session of another conversation.
+  client. That includes plugin installs and model switches. None of them go
+  through `--approval-mode`. Commands that need omp's terminal, such as
+  `/new`, `/fork`, and `/resume`, do not run: omp (19.8.14) sends them to the
+  model as normal text. For a new session, send a message without a
+  `contextId`.
+- `/session delete` deletes the session of this conversation, and the next
+  message starts a new one. The task itself can still be reported as failed.
+  `/move` and `/wt` move the session out of the conversation's folder. The
+  conversation continues in it until its process is closed (idle, a cancel, a
+  timeout or a server restart); the next message then starts a new session in
+  `--cwd`.
 - Work omp keeps running after its reply (background jobs, goals)
   belongs to the task until omp settles, within `--timeout`. If the last
   of those runs fails, so does the task.
@@ -62,8 +66,6 @@ serve_agent(adapter, port=9015)
   - omp gets the cancel grace period (10 seconds, `cancel_grace_timeout`
     in Python) to end the turn. It is killed without waiting longer after
     that, when the abort cannot be written, or on a second cancel.
-  - The restart opens the newest session, so a cancel of a slash command
-    such as `/resume <old>` can lead back to the newer one.
   - A turn timeout does the same, but omp gets at most 2 seconds after
     `--timeout` to end the turn. Shutdown kills omp without an abort.
   - The next message then starts with a short note that the previous
@@ -108,7 +110,7 @@ session, also after a server restart. See
   that it still owns, for example a dev server.
 - All conversations work in the same `--cwd` folder and as the same user.
   Separate sessions are not a security boundary.
-- An omp process takes about 220 MB of memory.
+- An omp process takes about 300 MB of memory.
 - Two servers must not share a `--session-dir`. The adapter never deletes a
   session.
 
