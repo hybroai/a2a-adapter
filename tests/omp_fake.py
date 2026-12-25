@@ -88,6 +88,41 @@ time.sleep(60)
 _command_groups: list[int] = []  # the running spawn_moved commands
 
 
+# ──── The agent's messages, for Pi and omp alike ────
+
+START = {"type": "message_start", "message": {"role": "assistant"}}
+USER = {"type": "message_start", "message": {"role": "user"}}
+RESTART = {"type": "message_update", "assistantMessageEvent": {"type": "start"}}
+
+
+def frames(events: list[Any]) -> list[dict[str, Any]]:
+    """``events`` as JSONL frames; a string is a piece of text."""
+    return [
+        (
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": event},
+            }
+            if isinstance(event, str)
+            else event
+        )
+        for event in events
+    ]
+
+
+# What the agent does, and the pieces of text the adapter yields.
+MESSAGES = {
+    "one-message": ([START, "o", "ne"], ["o", "ne"]),
+    "two-messages": ([START, "o", "ne", START, "t", "wo"], ["o", "ne", "\n\nt", "wo"]),
+    "blank-lines-first": ([START, "one", START, "\n", "  two"], ["one", "\n\n  two"]),
+    "white-space-only": ([START, "one", START, " \n"], ["one"]),
+    "blank-between": ([START, "one", START, "\n", START, "two"], ["one", "\n\ntwo"]),
+    "malformed-start": ([START, "o", {"type": "message_start", "message": "x"}, "ne"], ["o", "ne"]),
+    "no-text": ([START, START, "one", START], ["one"]),
+    "a-users-message": ([START, "o", USER, "ne"], ["o", "ne"]),
+}
+
+
 # ──── The fake process ────
 
 

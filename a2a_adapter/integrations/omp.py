@@ -43,6 +43,7 @@ from .._image_input import (
 from ..base_adapter import (
     AdapterMetadata,
     _STOPPED_NOTE,
+    _MessageTexts,
     _cancel_and_wait,
     _child_env,
     _forget_own_group,
@@ -202,7 +203,8 @@ class _Turn:
         self.deadline = 0.0  # loop time the turn may run until
         self.abort: _Abort | None = None
         self.detached = False  # no generator reads the text any more
-        self.emitted = False  # any text was queued
+        self.emitted = False  # any text came in
+        self.texts = _MessageTexts()
         self.images_expected = 0
 
     @property
@@ -212,7 +214,8 @@ class _Turn:
     def emit(self, text: Any) -> None:
         if text and not self.detached and not self.done:
             self.emitted = True
-            self.out.put_nowait(str(text))
+            if piece := self.texts.add(str(text)):
+                self.out.put_nowait(piece)
 
     def wake(self) -> None:
         if self.abort is not None:
@@ -1122,14 +1125,18 @@ class OmpRpcProcess:
                 text = frame.get("text")
                 if text:
                     turn.collected.append(str(text))
-        elif kind == "message_update":
-            event = frame.get("assistantMessageEvent")
-            if (
-                isinstance(event, dict)
-                and event.get("type") == "text_delta"
-                and state in (_State.RUNNING, _State.POST_RESULT)
-            ):
-                turn.emit(event.get("delta"))
+        elif kind in ("message_start", "message_update"):
+            if state not in (_State.RUNNING, _State.POST_RESULT):
+                return
+            message, event = frame.get("message"), frame.get("assistantMessageEvent")
+            if kind == "message_start":
+                if isinstance(message, dict) and message.get("role") == "assistant":
+                    turn.texts.start()
+            elif isinstance(event, dict):
+                if event.get("type") == "start":
+                    turn.texts.start()  # also when omp begins the message again
+                elif event.get("type") == "text_delta":
+                    turn.emit(event.get("delta"))
         elif kind == "prompt_result":
             if str(frame.get("id")) != turn.id or state is _State.POST_RESULT:
                 return

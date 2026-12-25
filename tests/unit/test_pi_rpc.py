@@ -13,6 +13,7 @@ from a2a_adapter.integrations.pi import (
     PiRpcError,
     PiRpcProcess,
 )
+from tests.omp_fake import MESSAGES, START, frames
 
 
 class QueueReader:
@@ -1045,6 +1046,23 @@ def test_turn_timeout_is_readable_for_clients():
 
     assert issubclass(PiTurnTimeoutError, UserFacingError)
     assert issubclass(PiTurnTimeoutError, PiRpcError)
+
+
+# ── The agent's messages ─────────────────────────────────────
+
+
+@pytest.mark.parametrize(("events", "pieces"), MESSAGES.values(), ids=MESSAGES)
+async def test_a_blank_line_separates_the_agents_messages(tmp_path, events, pieces):
+    process = _prompt_process([*frames(events), {"type": "agent_settled"}])
+    rpc = _rpc(tmp_path)
+    with patch("a2a_adapter.integrations.pi.create_subprocess_exec", return_value=process):
+        await rpc.start()
+        assert await _collect(rpc.prompt("go")) == pieces
+        await rpc.close()
+
+
+def test_an_image_turn_keeps_who_began_a_message():
+    assert PiRpcProcess._safe_event(START)["message"]["role"] == "assistant"
 
 
 # ── Turn timeout ─────────────────────────────────────────────

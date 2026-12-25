@@ -24,6 +24,7 @@ from ..base_adapter import (
     AdapterMetadata,
     _ONE_CONVERSATION,
     _STOPPED_NOTE,
+    _MessageTexts,
     _cancel_and_wait,
     _child_env,
     _descendants,
@@ -336,6 +337,7 @@ class PiRpcProcess:
         self._image_turn = image_state
         accepted = False
         turn_error: PiRpcError | None = None
+        texts = _MessageTexts()
 
         try:
             try:
@@ -419,14 +421,18 @@ class PiRpcProcess:
                         delta_type = delta.get("type")
                         if delta_type == "text_delta":
                             text = delta.get("delta", "")
-                            if text:
-                                yield str(text)
+                            if text and (piece := texts.add(str(text))):
+                                yield piece
                         elif delta_type == "error":
                             reason = str(delta.get("reason", "error"))
                             if reason == "aborted":
                                 turn_error = PiTurnAbortedError("Pi turn was aborted")
                             else:
                                 turn_error = PiRpcError(f"Pi assistant stream failed: {reason}")
+                    elif event_type == "message_start":
+                        begun = event.get("message")
+                        if isinstance(begun, dict) and begun.get("role") == "assistant":
+                            texts.start()
                     elif event_type == "agent_settled":
                         if turn_error:
                             raise turn_error

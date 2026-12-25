@@ -32,7 +32,7 @@ from a2a_adapter.integrations.omp import (
     OmpTurnError,
     OmpTurnTimeoutError,
 )
-from tests.omp_fake import FakeOmp, is_sent
+from tests.omp_fake import MESSAGES, RESTART, START, FakeOmp, frames, is_sent
 from tests.process_helpers import is_alive, wait_dead
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="the fake omp needs POSIX")
@@ -1636,6 +1636,26 @@ async def test_wake_up_runs_after_the_result_are_part_of_the_turn(make):
     began = time.monotonic()
     assert await collect(rpc.prompt("go")) == ["a", "b"]
     assert time.monotonic() - began >= 0.3
+
+
+@pytest.mark.parametrize(
+    ("events", "pieces"),
+    [*MESSAGES.values(), ([START, RESTART, "cut o", RESTART, "whole"], ["cut o", "\n\nwhole"])],
+    ids=[*MESSAGES, "restarted"],
+)
+async def test_a_blank_line_separates_the_agents_messages(make, events, pieces):
+    said = [{"frame": frame} for frame in frames(events)]
+    end = [{"result": {"status": "completed"}}, {"settled": True}]
+    _, rpc = await started(make, {"prompts": {"*": [{"reply": {}}, *said, *end]}})
+    assert await collect(rpc.prompt("go")) == pieces
+
+
+async def test_a_blank_line_precedes_a_wake_up_runs_message(make):
+    result = {"result": {"status": "completed", "settled": False}}
+    first, later = ([{"frame": frame} for frame in frames([START, text])] for text in "ab")
+    script = [{"reply": {}}, *first, result, *later, {"settled": True}]
+    _, rpc = await started(make, {"prompts": {"*": script}})
+    assert await collect(rpc.prompt("go")) == ["a", "\n\nb"]
 
 
 async def test_an_unsettled_aborted_result_raises_only_once_settled(make):

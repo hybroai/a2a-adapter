@@ -625,6 +625,30 @@ class StreamEvent:
     new_message: bool = False
 
 
+class _MessageTexts:
+    """Puts a blank line between the messages of an agent that streams words."""
+
+    def __init__(self) -> None:
+        self._said = False
+        self._held: str | None = None  # a new message's text while it is blank
+
+    def start(self) -> None:
+        """The agent begins a message."""
+        if self._said:
+            self._held = ""
+
+    def add(self, text: str) -> str:
+        """The text to pass on for ``text``; "" while the new message is blank."""
+        if self._held is None:
+            self._said = True
+            return text
+        self._held += text
+        if not self._held.strip():
+            return ""
+        text, self._held = self._held.lstrip("\r\n"), None
+        return f"\n\n{text}"
+
+
 class BaseA2AAdapter(ABC):
     """The only interface framework developers need to implement.
 
