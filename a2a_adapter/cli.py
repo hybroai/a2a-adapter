@@ -327,7 +327,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pi_parser = subparsers.add_parser("pi", help="Serve Pi over A2A", add_help=False)
     _add_server_options(pi_parser)
     _add_image_options(pi_parser)
-    pi_parser.add_argument("--session-id", default="a2a-pi-agent")
+    pi_parser.add_argument("--session-id")
     pi_parser.add_argument("--session-dir")
 
     codex_parser = subparsers.add_parser("codex", help="Serve Codex over A2A", add_help=False)

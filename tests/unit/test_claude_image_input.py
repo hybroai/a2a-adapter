@@ -99,14 +99,17 @@ async def test_invalid_attachments_do_not_execute_text(adapter, tmp_path, spawn)
 
 
 @pytest.mark.parametrize("method", ["invoke", "stream"])
-@pytest.mark.parametrize("stale", ["stderr", "result"])
+@pytest.mark.parametrize("stale", ["stderr", "result", "errors"])
 async def test_ordered_stdin_survives_one_explicit_retry(adapter, spawn, method, stale):
     adapter._sessions["ctx"] = "old"
-    first = (
-        process(code=1, stderr=STALE)
-        if stale == "stderr"
-        else process({"type": "result", "is_error": True, "result": STALE})
-    )
+    first = {
+        "stderr": process(code=1, stderr=STALE),
+        "result": process({"type": "result", "is_error": True, "result": STALE}),
+        # What claude 2.1.336 prints.
+        "errors": process(
+            {"type": "result", "is_error": True, "errors": [STALE]}, code=1, stderr=STALE
+        ),
+    }[stale]
     second = process(assistant("one"), assistant("two"), {"type": "result", "session_id": "new"})
     spawn.side_effect = [first, second]
     a, b = picture(), picture("blue")

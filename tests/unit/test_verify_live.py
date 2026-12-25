@@ -41,17 +41,15 @@ def adapter_for(run, label, **options):
     return serve.call_args.args[0]
 
 
-def test_omp_uses_server_model_and_reopens_only_the_main_session(live):
+def test_omp_uses_server_model_and_a_session_per_check(live):
     run = make_run(live, "omp", "--model", "vendor/name", "--", "--thinking", "high")
     main = adapter_for(run, "main")
     assert main.model == "vendor/name"
     assert main.cli_args == ["--thinking", "high"]
-    assert run.context("send") == run.context("session") == run.context("cancel")
-    assert Path(main.session_dir).is_relative_to(run.dir)
-    assert adapter_for(run, "restart").session_dir == main.session_dir
-    bad = adapter_for(run, "error-model", model="invalid")
-    assert bad.model == "invalid"
-    assert bad.session_dir != main.session_dir
+    # A remembered model or a canceled tool of one check cannot change the next one.
+    assert len({run.context(name) for name in ("session", "cancel", "error-model")}) == 3
+    assert Path(run.env()["XDG_STATE_HOME"]).is_relative_to(run.dir)
+    assert adapter_for(run, "error-model", model="invalid").model == "invalid"
 
 
 def test_agy_forwards_native_model_without_inherited_permission_bypass(live, monkeypatch):
@@ -67,11 +65,29 @@ def test_agy_forwards_native_model_without_inherited_permission_bypass(live, mon
 
 def test_agy_prompt_does_not_count_as_running_the_tool(live, monkeypatch):
     marker = "712.3049"
-    agent = live.Proc(101, 100, 101, f"agy --print={live.sleep_prompt(marker)}")
+    agent = live.Proc(101, 100, 101, f"agy --print=run sleep {marker}")
     detached = live.Proc(103, 1, 103, f"/bin/sleep {marker}")
     unrelated = live.Proc(104, 1, 104, f"sleep {marker}1")
     monkeypatch.setattr(live, "ps_table", lambda: [agent, detached, unrelated])
     assert live.marker_procs(marker) == [detached]
+
+
+@pytest.mark.parametrize("agent", ["omp", "openclaw"])
+def test_the_agent_is_asked_to_run_a_script_that_becomes_the_sleep(live, agent):
+    run = make_run(live, agent)
+    script = run.workspace / "job.sh"
+    for _ in range(2):  # cancel, then timeout: each has its own duration
+        marker = run.marker()
+        assert script.read_text() == f"#!/bin/sh\nexec sleep {marker}\n"
+        assert os.access(script, os.X_OK)
+    # OpenClaw's shell may not start in the workspace.
+    named = str(script) if agent == "openclaw" else "./job.sh"
+    assert f"run {named} in" in run.job_prompt()
+
+
+def test_claude_may_run_only_the_job_script(live):
+    agent = adapter_for(make_run(live, "claude"), "main")
+    assert agent.cli_args == ["--allowedTools=Bash(./job.sh:*)"]
 
 
 def test_version_probe_and_dsh_server_use_the_same_fresh_home(live, monkeypatch):

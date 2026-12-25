@@ -1,4 +1,4 @@
-"""Tests for the single-process, single-session omp adapter."""
+"""Tests for the omp adapter: one conversation, on one omp process and session."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 import a2a_adapter.integrations.omp as omp_module
-from a2a_adapter.base_adapter import default_state_dir
+from a2a_adapter.base_adapter import _STOPPED_NOTE, default_state_dir
 from a2a_adapter.exceptions import CancelledByAdapterError
 from a2a_adapter.integrations.omp import (
     OmpAdapter,
@@ -21,10 +21,11 @@ from a2a_adapter.integrations.omp import (
     OmpStartupError,
     OmpTurnAbortedError,
 )
+from a2a_adapter.integrations._rpc_pool import digest_name
 from a2a_adapter.loader import load_adapter
 from a2a_adapter.server import to_a2a
 from tests.omp_fake import FakeOmp, is_received, is_sent
-from tests.process_helpers import is_alive, wait_dead
+from tests.process_helpers import is_alive, only_conversation, wait_dead
 
 posix_only = pytest.mark.skipif(os.name != "posix", reason="the fake omp needs POSIX")
 
@@ -43,6 +44,7 @@ def _context(task_id: str) -> MagicMock:
 class FakeOmpRpcProcess:
     def __init__(self, chunks: list[str] | None = None) -> None:
         self.chunks = chunks or ["hello", " world"]
+        self.removed_request = False
         self.start_calls = 0
         self.prompt_calls: list[str] = []
         self.abort_calls = 0
@@ -129,18 +131,6 @@ class TestOmpAdapter:
         chunks = [c async for c in adapter.stream("s", context_id="ctx-1", context=_context("t1"))]
         assert chunks == ["hello", " world"]
 
-    async def test_rejects_a_different_a2a_context(self, adapter):
-        await adapter.invoke("first", context_id="ctx-1", context=_context("task-1"))
-        with pytest.raises(RuntimeError, match="already bound"):
-            await adapter.invoke("second", context_id="ctx-2", context=_context("task-2"))
-
-    async def test_any_context_when_not_enforced(self, tmp_path, fake_rpc):
-        adapter = OmpAdapter(
-            working_dir=str(tmp_path), enforce_single_context=False, _rpc_factory=lambda: fake_rpc
-        )
-        await adapter.invoke("a", context_id="ctx-1", context=_context("t1"))
-        assert await adapter.invoke("b", context_id="ctx-2", context=_context("t2"))
-
     async def test_turns_are_serialized(self, adapter, fake_rpc):
         fake_rpc.block_prompt = True
         first = asyncio.create_task(adapter.invoke("first", context_id="c", context=_context("1")))
@@ -211,7 +201,7 @@ class _LostRpc(FakeOmpRpcProcess):
         self.rpc_held_during_close = False
 
     async def close(self) -> None:
-        self.rpc_held_during_close = self.adapter is not None and self.adapter._rpc is self
+        self.rpc_held_during_close = only_conversation(self.adapter)._rpc is self
         await super().close()
 
     async def prompt(self, message: str) -> AsyncIterator[str]:
@@ -230,13 +220,13 @@ async def test_stream_closes_a_dead_rpc_before_dropping_it(tmp_path, raise_lost)
     lost.adapter = adapter
     if raise_lost:
         with pytest.raises(OmpProcessLostError):
-            await adapter.invoke("hi")
+            await adapter.invoke("hi", "ctx")
     else:
-        assert await adapter.invoke("hi") == "partial"
+        assert await adapter.invoke("hi", "ctx") == "partial"
     assert lost.close_calls == 1
     assert lost.rpc_held_during_close
-    assert adapter._rpc is None
-    assert await adapter.invoke("again") == "ok"
+    assert only_conversation(adapter)._rpc is None
+    assert await adapter.invoke("again", "ctx") == "ok"
 
 
 class TestOmpRegistration:
@@ -322,6 +312,10 @@ async def omp(tmp_path):
         fake.kill_all()
 
 
+def _session_dir(tmp_path, context_id="ctx") -> str:
+    return str(tmp_path / "sessions" / digest_name(context_id))
+
+
 async def _drain(adapter, message, task_id, context_id="ctx"):
     return [
         c async for c in adapter.stream(message, context_id=context_id, context=_context(task_id))
@@ -378,10 +372,11 @@ async def test_a_queued_task_runs_only_after_the_aborted_one_settled(omp, kills)
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(a, 10)
     assert await asyncio.wait_for(b, 10) == ["ok"]
-    b_prompt = fake.index(is_received("prompt", message="second"))
+    b_prompt = fake.index(is_received("prompt", message=_STOPPED_NOTE + "second"))
     assert fake.index(is_sent("prompt_result", status="aborted")) < b_prompt
     assert fake.index(is_sent("response", command="abort")) < b_prompt
-    assert kills == []
+    assert kills == [fake.pids[0]]
+    assert len(fake.pids) == 2
 
 
 @posix_only
@@ -430,7 +425,7 @@ async def test_a_cancel_after_the_result_is_a_cancel(omp, kills):
     await adapter.cancel(context=_context("t1"))
     with pytest.raises(CancelledByAdapterError):
         await asyncio.wait_for(task, 10)
-    assert kills == []
+    assert kills == [fake.pid]
 
 
 @posix_only
@@ -448,12 +443,40 @@ async def test_a_cancel_after_the_result_is_a_cancel(omp, kills):
     ids=["aborted", "completed", "error"],
 )
 async def test_an_adapter_cancel_read_to_the_end_is_cancelled(omp, kills, after_abort):
-    _, adapter = omp({"prompts": {"*": WAIT_ABORT}, "on_abort": after_abort})
+    fake, adapter = omp({"prompts": {"*": WAIT_ABORT}, "on_abort": after_abort})
     _, task = await _first_then_rest(adapter, "go", "t1")
     await adapter.cancel(context=_context("t1"))
     with pytest.raises(CancelledByAdapterError):
         await asyncio.wait_for(task, 10)
-    assert kills == []
+    assert kills == [fake.pid]
+
+
+@posix_only
+async def test_a_cancel_stops_omps_jobs_and_the_next_task_relaunches(omp, kills, tmp_path):
+    fake, adapter = omp(
+        {
+            "prompts": {
+                "first": [
+                    {"reply": {}},
+                    {"spawn_detached": "child"},
+                    {"delta": "a"},
+                    {"until_abort": True},
+                ]
+            }
+        }
+    )
+    _, task = await _first_then_rest(adapter, "first", "t1")
+    first_pid, child = fake.pid, await fake.wait_child("child")
+    await adapter.cancel(context=_context("t1"))
+    with pytest.raises(CancelledByAdapterError):
+        await asyncio.wait_for(task, 10)
+    assert await wait_dead(child), "omp's detached job survived the cancel"
+    assert kills == [first_pid]
+    assert await _drain(adapter, "second", "t2") == ["ok"]
+    assert fake.pid != first_pid
+    dirs = [o["sessionDir"] for o in fake.received("open_session")]
+    assert dirs == [_session_dir(tmp_path)] * 2
+    assert len(fake.received("abort")) == 1
 
 
 @posix_only
@@ -487,7 +510,7 @@ async def test_an_unanswered_abort_kills_and_the_next_task_relaunches(omp, kills
     assert fake.pid != first_pid
     opened = fake.received("open_session")
     assert len(opened) == 2
-    assert opened[0]["sessionDir"] == opened[1]["sessionDir"] == str(tmp_path / "sessions")
+    assert opened[0]["sessionDir"] == opened[1]["sessionDir"] == _session_dir(tmp_path)
 
 
 @posix_only
@@ -496,11 +519,11 @@ async def test_process_loss_relaunches_on_the_same_session_dir(omp, tmp_path):
     with pytest.raises(OmpProcessLostError):
         await _drain(adapter, "die", "t1")
     first_pid = fake.pid
-    assert adapter._rpc is None
+    assert only_conversation(adapter)._rpc is None
     assert await _drain(adapter, "again", "t2") == ["ok"]
     assert fake.pid != first_pid
     dirs = {o["sessionDir"] for o in fake.received("open_session")}
-    assert dirs == {str(tmp_path / "sessions")}
+    assert dirs == {_session_dir(tmp_path)}
 
 
 @posix_only
@@ -508,7 +531,7 @@ async def test_a_second_cancellation_during_aclose_still_reaps_omp(omp, kills):
     fake, adapter = omp({"prompts": {"*": WAIT_ABORT}, "on_abort": []}, cancel_grace_timeout=30)
     stream = adapter.stream("go", context_id="ctx", context=_context("t1"))
     assert await stream.__anext__() == "a"
-    rpc = adapter._rpc
+    rpc = only_conversation(adapter)._rpc
     closing = asyncio.create_task(stream.aclose())
     await fake.wait_received("abort")
     closing.cancel()
@@ -516,18 +539,15 @@ async def test_a_second_cancellation_during_aclose_still_reaps_omp(omp, kills):
         await asyncio.wait_for(closing, 10)
     assert kills == [fake.pid]
     assert rpc._process.returncode is not None, "the killed omp was not reaped"
-    assert adapter._rpc is None
-    assert adapter._active_task_id is None
+    assert only_conversation(adapter)._rpc is None
+    assert only_conversation(adapter)._active_task_id is None
 
 
 @posix_only
 async def test_a_second_task_runs_on_the_same_process(omp, kills):
-    fake, adapter = omp({"prompts": {"slow": WAIT_ABORT}})
-    _, task = await _first_then_rest(adapter, "slow", "t1")
+    fake, adapter = omp()
+    assert await _drain(adapter, "first", "t1") == ["ok"]
     pid = fake.pid
-    await adapter.cancel(context=_context("t1"))
-    with pytest.raises(CancelledByAdapterError):
-        await asyncio.wait_for(task, 10)
     assert await _drain(adapter, "next", "t2") == ["ok"]
     assert fake.pid == pid and is_alive(pid)
     assert kills == []
@@ -541,19 +561,18 @@ async def test_kill_children_now_kills_a_started_omp(omp, kills):
     adapter.kill_children_now()
     assert kills == [pid]
     assert await wait_dead(pid)
-    assert await _drain(adapter, "again", "t2") == ["ok"]  # relaunched
-    assert fake.pid != pid
 
 
 @posix_only
-async def test_a_request_right_after_kill_children_now_starts_a_new_omp(omp, kills):
-    """No wait for the exit to be reaped: the killed omp must not be reused."""
+async def test_a_request_after_kill_children_now_starts_no_new_omp(omp, kills):
+    """The server is exiting: the killed omp is not used again nor replaced."""
     fake, adapter = omp()
     assert await _drain(adapter, "first", "t1") == ["ok"]
     pid = fake.pid
     adapter.kill_children_now()
-    assert await _drain(adapter, "again", "t2") == ["ok"]
-    assert fake.pid != pid
+    with pytest.raises(RuntimeError, match="closed"):
+        await _drain(adapter, "again", "t2")
+    assert fake.pids == [pid]
     assert await wait_dead(pid)
 
 
@@ -570,7 +589,7 @@ async def test_close_during_an_active_turn_ends_it_and_reaps_omp(omp, kills):
     _, task = await _first_then_rest(adapter, "slow", "t1")
     pid = fake.pid
     child = await fake.wait_child("child")
-    process = adapter._rpc._process
+    process = only_conversation(adapter)._rpc._process
     began = time.monotonic()
     await asyncio.wait_for(adapter.close(), 15)
     assert time.monotonic() - began < 3  # well under the 5 s grace: no abort wait
@@ -581,7 +600,7 @@ async def test_close_during_an_active_turn_ends_it_and_reaps_omp(omp, kills):
     assert process.returncode is not None  # reaped
     assert await wait_dead(child), "omp's detached job survived shutdown"
     assert not fake.sigtermed
-    assert adapter._rpc is None
+    assert only_conversation(adapter)._rpc is None
 
 
 @posix_only
@@ -611,7 +630,7 @@ async def test_close_during_startup_returns_without_waiting_for_it(omp, kills):
     with pytest.raises(Exception):
         await asyncio.wait_for(task, 10)
     assert await wait_dead(pid)
-    assert adapter._rpc is None
+    assert only_conversation(adapter)._rpc is None
     assert fake.received("prompt") == []
     with pytest.raises(RuntimeError, match="closed"):
         await _drain(adapter, "again", "t2")
@@ -638,36 +657,9 @@ async def test_close_while_start_finishes_does_not_keep_the_process(tmp_path):
     await asyncio.wait_for(closing, 5)
     with pytest.raises(RuntimeError, match="closed"):
         await asyncio.wait_for(task, 5)
-    assert adapter._rpc is None
+    assert only_conversation(adapter)._rpc is None
     assert rpc.prompt_calls == []
     assert not rpc.running
-
-
-async def test_close_while_a_stale_process_closes_starts_no_new_one(tmp_path):
-    stale = FakeOmpRpcProcess()
-    fresh = FakeOmpRpcProcess()
-    made = iter([stale, fresh])
-    adapter = OmpAdapter(working_dir=str(tmp_path), _rpc_factory=lambda: next(made))
-    assert await _drain(adapter, "go", "t1") == ["hello", " world"]
-    stale.running = False  # omp died
-    gate = asyncio.Event()
-    closing_stale = asyncio.Event()
-
-    async def slow_close():
-        closing_stale.set()
-        await gate.wait()
-        stale.close_calls += 1
-
-    stale.close = slow_close
-    task = asyncio.create_task(_drain(adapter, "again", "t2"))
-    await closing_stale.wait()
-    closing = asyncio.create_task(adapter.close())
-    await asyncio.sleep(0)
-    gate.set()
-    await asyncio.wait_for(closing, 5)
-    with pytest.raises(RuntimeError, match="closed"):
-        await asyncio.wait_for(task, 5)
-    assert fresh.start_calls == 0
 
 
 def test_cli_args_must_not_end_option_parsing(tmp_path):

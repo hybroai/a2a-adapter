@@ -308,69 +308,45 @@ class TestToA2a:
             assert resp.json()["signatures"] == expected
 
 
-class TestPushSenderContext:
-    """a2a-sdk 1.0 requires the sender's context; 1.3 deprecates it and warns."""
+class TestErrorReplies:
+    """What our filter for parse errors must leave alone."""
 
-    def test_passes_a_context_when_the_sdk_requires_one(self, monkeypatch):
-        import a2a_adapter.server as server_module
-        from a2a.server.context import ServerCallContext
+    @pytest.mark.parametrize(
+        ("body", "code", "text"),
+        [
+            (
+                {"method": "ListTasks", "params": {"pageSize": 1000}},
+                -32602,
+                "maximum page size is 100",
+            ),
+            (
+                {"method": "GetTask", "params": {"id": "t", "historyLength": -1}},
+                -32602,
+                "history length must be non-negative",
+            ),
+            (
+                [{"method": "GetTask", "params": {"id": "t"}}],
+                -32600,
+                "Batch requests are not supported",
+            ),
+        ],
+        ids=["page-size", "history-length", "batch"],
+    )
+    async def test_handler_errors_keep_their_text(self, body, code, text):
+        for call in body if isinstance(body, list) else [body]:
+            call.update(jsonrpc="2.0", id=1)
+        async with _client(to_a2a(StubAdapter())) as client:
+            response = await client.post("/", json=body, headers={"A2A-Version": "1.0"})
+        error = response.json()["error"]
+        assert (error["code"], error["message"]) == (code, text)
 
-        seen = []
-
-        class Sdk10Sender:
-            def __init__(self, httpx_client, config_store, context):
-                seen.append(context)
-
-        monkeypatch.setattr(server_module, "BasePushNotificationSender", Sdk10Sender)
-        to_a2a(StubAdapter(), push_notifications=True)
-        assert len(seen) == 1 and isinstance(seen[0], ServerCallContext)
-
-    def test_omits_the_deprecated_context_when_it_is_optional(self, monkeypatch):
-        import a2a_adapter.server as server_module
-
-        seen = []
-
-        class Sdk13Sender:
-            def __init__(
-                self, httpx_client, config_store, context=None, *, push_url_validator=None
-            ):
-                seen.append(context)
-
-        monkeypatch.setattr(server_module, "BasePushNotificationSender", Sdk13Sender)
-        to_a2a(StubAdapter(), push_notifications=True)
-        assert seen == [None], "a non-None context logs a deprecation warning in 1.3"
-
-    def test_installed_sdk_gets_a_context_only_if_it_requires_one(self, caplog):
-        import inspect
-
-        from a2a.server.context import ServerCallContext
-        from a2a.server.tasks import BasePushNotificationSender
-
-        import a2a_adapter.server as server_module
-
-        param = inspect.signature(BasePushNotificationSender).parameters.get("context")
-        required = param is not None and param.default is inspect.Parameter.empty
-        with caplog.at_level("WARNING"):
-            sender = server_module._push_sender(httpx.AsyncClient(), None)
-        assert isinstance(getattr(sender, "_call_context", None), ServerCallContext) is required
-        assert "no longer uses the context" not in caplog.text
-
-    def test_uninspectable_sender_is_built_without_a_context(self, monkeypatch):
-        import a2a_adapter.server as server_module
-
-        seen = []
-
-        class Opaque:
-            def __init__(self, httpx_client, config_store, context=None):
-                seen.append(context)
-
-        def no_signature(obj):
-            raise ValueError("no signature found for builtin")
-
-        monkeypatch.setattr(server_module, "BasePushNotificationSender", Opaque)
-        monkeypatch.setattr(server_module.inspect, "signature", no_signature)
-        server_module._push_sender(httpx.AsyncClient(), None)
-        assert seen == [None]
+    async def test_rest_errors_keep_their_media_type(self):
+        body = {"message": {"role": "ROLE_USER", "messageId": ["not a string"], "parts": []}}
+        async with _client(to_a2a(StubAdapter())) as client:
+            response = await client.post("/message:send", json=body, headers={"A2A-Version": "1.0"})
+        assert response.status_code == 400
+        assert response.json()["error"]["message"] == "Invalid request"
+        assert response.headers["content-type"] == "application/a2a+json"
 
 
 # ── Shutdown kills CLI children (Fix 1) ──────────────────────
@@ -431,6 +407,92 @@ class TestShutdownKillsChildren:
         assert server.should_exit
         server.handle_exit(signal.SIGTERM, None)
         fake.assert_called_once_with()
+
+    def test_first_sigterm_is_hidden_from_sse_starlette(self):
+        """sse_starlette ends every running stream once it learns of the exit."""
+        import signal
+
+        from sse_starlette.sse import AppStatus
+
+        server = _ready_server()
+        server.handle_exit(signal.SIGTERM, None)
+        assert server.should_exit
+        assert not AppStatus.should_exit
+        server.handle_exit(signal.SIGTERM, None)
+        assert AppStatus.should_exit
+
+    @pytest.mark.parametrize("open_requests, ended", [(1, True), (2, False)])
+    @pytest.mark.parametrize("late_signal", [False, True])
+    async def test_shutdown_ends_streams_only_when_all_are_idle(
+        self, monkeypatch, open_requests, ended, late_signal
+    ):
+        import asyncio
+        import signal
+
+        import uvicorn
+        from sse_starlette.sse import AppStatus
+
+        async def drain(self, sockets=None):
+            await asyncio.sleep(0.4)  # e.g. limit_max_requests reached, no signal yet
+            if late_signal:
+                self.handle_exit(signal.SIGTERM, None)
+            await asyncio.sleep(0.4)
+
+        monkeypatch.setattr(uvicorn.Server, "shutdown", drain)
+        monkeypatch.setattr("a2a_adapter.server._IDLE_STREAM_GRACE", 0.1)
+        server = _ready_server(idle_streams=lambda: 1)
+        server.server_state.tasks = set(range(open_requests))
+        if not late_signal:
+            server.handle_exit(signal.SIGTERM, None)
+        await server.shutdown()
+        assert AppStatus.should_exit is ended
+
+    @pytest.mark.parametrize(
+        "has_run, states, idle",
+        [
+            (False, ["WORKING"], [True, True]),  # left behind by an earlier process
+            (False, ["INPUT_REQUIRED"], [True, True]),
+            (True, ["WORKING"], [False, False]),  # events may lag behind the run
+            (False, ["WORKING", None], [True, True, False]),
+            (True, ["WORKING", "INPUT_REQUIRED"], [False, False, True]),
+            (False, ["INPUT_REQUIRED", "WORKING"], [True, True, False]),
+        ],
+    )
+    async def test_subscriptions_that_nobody_may_end(self, monkeypatch, has_run, states, idle):
+        """``idle`` is the expected answer each time the stream waits for an event."""
+        from types import SimpleNamespace
+
+        from a2a.types import Task, TaskArtifactUpdateEvent, TaskState, TaskStatus
+
+        import a2a_adapter.server as server_module
+
+        seen = []
+
+        async def events(self, params, context):
+            for state in states:
+                seen.append(handler.idle_subscriptions)
+                if state is None:
+                    yield TaskArtifactUpdateEvent()
+                else:
+                    yield Task(status=TaskStatus(state=TaskState.Value(f"TASK_STATE_{state}")))
+            seen.append(handler.idle_subscriptions)
+
+        monkeypatch.setattr(server_module.DefaultRequestHandler, "on_subscribe_to_task", events)
+        handler = server_module._RequestHandler.__new__(server_module._RequestHandler)
+        handler.agent_executor = SimpleNamespace(has_run=lambda task_id: has_run)
+        async for _ in handler.on_subscribe_to_task(SimpleNamespace(id="t"), None):
+            assert handler.idle_subscriptions == 0  # a slow reader is not idle
+        assert seen == idle
+        assert handler.idle_subscriptions == 0
+
+    def test_second_signal_keeps_the_order_of_signals(self):
+        import signal
+
+        server = _ready_server()
+        server.handle_exit(signal.SIGTERM, None)
+        server.handle_exit(signal.SIGINT, None)
+        assert server._captured_signals == [signal.SIGTERM, signal.SIGINT]
+        assert server.force_exit
 
     @pytest.mark.skipif(not hasattr(__import__("signal"), "SIGHUP"), reason="no SIGHUP")
     def test_sighup_calls_on_interrupt(self):
@@ -530,6 +592,7 @@ class TestShutdownKillsChildren:
         server = captured["server"]
         assert isinstance(server, server_module._ReadyServer)
         assert server._on_interrupt == adapter.kill_children_now
+        assert server._idle_streams is server.config.app.state.idle_streams
         assert server.config.port == 9123
 
         server_module.serve_agent(adapter, uds=str(sock))
@@ -1153,12 +1216,9 @@ async def _send_task_with_push_v1(client, url):
     return response.json()
 
 
-def _assert_push_url_rejected(reply, *, v1: bool):
-    # a2a-sdk 1.0's v0.3 JSON-RPC adapter reports every handler error as
-    # -32603 with the error's message; the v1 dispatcher keeps -32602.
+def _assert_push_url_rejected(reply):
     assert reply["error"]["message"] == _PUSH_REJECTED
-    if v1:
-        assert reply["error"]["code"] == -32602
+    assert reply["error"]["code"] == -32602
 
 
 # One message for every rejection: the reason (and any resolved address)
@@ -1208,18 +1268,14 @@ class TestPushNotifications:
         assert "error" in reply
         assert "push" in reply["error"]["message"].lower()
 
-    async def test_push_disabled_ignores_inline_config(self, no_real_push_post):
+    async def test_push_disabled_refuses_inline_config(self):
         async with _client(to_a2a(StubAdapter())) as client:
             reply = await _send_task(
                 client, pushNotificationConfig={"url": "https://example.com/i"}
             )
-            v1_reply = await _send_task_with_push_v1(client, "https://example.com/j")
-            await _settle()
-        assert reply["result"]["status"]["state"] == "completed"
-        assert v1_reply["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
-        assert no_real_push_post == []
+        assert reply["error"]["code"] == -32003
 
-    async def test_push_disabled_ignores_inline_config_when_streaming(self, no_real_push_post):
+    async def test_push_disabled_refuses_inline_config_when_streaming(self):
         payload = {
             "jsonrpc": "2.0",
             "id": "st",
@@ -1236,9 +1292,8 @@ class TestPushNotifications:
         app = to_a2a(StreamingStubAdapter(["a", "b"]))
         async with _client(app) as client:
             response = await client.request("POST", "/", json=payload)
-            await _settle()
-        assert "completed" in response.text
-        assert no_real_push_post == []
+        (line,) = [line for line in response.text.splitlines() if line.startswith("data:")]
+        assert '"code":-32003' in line.replace(" ", "")
 
     @pytest.mark.parametrize("url", _PUBLIC_PUSH_URLS)
     async def test_validate_push_url_accepts_public(self, fake_dns, url):
@@ -1332,7 +1387,7 @@ class TestPushNotifications:
             else:
                 reply = await _send_task(client, pushNotificationConfig={"url": url})
             await _settle()
-        _assert_push_url_rejected(reply, v1=v1)
+        _assert_push_url_rejected(reply)
         assert push_receiver == []
 
     @pytest.mark.parametrize("v1", [True, False])
@@ -1342,7 +1397,7 @@ class TestPushNotifications:
         async with _client(app) as client:
             task = (await _send_task(client))["result"]
             reply = await _create_push_config(client, task["id"], url, v1=v1)
-        _assert_push_url_rejected(reply, v1=v1)
+        _assert_push_url_rejected(reply)
         assert push_receiver == []
 
     async def test_public_push_url_accepted(self, fake_dns, push_receiver):

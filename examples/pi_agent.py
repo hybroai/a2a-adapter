@@ -1,4 +1,4 @@
-"""Example: expose one persistent Pi coding-agent session over A2A.
+"""Example: expose the Pi coding agent over A2A, with one session per conversation.
 
 Prerequisites:
     - Install Pi so ``pi`` is on PATH, or set ``A2A_PI_COMMAND`` to a
@@ -22,9 +22,9 @@ pi_command = shlex.split(os.getenv("A2A_PI_COMMAND", "pi"))
 adapter = PiAdapter(
     working_dir=working_dir,
     pi_command=pi_command,
-    session_id=os.getenv("A2A_PI_SESSION_ID", "a2a-pi-agent"),
+    session_id=os.getenv("A2A_PI_SESSION_ID"),  # unset: one session per conversation
     name="Pi Agent",
-    description="Persistent Pi coding-agent session",
+    description="Pi coding agent",
 )
 
 print("Starting Pi A2A agent...")

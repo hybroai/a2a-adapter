@@ -24,7 +24,7 @@ from a2a_adapter.integrations.omp import (
 from a2a_adapter.loader import load_adapter
 from a2a_adapter.server import build_agent_card, to_a2a
 from tests.omp_fake import FakeOmp
-from tests.process_helpers import wait_dead
+from tests.process_helpers import only_conversation, wait_dead
 
 OMP_VERSIONS = ("19.4.1", "19.6.1")
 VISION_MODEL = {"provider": "p", "id": "vision", "input": ["text", "image"]}
@@ -347,7 +347,7 @@ async def test_omp_cancel_during_image_state_releases_turn_gate(make):
 async def test_omp_cancel_while_prompt_write_is_blocked_sends_no_prompt(make):
     _fake, adapter = make()
     assert await adapter.invoke("warm", context_id="c") == "ok"
-    rpc = adapter._rpc
+    rpc = only_conversation(adapter)._rpc
     assert rpc is not None
     entered, release = asyncio.Event(), asyncio.Event()
     original = rpc._write_prompt
@@ -469,7 +469,6 @@ async def test_image_mode_redacts_wakeup_error_on_following_text_turn(make, capl
         await adapter.invoke("plain", context_id="c")
     assert marker not in str(error.value) + caplog.text
     assert "background run failed" in str(error.value)
-    adapter.enforce_single_context = False
 
     body = {
         "jsonrpc": "2.0",
@@ -508,7 +507,7 @@ async def test_completed_image_turn_cannot_deliver_buffered_text_after_deadline(
     )
     stream = adapter.stream("", context=_ctx(Part(raw=_png(), media_type="image/png")))
     assert await anext(stream) == "first"
-    rpc = adapter._rpc
+    rpc = only_conversation(adapter)._rpc
     assert rpc is not None and rpc._active is not None
     async with asyncio.timeout(2):
         while not rpc._active.done:
@@ -524,7 +523,7 @@ async def test_completed_image_turn_cannot_deliver_buffered_text_after_deadline(
 
 async def test_omp_expired_prompt_never_writes(make):
     fake, adapter = make()
-    rpc = await adapter._ensure_started()
+    rpc = await adapter._enter("c")._ensure_started()
     with pytest.raises(OmpTurnTimeoutError):
         await anext(rpc.prompt("test", images=[{"type": "image"}], deadline=0))
     assert not fake.received("prompt")
@@ -544,7 +543,31 @@ async def test_omp_paused_image_stream_can_close(make):
     await asyncio.wait_for(adapter.close(), 2)
     await stream.aclose()
     assert await wait_dead(fake.pid, timeout=2)
-    assert not adapter._active_task_id
+    assert not only_conversation(adapter)._active_task_id
+
+
+async def test_omp_image_turn_timeout_waits_for_its_abort(make):
+    """Text that comes after the deadline must not cut the deadline's abort short."""
+    fake, adapter = make(
+        {
+            "prompts": {"*": [{"reply": {}}, {"delta": "seen"}, {"until_abort": True}]},
+            "on_abort": [
+                {"delta": "late"},
+                {"sleep": 0.3},
+                {"abort_reply": {}},
+                {"result": {"status": "aborted"}},
+                {"settled": True},
+            ],
+        }
+    )
+    adapter.timeout = 1.5
+    with pytest.raises(AgentTimeoutError, match="timed out after 1.5 seconds"):
+        await adapter.invoke(
+            "", context_id="c", context=_ctx(Part(raw=_png(), media_type="image/png"))
+        )
+    assert len(fake.received("abort")) == 1
+    assert fake.sent("session_settled")  # omp settled before the kill
+    assert await wait_dead(fake.pid, timeout=2)
 
 
 def test_omp_timeout_exception_is_safe():

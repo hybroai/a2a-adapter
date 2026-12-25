@@ -1,4 +1,4 @@
-"""Example: expose one persistent omp (oh-my-pi) coding-agent session over A2A.
+"""Example: expose omp (oh-my-pi) over A2A, with one session per conversation.
 
 Prerequisites:
     - Install omp so ``omp`` is on PATH, or set ``A2A_OMP_COMMAND`` to a
@@ -36,7 +36,7 @@ adapter = OmpAdapter(
     working_dir=working_dir,
     omp_command=omp_command,
     name="omp Agent",
-    description="Persistent omp (oh-my-pi) coding-agent session",
+    description="omp (oh-my-pi) coding agent",
     # model="anthropic/<model>",   # wins over the model a resumed session recorded
     # approval_mode="always-ask",  # deny tools that need approval
 )

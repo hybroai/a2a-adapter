@@ -48,14 +48,18 @@ The A2A Adapter SDK converts any AI agent into an A2A Protocol server. The key i
 ```
 A2A Client → HTTP POST /
   → A2AStarletteApplication (routes JSON-RPC)
+    → _RequestHandler.on_message_send()
+      → refuse an inline push config while push is off, files the adapter can't
+        read, and a message to a running task
     → DefaultRequestHandler.on_message_send()
       → creates RequestContext + EventQueue
       → asyncio.create_task(executor.execute(ctx, queue))
         → AdapterAgentExecutor.execute()
           → TaskUpdater.start_work()
-          → fail if the message has files the adapter can't read
           → adapter.invoke(user_input, context_id)
           → drop non-text parts outside acceptedOutputModes (fail if none is left)
+          → an agent's messages before its last one (AgentMessages):
+            TaskUpdater.start_work(message), kept in the task's history
           → TaskUpdater.add_artifact(text)
           → TaskUpdater.complete()
       → ResultAggregator collects events → returns Task
@@ -69,7 +73,11 @@ A2A Client → HTTP POST /
     → same flow, but events are SSE-streamed
       → adapter.stream(user_input, context_id)
         → each yielded chunk outside acceptedOutputModes → skipped, never sent
-        → each yielded chunk → TaskUpdater.update_status()
+        → each yielded chunk → TaskUpdater.add_artifact(), at once
+        → the agent begins its next message (AgentMessages) → the text so far
+          is sent with TaskUpdater.start_work(message), and the new text
+          replaces it in the same artifact (append=False)
+      → one empty text piece with last_chunk=True closes the artifact
       → TaskUpdater.complete()
 ```
 
@@ -78,20 +86,21 @@ A2A Client → HTTP POST /
 ```
 A2A Client → HTTP POST / (tasks/cancel)
   → DefaultRequestHandler.on_cancel_task()
-    → cancels the running execute() (CancelledError)
-      → execute() waits for the cancel below before it returns,
-        so the event queue stays open for the terminal state; until
-        then it sends no terminal state or late artifact of its own
-        (an open streaming artifact is left open)
-    → AdapterAgentExecutor.cancel()
+    → AdapterAgentExecutor.cancel()    (execute() is still running)
       → adapter.cancel()          (may await; CLI adapters kill the CLI's
                                    process group on POSIX)
+        an execute() that ends meanwhile waits for this cancel before it
+        returns, so the event queue stays open for the terminal state;
+        until then it sends no terminal state or late artifact of its own
+        (an open streaming artifact is left open)
       → TaskUpdater.cancel()
-        if adapter.cancel() raised: wait (≤ _CANCEL_SETTLE_TIMEOUT, 10 s)
-        for the interrupted run to unwind; canceled if it stopped, else
-        one failed state ("Cancel failed …"), which the RPC returns as
-        the task, not an error. The wait holds the SDK's per-task lock,
-        so a resubscribe or second cancel of that task waits too
+        if adapter.cancel() raised: interrupt execute() and wait
+        (≤ _CANCEL_SETTLE_TIMEOUT, 10 s) for the run to unwind; canceled
+        if it stopped, else one failed state ("Cancel failed …"), which
+        the RPC returns as the task, not an error. The SDK's per-task lock
+        is held until here, so a resubscribe or second cancel of that task
+        waits too
+    → interrupts execute() if it is still running (CancelledError)
 ```
 
 ## Core Components
@@ -114,21 +123,72 @@ class BaseA2AAdapter(ABC):
 CLI adapters built on the subprocess runtime (`_run_subprocess` /
 `_run_subprocess_streaming`) start the CLI in its own session on POSIX, so
 cancel, timeout, `close()` and shutdown kill the CLI's whole process group
-(shells, MCP servers, tool processes), not only the direct child. A helper
+(shells, MCP servers, tool processes), not only the direct child. A process
 that moves itself into a new session escapes the group, unless the adapter
-sets `_kill_detached_descendants` (Antigravity does, since `agy` starts each
-tool command in a session of its own): on a kill it then stops the CLI's
-group, finds its descendants with `ps`, and kills those outside the group
-first. Windows still kills only the direct child. `OmpAdapter`, which runs its
-own long-lived process, spawns omp the same way (its tools background jobs in
-process groups of their own) and always kills with SIGKILL while omp is alive,
-since a sweep finds nothing once omp has exited.
+sets `_kill_detached_descendants` (Claude Code, Codex and Antigravity do, since
+those CLIs start each tool command outside their own group): on a kill it then
+stops the CLI's group, finds its descendants with `ps`, and kills those outside
+the group first. A process whose parent has already exited is not found.
+Windows still kills only the direct child. `PiAdapter` and `OmpAdapter`, which
+run their own long-lived process, spawn it the same way. Pi gets SIGTERM first
+(a cancel sends no `abort`), on which it closes its MCP servers and kills each
+command's own process group. A process that a command moved into another group
+survives that, so Pi's descendants are listed before the SIGTERM, and those that
+still run after it (same PID, group and start time) are killed with their
+descendants. The search covers
+the SIGKILL, on Ctrl+C or when Pi does not exit in time. The next turn starts Pi
+again on the same session. omp is always killed with SIGKILL while it is alive,
+since the search finds nothing once omp has exited.
+A cancel or timeout of a turn whose prompt was sent kills it too, after the
+turn's `abort` has settled (no `abort` if omp had already ended the turn),
+because an `abort` leaves omp's background jobs running. Without the `abort` the
+next turn can run the ended turn's command again. The next turn starts omp again
+on its newest session.
+Both adapters know a process from before its start until its close has returned,
+and start the next one only then: also when repeated cancels ended the turn
+earlier, two processes never write one session.
+A stopped request stays unanswered in the session, and Pi and omp answer it again
+after the restart. So after a cancel, timeout or crash both adapters put a fixed
+note (`_STOPPED_NOTE`) before the next message of that conversation. Slash
+commands go out unchanged; the note then waits for the next other message, and stays until a turn that
+carried it has finished. It is kept in memory only: a server restart forgets it.
+The note alone does not always stop the model. So when omp opens a saved session
+that ends in requests without an answer (no finished message with text, no command
+result; omp normally hides aborted and failed messages from the model),
+`_remove_stopped_requests` moves the end of the conversation to before them with
+omp's `navigate_tree`, and the next message gets `_REMOVED_NOTE` instead. That reads
+only the session, so it also works after a server restart. If omp cannot do it, the
+request stays, with `_STOPPED_NOTE`. Pi's RPC has no such command.
+
+Pi and omp run one process and one session per A2A conversation
+(`integrations/_rpc_pool.py`). `RpcPoolAdapter`, the base of both adapters, maps
+a context to a conversation object (`_PiConversation`, `_OmpConversation`), which
+owns the process, the turn gate and the stopped-request note:
+
+- The session name is a digest of the `contextId` (`digest_name`): Pi's
+  `--session-id`, or a folder in omp's `session_dir`. So no list is stored, and a
+  context finds its session after a restart. A message without a context gets a
+  random name. `enforce_single_context=False` gives all contexts one name, and
+  Pi's `session_id` fixes the name and refuses a second context.
+- A turn takes the conversation's gate, then one of `_MAX_RUNNING` (8) places,
+  then the startup lock. A queued turn of the same conversation takes no place.
+- A process whose turn has ended is idle: it is closed after `_IDLE_SECONDS`
+  (600), or earlier when `_MAX_IDLE` (4) others became idle after it. The close
+  holds the startup lock, so a message that arrives meanwhile waits for it and
+  then starts a new process.
+- `kill_children_now()` also marks the adapter as closed. The server drains
+  after Ctrl+C, and a freed place would otherwise start a waiting message.
+- Conversation objects stay after their process is closed; over `_MAX_SESSIONS`
+  the least recently used ones without a turn or process are dropped. That loses
+  their note, never their session.
+
 A cancel that finds no running CLI queues a per-task marker; the executor
 calls `_release_task(task_id)` once the task's `execute()` and `cancel()`
 have both finished, so unconsumed markers do not pile up. Adapters that keep
 their own per-task cancel markers (Pi, omp, DeepSeek Harness) override it.
 `timeout` bounds the whole run for both invoke and stream (a streaming CLI
-that keeps printing still stops at the deadline). The stale-session retry
+that keeps printing still stops at the deadline; omp then gets up to 2 more
+seconds to settle its `abort`). The stale-session retry
 gets a fresh budget for ordinary text turns. Image and file turns instead
 share one deadline across validation, acquisition/startup, model checks,
 execution and any permitted retry.
@@ -225,10 +285,11 @@ logged, a late process start is joined and killed, and a silent failure is not
 retried. The adapter's own errors and log lines never hold a file's path or
 content; the agent's reply, which may quote either, is sent and logged as in
 any turn. A failure while saving the files or running `agy` is reported by
-exception type only, so a missing `agy` shows as `(FileNotFoundError)`, a prompt
-over the argument limit as `(ValueError)` and a run that printed no text at all
-as `(RuntimeError)`. Two fixed messages stay readable in the log: a run that
-printed text but no `result` event, and a run whose text is blank.
+exception type only, so a missing `agy` shows as `(FileNotFoundError)` and a run
+that printed no text at all as `(RuntimeError)`. Two fixed messages stay
+readable in the log: a run that printed text but no `result` event, and a run
+whose text is blank. A prompt over the argument limit fails, with or without
+files, with a `UserFacingError` that names the limit.
 
 The adapter does not detect a file that `agy` skipped. The run still exits 0
 and prints a notice on stderr, but its wording is undocumented and covers every
@@ -261,13 +322,13 @@ It does not run a native agent or validate model inference.
 ### Pi and omp RPC inline images
 
 The turn gate queues image requests **before** decoding, under their original
-deadline. Cancelling a queued request does not abort the active session.
+deadline, first for the conversation's turn and then for a place. Cancelling a queued request does not abort the active session.
 Closing waits for any in-flight decoder. Both writers recheck time while
 holding the write lock; even completed turns cannot deliver buffered image
 responses after their deadline.
 Pi retires its RPC process on rejected image prompts because uncorrelated
-events can precede the acknowledgement. Its abort grace includes writing
-the abort itself. Image-mode capability checks omit upstream diagnostics.
+events can precede the acknowledgement. Image-mode capability checks omit
+upstream diagnostics.
 RPC startup uses the owned spawn helper: even repeated cancellation waits
 for a late child to be killed and reaped before releasing its group. Cancel
 and close join the in-flight startup or model check before returning; neither
@@ -275,7 +336,7 @@ sends a prompt. Closing during the check reports shutdown, not a model error.
 Pi's deadline callback, prompt and shutdown join the same process teardown.
 
 `PiAdapter` and `OmpAdapter` apply the same shared MIME/count/bytes/decoder
-policy under the turn lock before starting the RPC process. Text comes
+policy under the turn lock, holding a place, before starting the RPC process. Text comes
 from the current request's `get_user_input()` joining rules, not the separate
 `user_input` argument; Pi and omp send text first and then the ordered image
 blocks (`{type: "image", data, mimeType}`) in one prompt JSON frame. A pure
@@ -334,11 +395,19 @@ and updates that entry as any named context. Context-free calls simply ignore
 it; there is no migration or deletion, so history relied on through the old
 shared `_default` key stays reachable by passing `"_default"` explicitly.
 
+A session is saved when its run has finished. A conversation that has none yet
+also gets it as soon as the CLI names it (`_session_id_in(line)`: claude's `init`
+event, codex's `thread.started`), so a first message that is canceled, timed out
+or crashed is not forgotten. A stopped later run never replaces the saved
+session. What the CLI had written of the stopped turn is up to the CLI.
+
 A resumed run whose session no longer exists is retried once without resume
 and the stored session is dropped. For text turns this is detected when the
 run failed with no output at all; an adapter can override
 `_is_stale_session_error(stdout_text, stderr_text)` to recognise its CLI's
-own message (Claude Code and Codex do). A streaming run is never retried after
+own message (Claude Code does), or pass `retry_if(stdout, stderr)` for one run.
+Codex does that: the message must name the resumed thread, and stdout may hold
+nothing but such errors, so a turn that had started is not run again. A streaming run is never retried after
 output reached the client, and a Claude Code invoke is never retried once its
 transcript shows work started (assistant text or tool activity), even when a
 zero-exit `is_error` result carries the stale-session message. Both paths
@@ -350,13 +419,15 @@ counts as work started, so invoke and stream cannot drift apart.
 Bridge between `BaseA2AAdapter` and A2A SDK's `AgentExecutor`:
 
 - Extracts `user_input` from `RequestContext.get_user_input()`
-- Fails a message with `raw` or `url` parts (the `UserFacingError` "Attachment input is not enabled.") before calling the adapter when `adapter._rejects_attachments` is set. The built-in adapters that pass the agent only text set it, `N8nAdapter` unless `multimodal_mode` is on and `AntigravityAdapter` unless `file_input` is on. Adapters with image or file input check their own attachments. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of a text-only built-in that reads them must set it to `False`
+- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, `AntigravityAdapter` unless `file_input` is on, and every adapter with an `_image_policy` that is off. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
+- Puts a copy of the user's message into the `history` of the new task it enqueues, with the content or link of each file emptied (the name and type stay; a link can hold a signature). The SDK adds the rest: a follow-up message as it was sent, with its files, and each earlier status message when the next status arrives. So `history` holds, in order, the user's message, the agent's progress messages, and after a question the question and the reply; the last answer or open question is only in `status.message`. A message that reuses a `messageId` already in the history is not added
 - Calls `adapter.invoke()` or `adapter.stream()`
 - Converts results to A2A events via `TaskUpdater`
+- Makes the agent's last message the result. Adapters that know where a message begins say so with `AgentMessages` (`base_adapter.py`): `invoke()` returns all messages in one, `stream()` yields `AgentMessages("", text)` at the start of each later one. Nobody knows while it streams which message is the last, so text always goes into the artifact at once; when the next message begins, the finished one is sent as a `working` status message (the SDK moves it to `history`) and the first new piece has `append=False` with the same artifact id. A blank message is neither progress nor the result. After a cancel during the progress message no new text is sent. Claude Code, Codex, DeepSeek Harness (SDK), Pi and omp do this. As a string `AgentMessages` is the messages with a blank line between them, which is what Python callers of `invoke()` and `stream()` see
 - Honours the client's `SendMessageConfiguration.accepted_output_modes` (both wire versions). With no list, or only blank entries, nothing is filtered. Otherwise `url`, `raw` and `data` parts are kept only if an entry is `*/*`, their exact media type, or their major type's `type/*`; text (a `str` or a text part) always passes. Entries are lowercased with MIME parameters dropped; a bare token means `token/*` (`text` → `text/*`, so a raw `text/html` or `text/csv` file part passes `["text"]`) and `*` means `*/*`; parameters such as `q=0` are ignored; a comma-joined entry matches nothing. A part's type is its `media_type` without parameters; an untyped data part counts as `application/json`, and an untyped `url`/`raw` part matches only `*/*`. On `invoke()` the filter runs after empty parts are dropped; if it removes every part, the run fails with the `UserFacingError` "The agent's response has no parts in the accepted output modes." (the adapter has already run). On `stream()` a rejected chunk is skipped like an empty chunk, so it is never sent; if every non-empty chunk was rejected (and the stream did not pause), the run fails the same way before any artifact event. An `InputRequired` message is filtered too, falling back to `[Input required]`. Dropped parts are logged as counts by media type, never URLs, filenames or bytes. Requests are never rejected up front against the Agent Card
 - An `InputRequired` result from `invoke()`, or as the last item of `stream()`, ends the run with `TaskUpdater.requires_input()` (its message as the status message) instead of `complete()`; streamed output stays in the closed artifact. The task stays open, and the client's reply to it runs the adapter again
 - Handles errors → `TaskUpdater.failed()`. Exception text never goes to the client by default, because it can hold URLs, paths, tokens or tool output. The client gets `Agent execution failed (task <id>). Details are in the server log.` (`Cancel failed …` on the cancel path). The task id is the correlation id: a failed task is terminal and ids are server-generated. The server log keeps the message and traceback; the CLI's failed row shows the full task id and the error at every verbosity, but its traceback needs `--debug`. `UserFacingError` messages, and all messages with `expose_error_details=True`, are sent as `<prefix>: <text>`. An adapter's own deadline (`AgentTimeoutError`) is user-facing too: a client can act on it and the text holds only a number of seconds. Other timeouts, such as n8n's or httpx's, hold URLs and stay generic
-- Handles cancellation → `adapter.cancel()` + `TaskUpdater.cancel()`; if `adapter.cancel()` raises, the executor waits, bounded, for the interrupted run to unwind: if it stopped, the task is canceled (the adapter error is logged); if not, the executor sends a single failed state with a "Cancel failed …" message and does not re-raise, so `tasks/cancel` returns that failed task rather than a JSON-RPC error. "Stopped" means the adapter's `invoke()` returned or raised, or its `stream()` generator was closed (generators nested inside it are left to the event loop); an adapter that starts remote work must stop it in `cancel()` or on `CancelledError`. The interrupted `execute()` waits for the cancel to finish, so this holds when `adapter.cancel()` awaits. While a cancel is in progress, `execute()` sends no terminal state and no late artifact (an error, or a result the adapter returns after `CancelledError`, is dropped); if `execute()` already sent its terminal state, the cancel sends none. Each run sends at most one terminal state. A task waiting for input (no `execute()` in flight, state input-required or auth-required) is canceled at once, before `adapter.cancel()` runs: the SDK closes the queue as soon as its idle producer is cancelled, and with nothing running the task is canceled whatever `adapter.cancel()` does (its errors are only logged)
+- Handles cancellation → `adapter.cancel()` + `TaskUpdater.cancel()`; the run is still going while `adapter.cancel()` works, and the SDK interrupts it when the executor's `cancel()` returns. If `adapter.cancel()` raises, the executor interrupts the run itself and waits, bounded, for it to unwind: if it stopped, the task is canceled (the adapter error is logged); if not, the executor sends a single failed state with a "Cancel failed …" message and does not re-raise, so `tasks/cancel` returns that failed task rather than a JSON-RPC error. "Stopped" means the adapter's `invoke()` returned or raised, or its `stream()` generator was closed (generators nested inside it are left to the event loop); an adapter that starts remote work must stop it in `cancel()` or on `CancelledError`. An `execute()` that ends meanwhile waits for the cancel to finish, so this holds when `adapter.cancel()` awaits. While a cancel is in progress, `execute()` sends no terminal state and no late artifact (an error, or a result the adapter returns after `CancelledError`, is dropped); if `execute()` already sent its terminal state, the cancel sends none. Each run sends at most one terminal state. A task waiting for input (no `execute()` in flight, state input-required or auth-required) is canceled at once, before `adapter.cancel()` runs: the canceled state makes the SDK's idle producer close its queues, and if the SDK interrupts it in the middle of that, the task stays in memory. With nothing running the task is canceled whatever `adapter.cancel()` does (its errors are only logged)
 
 ### Server Layer (`server.py`)
 
@@ -366,9 +437,14 @@ Three public functions:
 - **`serve_agent(adapter, port)`** — `to_a2a()` + an in-process `uvicorn.Server`.
   Ctrl+C (or a terminal hangup, SIGHUP) stops running CLI agents and everything they started immediately
   (`adapter.kill_children_now()` from the signal handler); SIGTERM lets
-  in-flight requests finish within uvicorn's graceful timeout, then the
-  lifespan's `adapter.close()` stops them. Apps served by another ASGI server
-  get only the lifespan `close()` and an `atexit` fallback.
+  in-flight requests and streams finish within uvicorn's graceful timeout (none
+  by default), then the lifespan's `adapter.close()` stops what is left.
+  sse-starlette would cut every stream on SIGTERM, so `_ReadyServer` hides the
+  signal from it until a second signal, or until for 2 s the
+  only open requests were `SubscribeToTask` streams that nobody will end (the
+  task waits for input, or an earlier process left it unfinished). Apps
+  served by another ASGI server get only the lifespan `close()` and an `atexit`
+  fallback; under uvicorn, sse-starlette cuts their streams on SIGTERM.
 - **`build_agent_card(adapter)`** — `adapter.get_metadata()` → `AgentCard`. `AdapterMetadata.extensions`
   (dicts with `uri`, `description`, `required`, `params`) become the card's
   `capabilities.extensions`, for
@@ -377,6 +453,31 @@ Three public functions:
   `build_agent_card` / `to_a2a`) attaches detached RFC 7515 JWS signatures
   (`protected`, `signature`, optional `header`) under `signatures` on the served
   card (`/.well-known/agent-card.json` and `/.well-known/agent.json`).
+
+A message to a task that is still running is refused with `-32004` (HTTP 400
+on REST). The SDK would queue it, answer it with the result of the run before
+it, and then run it unseen. `_RequestHandler._claim` checks this before the SDK
+sees the message. `AdapterAgentExecutor.claim()` reserves the task's next run,
+so of two replies to a paused task only one passes; the claim ends when
+`execute()` begins or the request fails. While the SDK still stores or delivers
+the last result, a reply waits; if the task is canceled meanwhile, it is
+refused too. The stored state is not used: it can stay `working` after a run
+is over, for example when the store failed. The SDK has no public way to ask
+whether it is done with a run, so `_claim` reads private fields of its
+`ActiveTask` and of that task's event queue; the CI job for the newest SDK shows
+when they change.
+
+`_sdk_privacy.py` wraps the SDK's POST routes, for its private diagnostics and
+for two JSON-RPC rules:
+
+- A 0.3 method name in a 1.x request (by the `A2A-Version` header) is an unknown
+  method, `-32601`. The SDK would try its 0.3 adapter first and answer "Invalid
+  params" or "Internal error".
+- A request without an `id` is a notification. The SDK runs it as usual, but the
+  client gets HTTP 204 and no body, for errors too. So `SendMessage` still
+  answers when the run ends, and a stream is dropped unread after its first event
+  while the run goes on. An error is logged as one warning with its code. A 0.3
+  request without an `id` keeps its error, because the SDK cannot run it.
 
 `serve_agent()` binds `127.0.0.1` by default. `to_a2a(auth_token=...)` /
 `serve_agent(auth_token=...)` add a pure-ASGI bearer-token middleware,
@@ -391,13 +492,15 @@ environment unless the adapter's own `env_vars` set it.
 Push notifications are opt-in (`push_notifications=True`). The card's
 `capabilities.push_notifications` is the single switch: when it is off,
 `to_a2a` passes the SDK no push store and no sender (the SDK stores inline
-configs whenever a store exists). When it is on, the adapter's config store
+configs whenever a store exists), and `_RequestHandler._check_send` refuses a
+message with an inline config (`-32003`, HTTP 400 on REST), which the SDK would
+silently ignore. When it is on, the adapter's config store
 rejects URLs that are not http(s), point at `localhost`, or resolve to any
 non-public address (loopback, private, link-local/metadata, CGNAT,
 IPv4-embedding IPv6 forms such as mapped and NAT64, site-local, multicast)
 unless `allow_private_push_urls=True`. The client gets one generic
-"Rejected push notification URL" error (`-32602` on A2A 1.0 JSON-RPC, 400 on
-REST, `-32603` on the v0.3 names, which a2a-sdk 1.0 maps that way); the reason
+"Rejected push notification URL" error (`-32602` on JSON-RPC, 400 on
+REST); the reason
 and any resolved address go only to the server log. Against DNS rebinding, the
 push client's network backend resolves each new connection's host once,
 rejects it if any address is non-public, and connects to the checked IP while
@@ -453,8 +556,8 @@ Each adapter extends `BaseA2AAdapter` with framework-specific logic:
 | `OpenClawAdapter` | Subprocess exec + JSON parse + cancel (kill); with `media_output`, public `https` media references become URL parts | No |
 | `HermesAdapter` | Gateway pattern: `SessionDB` + `AIAgent.run_conversation()` in a thread pool; requires Hermes on `PYTHONPATH`. A canceled run keeps its conversation's lock until its thread ends, so the next message waits, with no limit, for a tool call that has not returned | Yes (callback → queue) |
 | `OllamaAdapter` | Wraps `OllamaClient` HTTP client (`/api/chat`) | Yes (NDJSON streaming) |
-| `PiAdapter` | One persistent `pi --mode rpc` process and session | Yes (JSONL events) |
-| `OmpAdapter` | One persistent `omp --mode rpc` process and session; the stdout reader drives each turn's state, one abort per turn | Yes (JSONL events) |
+| `PiAdapter` | One `pi --mode rpc` process and session per conversation, kept open between turns | Yes (JSONL events) |
+| `OmpAdapter` | One `omp --mode rpc` process and session per conversation, kept open between turns; the stdout reader drives each turn's state, one abort per turn, then a kill | Yes (JSONL events) |
 | `DeepSeekHarnessAdapter` | One `deepseek-harness-sdk` runtime (`dsh` over stdio JSON-RPC) on a single worker thread; one durable session per `context_id`; streams each assistant message | Yes |
 | `DeepSeekHarnessHeadlessAdapter` | `dsh --profile headless` subprocess, task on stdin; stateless by design, every turn is a fresh dsh session | No |
 | `CallableAdapter` | Direct function call | Optional |
@@ -469,7 +572,7 @@ Each adapter extends `BaseA2AAdapter` with framework-specific logic:
 | Task lifecycle (working → completed/failed/canceled) | `TaskUpdater` + `TaskStore` |
 | SSE streaming transport | `DefaultRequestHandler` + `EventQueue` |
 | Concurrent request handling | `asyncio.create_task()` per request |
-| Task persistence | `InMemoryTaskStore` (pluggable). The default keeps the 1000 newest finished tasks, so `tasks/get` for an older one returns task not found; opt out with `task_store=` on `to_a2a` or `serve_agent` (the CLI has none) |
+| Task persistence | `InMemoryTaskStore` (pluggable). The default keeps the 1000 newest finished tasks, each with its `history` (the prompts, but no file of the first message), so `tasks/get` for an older one returns task not found; opt out with `task_store=` on `to_a2a` or `serve_agent` (the CLI has none) |
 | AgentCard serving | `A2AStarletteApplication` at `/.well-known/agent-card.json` |
 | Push notifications (opt-in; URL checks are ours, in the config store) | `PushNotificationSender` |
 | Task resubscription | `DefaultRequestHandler.on_resubscribe` |
@@ -503,6 +606,7 @@ a2a_adapter/
     ├── hermes.py        # HermesAdapter (Hermes Agent gateway pattern)
     ├── deepseek_harness.py  # DeepSeekHarnessAdapter (DeepSeek Harness SDK runtime)
     ├── deepseek_harness_headless.py  # DeepSeekHarnessHeadlessAdapter (stateless dsh CLI)
+    ├── _rpc_pool.py     # RpcPoolAdapter: the conversations of Pi and omp, their processes and limits
     ├── omp.py           # OmpAdapter (oh-my-pi) and its persistent JSONL RPC runtime
     └── pi.py            # PiAdapter and internal persistent JSONL RPC runtime
 ```

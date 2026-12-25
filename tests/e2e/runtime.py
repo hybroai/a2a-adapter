@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import json
 import os
 import signal
 import sys
@@ -16,10 +17,16 @@ from pathlib import Path
 
 import httpx
 
+from a2a_adapter.base_adapter import _STOPPED_NOTE
 from tests.omp_fake import FakeOmp
 
-from .cli_lifecycle import rpc_executable, scenario_antigravity, scenario_pi
-from .contracts import expect_card, expect_reply, raw_part
+from .cli_lifecycle import (
+    check_parallel_conversations,
+    rpc_executable,
+    scenario_antigravity,
+    scenario_pi,
+)
+from .contracts import expect_card, expect_refused, expect_reply, raw_part
 from .gateways import scenario_dsh, scenario_dsh_headless, scenario_openclaw
 from .harness import (
     CARD_PATH,
@@ -30,20 +37,24 @@ from .harness import (
     Server,
     Workspace,
     artifact_text,
+    call,
     cancel_mid_run,
     cancel_mid_stream,
     check,
     cli_args,
     client_for,
+    exited,
     expect,
     final_status,
     is_alive,
     message,
+    read_stream,
     results,
     rpc,
     send,
     status_text,
     stream,
+    streamed_text,
 )
 from .http_agents import scenario_n8n, scenario_ollama
 
@@ -62,9 +73,9 @@ async def scenario_claude(ws: Workspace) -> None:
 
         async with check("claude: disabled attachments never run the text part"):
             pids = ws.all_pids()
-            task = await send(client, [{"text": "hello"}, raw_part(b"not an image", "image/png")])
-            expect(task["status"]["state"] == "TASK_STATE_FAILED", "attachment accepted")
-            expect("not enabled" in status_text(task["status"]), "missing opt-in guidance")
+            parts = [{"text": "hello"}, raw_part(b"not an image", "image/png")]
+            error = await expect_refused(client, parts, -32005)
+            expect("not enabled" in error, f"missing opt-in guidance: {error}")
             expect(ws.all_pids() == pids, "agent ran despite disabled attachments")
 
         async with check("claude: message returns a completed task"):
@@ -73,7 +84,7 @@ async def scenario_claude(ws: Workspace) -> None:
             text = artifact_text(task)
             expect("echo=hello" in text and "turn=1" in text, f"unexpected reply: {text!r}")
 
-        async with check("claude: stream delivers chunks in order, then completes"):
+        async with check("claude: messages stream in order; the last one is the result"):
             events: list = []
             await stream(client, "mode:slow", events)
             chunks = [
@@ -82,18 +93,35 @@ async def scenario_claude(ws: Workspace) -> None:
                 if "artifactUpdate" in e
                 for p in e["artifactUpdate"]["artifact"]["parts"]
             ]
-            joined = "".join(text for _, text in chunks)
-            want = "\n\n".join(f"chunk {i}" for i in range(1, 6))
-            expect(joined == want, f"chunks {joined!r}, want {want!r}")
-            expect(len(chunks) == 5, f"{len(chunks)} artifact events, want 5")
-            spread = chunks[-1][0] - chunks[0][0]
+            said = [f"chunk {i}" for i in range(1, 6)]
+            texts = [text for _, text in chunks]
+            expect(texts == [*said, ""], f"artifact events {texts}, want 5 and the closing one")
+            expect(streamed_text(events) == "chunk 5", f"result {streamed_text(events)!r}")
+            updates = [e["statusUpdate"]["status"] for _, e in events if "statusUpdate" in e]
+            progress = [status_text(update) for update in updates[:-1] if "message" in update]
+            expect(progress == said[:-1], f"progress {progress}")
+            spread = chunks[4][0] - chunks[0][0]
             expect(spread > 0.2, f"chunks arrived together ({spread:.2f}s): not streamed")
             status = final_status(events)
             expect(status["state"] == "TASK_STATE_COMPLETED", f"final status {status}")
 
-        async with check("claude: cancel mid-stream kills the agent and its child"):
+        async with check("claude: the text before a long tool call arrives while the tool runs"):
+            async with streaming(client, "mode:long") as (task, events):
+                deadline = time.monotonic() + 2  # the agent works for 3.5 s
+                while not any("working" in json.dumps(e.get("artifactUpdate")) for _, e in events):
+                    expect(time.monotonic() < deadline, "the last text was held back")
+                    await asyncio.sleep(0.02)
+
+        async with check("claude: cancel mid-stream kills the agent, its child and its tool"):
             tag = "claude-cancel"
-            await cancel_mid_stream(ws, client, f"mode:child tag:{tag}", tag=tag)
+            context = uuid.uuid4().hex
+            await cancel_mid_stream(
+                ws, client, f"mode:child tag:{tag}", tag=tag, context_id=context
+            )
+
+        async with check("claude: the message after a canceled first one continues its session"):
+            text = artifact_text(await send(client, "mode:reply next", context_id=context))
+            expect("turn=2" in text, f"no resume: {text!r}")
 
         async with check("claude: crash gives a generic error, no stderr"):
             await crash_is_readable(client)
@@ -112,21 +140,96 @@ async def scenario_claude(ws: Workspace) -> None:
             want = f"session={ids['session']}"
             expect(want in text and "turn=3" in text, f"no resume: {text!r}")
 
-    async with check("claude: stopping the server mid-run kills the agent and its child"):
+    async with check("claude: stopping the server mid-run kills the agent, its child and its tool"):
         server = Server(ws, cli_args("claude", ws))
         async with server, client_for(server) as client:
             events: list = []
             tag = "claude-shutdown"
-            streaming = asyncio.create_task(stream(client, f"mode:child tag:{tag}", events))
+            running = asyncio.create_task(stream(client, f"mode:child tag:{tag}", events))
             try:
                 pids = await ws.pids(tag)
                 expect(await server.stop(), f"server did not stop on SIGINT in {STOP_TIMEOUT}s")
                 alive = await ws.wait_dead(pids)
                 expect(not alive, f"processes still alive after shutdown: {alive}")
             finally:
-                streaming.cancel()
+                running.cancel()
                 with contextlib.suppress(BaseException):
-                    await streaming
+                    await running
+
+
+async def scenario_sigterm(ws: Workspace) -> None:
+    """SIGTERM lets a running stream end by itself; a second signal does not."""
+    server = Server(ws, cli_args("claude", ws))
+    async with server, client_for(server) as client:
+        async with check("sigterm: a running stream goes on to its final state, then the exit"):
+            async with streaming(client, "mode:long") as (task, events):
+                server.proc.send_signal(signal.SIGTERM)
+                await asyncio.sleep(0.5)
+                with contextlib.suppress(httpx.ConnectError):
+                    async with client_for(server) as late:
+                        await late.get(CARD_PATH)
+                    raise CheckFailed("a new connection was accepted after SIGTERM")
+                await asyncio.wait_for(task, 10)
+            status = final_status(events)
+            expect(status["state"] == "TASK_STATE_COMPLETED", f"final status {status}")
+            expect(await exited(server.proc, STOP_TIMEOUT), "server still runs after the stream")
+            code = server.proc.returncode
+            expect(code == -signal.SIGTERM, f"exit code {code}")
+
+    server = Server(ws, cli_args("claude", ws))
+    async with server, client_for(server) as client:
+        async with check("sigterm: a subscriber to a running task gets its final state"):
+            params = message("mode:long")
+            params["configuration"] = {"returnImmediately": True}
+            task = (await call(client, "SendMessage", params))["task"]
+            events: list = []
+            body = rpc("SubscribeToTask", {"id": task["id"]})
+            reading = asyncio.create_task(read_stream(client, body, events))
+            try:
+                await arrived(events, "")
+                server.proc.send_signal(signal.SIGTERM)
+                await asyncio.wait_for(reading, 10)
+            finally:
+                reading.cancel()
+                await asyncio.gather(reading, return_exceptions=True)
+            status = final_status(events)
+            expect(status["state"] == "TASK_STATE_COMPLETED", f"final status {status}")
+            expect(await exited(server.proc, STOP_TIMEOUT), "server still runs after the stream")
+
+    server = Server(ws, cli_args("claude", ws))
+    async with server, client_for(server) as client:
+        async with check("sigterm: a second SIGTERM ends the stream and kills the agent"):
+            tag = "sigterm-twice"
+            async with streaming(client, f"mode:child tag:{tag}") as (task, _):
+                pids = await ws.pids(tag)
+                server.proc.send_signal(signal.SIGTERM)
+                await asyncio.sleep(1)
+                expect(not task.done(), "the first SIGTERM ended the stream")
+                server.proc.send_signal(signal.SIGTERM)
+                expect(await exited(server.proc, STOP_TIMEOUT), "server still runs")
+            alive = await ws.wait_dead(pids)
+            expect(not alive, f"processes still alive after shutdown: {alive}")
+
+
+async def arrived(events: list, kind: str) -> None:
+    """Wait for an event of ``kind`` ("" for any)."""
+    deadline = time.monotonic() + 5
+    while not any(kind in e or not kind for _, e in events):
+        expect(time.monotonic() < deadline, f"no {kind or 'event'} arrived")
+        await asyncio.sleep(0.02)
+
+
+@contextlib.asynccontextmanager
+async def streaming(client: httpx.AsyncClient, text: str):
+    """(task, events) of a stream whose first chunk has arrived."""
+    events: list = []
+    task = asyncio.create_task(stream(client, text, events))
+    try:
+        await arrived(events, "artifactUpdate")
+        yield task, events
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def scenario_codex(ws: Workspace) -> None:
@@ -139,9 +242,14 @@ async def scenario_codex(ws: Workspace) -> None:
             text = artifact_text(task)
             expect("echo=hello" in text and "turn=1" in text, f"unexpected reply: {text!r}")
 
-        async with check("codex: cancel mid-run kills the agent and its child"):
+        async with check("codex: cancel mid-run kills the agent, its child and its tool"):
             tag = "codex-cancel"
-            await cancel_mid_run(ws, client, f"mode:child tag:{tag}", tag=tag)
+            context = uuid.uuid4().hex
+            await cancel_mid_run(ws, client, f"mode:child tag:{tag}", tag=tag, context_id=context)
+
+        async with check("codex: the message after a canceled first one continues its session"):
+            text = artifact_text(await send(client, "mode:reply next", context_id=context))
+            expect("turn=2" in text, f"no resume: {text!r}")
 
         async with check("codex: crash gives a generic error, no stderr"):
             await crash_is_readable(client)
@@ -151,26 +259,48 @@ async def scenario_codex(ws: Workspace) -> None:
         async with check("codex: stale session is dropped and the run retried fresh"):
             await stale_session_retried(ws, client)
 
+        async with check("codex: stopping the server mid-run kills the agent, its child and tool"):
+            tag = "codex-shutdown"
+            sent = asyncio.create_task(send(client, f"mode:child tag:{tag}"))
+            try:
+                pids = await ws.pids(tag)
+                expect(await server.stop(), f"server did not stop on SIGINT in {STOP_TIMEOUT}s")
+                alive = await ws.wait_dead(pids)
+                expect(not alive, f"processes still alive after shutdown: {alive}")
+            finally:
+                sent.cancel()
+                await asyncio.gather(sent, return_exceptions=True)
+
 
 async def scenario_omp(ws: Workspace) -> None:
-    """One persistent RPC process across turns; only a crash should replace it."""
+    """One RPC process across a conversation; a cancel, a crash or a timeout replaces it."""
     fake = FakeOmp(ws.root)
     executable = rpc_executable(ws, fake)
     fake.scenario = {
         "prompts": {
-            # The executor holds the newest chunk back to mark the last one.
             "slow": [
                 {"reply": {}},
+                {"spawn_detached": "child"},
                 {"delta": "partial"},
-                {"delta": "pending"},
                 {"until_abort": True},
             ],
             "crash": [{"reply": {}}, {"exit": 1}],
+            "hang": [{"reply": {}}, {"spawn_detached": "child-hang"}, {"until_abort": True}],
+            "hold": [
+                {"reply": {}},
+                {"delta": "held "},
+                {"until_file": "go"},
+                {"delta": "on"},
+                {"result": {"status": "completed"}},
+                {"settled": True},
+            ],
         }
     }
+    ws.track_pids(fake.dir / "child")
+    ws.track_pids(fake.dir / "child-hang")
     context = uuid.uuid4().hex
 
-    args = cli_args("omp", ws, executable=executable)
+    args = cli_args("omp", ws, "--timeout", str(AGENT_TIMEOUT), executable=executable)
     async with Server(ws, args, fake.env) as server, client_for(server) as client:
         async with check("omp: successive messages reuse one process"):
             await expect_card(client, streaming=True)
@@ -178,11 +308,19 @@ async def scenario_omp(ws: Workspace) -> None:
             await expect_reply(client, "second", "ok", context_id=context)
             expect(len(fake.pids) == 1, f"expected one omp process, got {fake.pids}")
 
-        async with check("omp: cancel mid-stream, then complete a clean turn on the same process"):
+        async with check(
+            "omp: cancel mid-stream kills omp and its tool; the next turn restarts it"
+        ):
             await cancel_mid_stream(ws, client, "slow", context_id=context)
+            alive = await ws.wait_dead([fake.pid, await fake.wait_child("child")])
+            expect(not alive, f"processes still alive after cancel: {alive}")
             await expect_reply(client, "after cancel", "ok", context_id=context)
+            await expect_reply(client, "one more", "ok", context_id=context)
+            prompts = [frame["message"] for frame in fake.received("prompt")]
+            want = ["slow", _STOPPED_NOTE + "after cancel", "one more"]
+            expect(prompts[-3:] == want, f"the stopped request was not named once: {prompts}")
             expect(len(fake.received("abort")) == 1, "expected exactly one abort")
-            expect(len(fake.pids) == 1, f"cancel replaced omp: {fake.pids}")
+            expect(len(fake.pids) == 2, f"expected one restart, got {fake.pids}")
 
         async with check("omp: crash fails the turn without replay; the next turn restarts omp"):
             failed = await send(client, "crash", context_id=context)
@@ -190,7 +328,27 @@ async def scenario_omp(ws: Workspace) -> None:
             await expect_reply(client, "after crash", "ok", context_id=context)
             prompts = [frame["message"] for frame in fake.received("prompt")]
             expect(prompts.count("crash") == 1, f"unexpected crash attempts: {prompts}")
-            expect(len(fake.pids) == 2, f"expected one restart, got {fake.pids}")
+            expect(len(fake.pids) == 3, f"expected a second restart, got {fake.pids}")
+
+        async with check("omp: a timeout aborts the turn, then kills omp and its tool"):
+            aborts = len(fake.received("abort"))
+            settled = len(fake.sent("session_settled"))
+            failed = await send(client, "hang", context_id=context)
+            expect(failed["status"]["state"] == "TASK_STATE_FAILED", f"state {failed['status']}")
+            want = f"Agent execution failed: omp turn timed out after {AGENT_TIMEOUT} seconds"
+            expect(status_text(failed["status"]) == want, f"message {failed['status']}")
+            alive = await ws.wait_dead([fake.pid, await fake.wait_child("child-hang")])
+            expect(not alive, f"processes still alive after timeout: {alive}")
+            expect(len(fake.received("abort")) == aborts + 1, "expected exactly one abort")
+            expect(len(fake.sent("session_settled")) == settled + 1, "killed before it settled")
+            await expect_reply(client, "after timeout", "ok", context_id=context)
+            prompts = [frame["message"] for frame in fake.received("prompt")]
+            expect(prompts.count("hang") == 1, f"unexpected attempts: {prompts}")
+            expect(
+                prompts.count(_STOPPED_NOTE + "after timeout") == 1,
+                f"unexpected attempts: {prompts}",
+            )
+            expect(len(fake.pids) == 4, f"expected a third restart, got {fake.pids}")
 
         async with check("omp: shutdown stops the idle RPC process"):
             expect(is_alive(fake.pid), "omp exited before server shutdown")
@@ -198,14 +356,17 @@ async def scenario_omp(ws: Workspace) -> None:
             alive = await ws.wait_dead(fake.pids)
             expect(not alive, f"omp processes still alive after shutdown: {alive}")
 
+    args = cli_args("omp", ws, executable=executable)
+    await check_parallel_conversations(ws, args, fake, "omp", "--session-dir", "ok")
+
 
 async def scenario_timeout(ws: Workspace) -> None:
     """Both subprocess paths under a short --timeout."""
     for agent in ("claude", "codex"):
         args = cli_args(agent, ws, "--timeout", str(AGENT_TIMEOUT))
         async with Server(ws, args) as server, client_for(server) as client:
-            async with check(f"{agent}: hanging agent is cut off at the total timeout"):
-                await times_out(ws, client, "hang", f"{agent}-hang")
+            async with check(f"{agent}: hanging agent is cut off with its child and its tool"):
+                await times_out(ws, client, "child", f"{agent}-hang")
             async with check(f"{agent}: agent that keeps printing is cut off at the timeout"):
                 await times_out(ws, client, "drip", f"{agent}-drip")
             async with check(f"{agent}: agent that closed stdout but runs on is cut off"):
@@ -260,6 +421,17 @@ async def scenario_input_required(ws: Workspace) -> None:
             expect(done["id"] == task["id"], "reply started a new task")
             expect(done["status"]["state"] == "TASK_STATE_COMPLETED", f"reply {done['status']}")
             expect(artifact_text(done) == "approved=yes", f"reply text {artifact_text(done)!r}")
+
+        async with check("input-required: a stream that waits on a paused task ends on SIGTERM"):
+            task = await send(client, "write a draft")
+            body = rpc("SubscribeToTask", {"id": task["id"]})
+            async with client.stream("POST", "/", json=body, headers=V1) as resp:
+                kind = resp.headers["content-type"]
+                expect(kind.startswith("text/event-stream"), f"no stream: {kind}")
+                lines = resp.aiter_lines()  # keep it: dropping it closes the response
+                await anext(lines)  # subscribed
+                server.proc.send_signal(signal.SIGTERM)
+                expect(await exited(server.proc, STOP_TIMEOUT), "server still runs")
 
 
 # ──── Shared check bodies ────
@@ -338,7 +510,7 @@ def serve_input_required(port: int, name: str) -> None:
             return InputRequired("Approve?")
 
         def get_metadata(self):
-            return AdapterMetadata(name=name, description="Pauses for approval")
+            return AdapterMetadata(name=name, description="Pauses for approval", streaming=True)
 
     serve_agent(ApprovalAdapter(), host="127.0.0.1", port=port, log_level="warning")
 
@@ -358,6 +530,7 @@ SCENARIOS = {
     "ollama": scenario_ollama,
     "timeout": scenario_timeout,
     "auth": scenario_auth,
+    "sigterm": scenario_sigterm,
     "input-required": scenario_input_required,
 }
 

@@ -3,8 +3,12 @@
 `OmpAdapter` runs omp (oh-my-pi) as an A2A server. Streaming is
 supported. Example: [examples/omp_agent.py](../../examples/omp_agent.py).
 
-omp runs as one long-lived `omp --mode rpc` process with one durable
-session, like Pi.
+Each A2A conversation has its own long-lived `omp --mode rpc` process and its
+own omp session, like Pi. See [Sessions](#sessions).
+
+The result is omp's last message; earlier ones are sent as progress. See
+[How the reply is sent](../server.md#how-the-reply-is-sent). When a
+background job reports after the answer, that report is the result.
 
 ## CLI
 
@@ -37,14 +41,21 @@ serve_agent(adapter, port=9015)
   client is not asked.
 - omp's own settings stay in effect. `providers.cacheWarming` defaults to
   `idle`, which sends small paid requests between turns to keep the
-  provider's prompt cache warm. Turn it off in omp's settings or with
+  provider's prompt cache warm. Each open process does this: up to 4 idle
+  ones, for up to 10 minutes. Turn it off in omp's settings or with
   `-- --config <overlay.yml>`.
 - Messages starting with `/` run as omp slash commands, from any A2A
-  client. That includes `/new`, `/fork`, `/resume`, plugin installs, and
-  model switches. None of them go through `--approval-mode`.
-- A command that switches sessions moves the server to that session.
-  After a restart, omp reopens the newest non-empty session in the
-  session directory.
+  client. That includes plugin installs and model switches. None of them go
+  through `--approval-mode`. Commands that need omp's terminal, such as
+  `/new`, `/fork`, and `/resume`, do not run: omp (19.8.14) sends them to the
+  model as normal text. For a new session, send a message without a
+  `contextId`.
+- `/session delete` deletes the session of this conversation, and the next
+  message starts a new one. The task itself can still be reported as failed.
+  `/move` and `/wt` move the session out of the conversation's folder. The
+  conversation continues in it until its process is closed (idle, a cancel, a
+  timeout or a server restart); the next message then starts a new session in
+  `--cwd`.
 - Work omp keeps running after its reply (background jobs, goals)
   belongs to the task until omp settles, within `--timeout`. If the last
   of those runs fails, so does the task.
@@ -53,13 +64,34 @@ serve_agent(adapter, port=9015)
 - When an omp turn fails, the client gets a generic error. At omp's cost
   cap, that message is the fixed "cost cap" text. omp's message, which
   can hold provider URLs, goes to the server log.
-- A cancel sends one `abort`. omp is killed, with the background jobs it
-  started:
-  - if it has not settled and answered within the cancel grace period
-    (10 seconds, `cancel_grace_timeout` in Python; an abort that cannot
-    be written in that time counts)
-  - at once if writing the abort fails or a second cancel arrives
-  - always on a turn timeout or shutdown
+- A cancel aborts the turn, then stops the omp of that conversation with
+  every job it still runs, also one that an earlier turn left running. Other
+  conversations go on. The next message starts omp again on the same session.
+  - omp gets the cancel grace period (10 seconds, `cancel_grace_timeout`
+    in Python) to end the turn. It is killed without waiting longer after
+    that, when the abort cannot be written, or on a second cancel.
+  - A turn timeout does the same, but omp gets at most 2 seconds after
+    `--timeout` to end the turn. Shutdown kills omp without an abort.
+  - If omp had not finished an answer and had not run a command, the stopped
+    request, with any text omp had begun to write, is taken out of the
+    conversation when omp opens the session again, so that omp does not do it
+    after all. This also happens after a crash (even one in the first
+    command), after a server restart, and for a request that the provider
+    refused, once omp is started again. The request stays in the session file,
+    on a side branch.
+  - To have it done after all, or continued, send the request again: omp no
+    longer sees it, and `/retry` finds nothing to retry. What a slash command
+    changed after a refused request, such as the model or plan mode, can be
+    lost with it at a later start of omp (not the model if `--model` is set).
+  - The next message starts with a short note about this. A message that
+    starts with `/`, also a path, is sent unchanged, and the note waits for
+    the next other message.
+  - A request stays when omp had run a command for it, also if that command was
+    canceled, or had finished a message in its answer. So does an image
+    without text, a request followed by `/compact` or `/clear`, and any
+    request that omp cannot take out (an older omp, or more than 1 MiB in one
+    reply, such as all user text of the session). The note then says that the
+    request was stopped and is withdrawn. A server restart forgets this note.
 - Processes run by omp's daemon (`omp ps`) are not stopped. Jobs are
   left running if omp exits on its own.
 - `--model` wins over the model a resumed session recorded. Give it as
@@ -82,10 +114,32 @@ image-only messages. Shared limits and failure cases are in
 
 ## Sessions
 
-omp reopens the newest session in its session directory. See
+Each A2A conversation (`contextId`) has its own omp process and its own
+folder in `--session-dir` for its session. A new `contextId`, or none, starts
+a new session that knows nothing of the others. A known one continues its
+session, also after a server restart. See
 [../cli.md](../cli.md#session-state).
+
+- At most 8 turns run at the same time. A message over that waits until one
+  of them has ended. Messages of one conversation always run one by one.
+- At most 4 processes without a running turn stay open, each for up to 10
+  minutes. The next message of a closed one starts omp again on the same
+  session, which takes under a second.
+- Closing an idle process also stops programs omp started in the background
+  that it still owns, for example a dev server.
+- All conversations work in the same `--cwd` folder and as the same user.
+  Separate sessions are not a security boundary.
+- An omp process takes about 300 MB of memory.
+- Two servers must not share a `--session-dir`. The adapter never deletes a
+  session.
+
+**After an upgrade from 0.4 or earlier**, conversations start with new
+sessions, and the command line cannot continue the old one. It stays on disk,
+directly in `--session-dir`. In Python, `enforce_single_context=False` still
+opens it and puts all conversations into that one session.
 
 ## Configuration
 
-omp reads its own settings and installed extensions. It keeps one
-process running, so restart the server after changing omp's config.
+omp reads its own settings and installed extensions when a process starts.
+Processes stay open between messages, so restart the server after changing
+omp's config.

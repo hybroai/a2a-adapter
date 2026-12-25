@@ -10,9 +10,20 @@ import sys
 import uuid
 from pathlib import Path
 
+from a2a_adapter.base_adapter import _STOPPED_NOTE
+from a2a_adapter.integrations._rpc_pool import digest_name
 from tests.omp_fake import FAKE_SCRIPT, FakeOmp
 
-from .contracts import expect_card, expect_failure, expect_reply, expect_stream, raw_part
+from .contracts import (
+    expect_card,
+    expect_failure,
+    expect_one_conversation,
+    expect_reply,
+    expect_separate_conversations,
+    expect_stream,
+    expect_user_error,
+    raw_part,
+)
 from .harness import (
     Server,
     Workspace,
@@ -36,32 +47,91 @@ def rpc_executable(ws: Workspace, fake: FakeOmp) -> Path:
     return ws.wrapper(f"{fake.dir.parent.name}-rpc", [sys.executable, str(script)])
 
 
+async def check_parallel_conversations(
+    ws: Workspace, args: list[str], fake: FakeOmp, name: str, session_flag: str, reply: str
+) -> None:
+    """Pi and omp: a process and a session for each conversation, also at the same time.
+
+    The fake holds the turn "hold" open until the file "go" exists.
+    """
+    one, other = uuid.uuid4().hex, uuid.uuid4().hex
+
+    def session() -> str:
+        """The session of the process that started last."""
+        return Path(fake.argv[fake.argv.index(session_flag) + 1]).name
+
+    def pid_of(message: str) -> int:
+        entries = [e for e in fake.log() if e["dir"] == "in"]
+        return next(e["pid"] for e in entries if e["frame"].get("message") == message)
+
+    async with Server(ws, args, fake.env) as server, client_for(server) as client:
+        async with check(f"{name}: every conversation gets its own process and session"):
+            before = len(fake.pids)
+            await expect_reply(client, "one", reply, context_id=one)
+            expect(session() == digest_name(one), f"session {session()!r} for {one}")
+            await expect_separate_conversations(client, one, reply)
+            expect(len(fake.pids) == before + 3, f"want 3 new processes: {fake.pids}")
+
+        async with check(f"{name}: a cancel stops one of two running conversations"):
+            holding = asyncio.create_task(
+                expect_stream(client, "hold", "held on", context_id=other)
+            )
+            try:
+                await fake.wait_log(lambda e: e["frame"].get("message") == "hold")
+                expect(session() == digest_name(other), f"session {session()!r} for {other}")
+                await cancel_mid_stream(ws, client, "slow", context_id=one)
+                expect(not holding.done(), "the other conversation ended too")
+                expect(is_alive(pid_of("hold")), "the cancel killed the other process")
+                expect(pid_of("one") == pid_of("first conversation"), "the process was not reused")
+                alive = await ws.wait_dead([pid_of("one")])
+                expect(not alive, f"processes still alive after cancel: {alive}")
+                (fake.dir / "go").touch()
+                await holding
+            finally:
+                holding.cancel()
+                await asyncio.gather(holding, return_exceptions=True)
+            await expect_reply(client, "other goes on", reply, context_id=other)
+            await expect_reply(client, "one goes on", reply, context_id=one)
+            prompts = [frame["message"] for frame in fake.received("prompt")][-2:]
+            want = ["other goes on", _STOPPED_NOTE + "one goes on"]
+            expect(prompts == want, f"the note went to the wrong conversation: {prompts}")
+
+        async with check(f"{name}: shutdown stops the processes of all conversations"):
+            expect(await server.stop(), "server did not stop on SIGINT")
+            alive = await ws.wait_dead(fake.pids)
+            expect(not alive, f"processes still alive after shutdown: {alive}")
+
+    async with Server(ws, args, fake.env) as server, client_for(server) as client:
+        async with check(f"{name}: a conversation keeps its session after a server restart"):
+            for context in (one, other):
+                await expect_reply(client, "back", reply, context_id=context)
+                expect(session() == digest_name(context), f"session {session()!r} for {context}")
+
+
 def _fake_pi(ws: Workspace) -> FakeOmp:
     # The JSONL commands and deltas are shared. Pi has no unsolicited ready frame
     # and ends turns with agent_settled rather than omp's prompt_result.
     settled = {"frame": {"type": "agent_settled"}}
-    aborted = {
-        "type": "message_update",
-        "assistantMessageEvent": {"type": "error", "reason": "aborted"},
-    }
     return FakeOmp(
         ws.root / "pi",
         {
             "startup": {"no_ready": True},
             "prompts": {
                 "*": [{"reply": {}}, {"delta": "all "}, {"delta": "clear"}, settled],
-                # Two deltas so the executor can release the first before the abort.
                 "slow": [
                     {"reply": {}},
+                    {"spawn_moved": "moved"},
                     {"delta": "partial"},
-                    {"delta": "pending"},
-                    {"until_abort": True},
+                    {"hang": True},
                 ],
                 "crash": [{"reply": {}}, {"exit": 3}],
+                "hold": [{"reply": {}}, {"delta": "held "}, {"until_file": "go"}, {"delta": "on"}]
+                + [settled],
                 # Never quiet for a full timeout, but the whole turn must time out.
                 "drip": [{"reply": {}}] + [{"delta": "tick"}, {"sleep": 0.2}] * 12 + [settled],
+                # Pi 1.10.0 runs each tool command outside its own process group.
+                "tool": [{"reply": {}}, {"spawn_detached": "tool"}, {"hang": True}],
             },
-            "on_abort": [{"abort_reply": {}}, {"frame": aborted}, settled],
         },
     )
 
@@ -69,17 +139,9 @@ def _fake_pi(ws: Workspace) -> FakeOmp:
 async def scenario_pi(ws: Workspace) -> None:
     fake = _fake_pi(ws)
     timeout = 1.5
-    args = cli_args(
-        "pi",
-        ws,
-        "--session-id",
-        "fake-session",  # The session returned by the fake's get_state.
-        "--session-dir",
-        str(ws.root / "pi-sessions"),
-        "--timeout",
-        str(timeout),
-        executable=rpc_executable(ws, fake),
-    )
+    executable = rpc_executable(ws, fake)
+    sessions = ("--session-dir", str(ws.root / "pi-sessions"))
+    args = cli_args("pi", ws, *sessions, "--timeout", str(timeout), executable=executable)
     context = uuid.uuid4().hex
     async with Server(ws, args, fake.env) as server, client_for(server) as client:
         async with check("pi: first turn starts RPC, streaming reuses it"):
@@ -93,16 +155,23 @@ async def scenario_pi(ws: Workspace) -> None:
             expect(commands == ["get_state", "prompt", "prompt"], f"RPC commands: {commands}")
             expect(len(fake.pids) == 1, f"expected one Pi process: {fake.pids}")
 
-        async with check("pi: cancel aborts the turn; the same session answers cleanly"):
+        async with check("pi: cancel stops Pi and all its processes; the same session goes on"):
+            ws.track_pids(fake.dir / "moved")
+            ws.track_pids(fake.dir / "moved-command")
             pid = fake.pid
             await cancel_mid_stream(ws, client, "slow", context_id=context)
-            # The SDK interrupts the caller as well as calling adapter.cancel().
-            # Pi retires the interrupted process to discard session-scoped events.
-            expect(not await ws.wait_dead([pid]), f"Pi {pid} survived interruption")
-            expect(bool(fake.received("abort")), "Pi never received an abort")
+            # Pi kills its command on SIGTERM, but not a child that left the command's group.
+            pids = [pid, fake.child_pid("moved-command"), fake.child_pid("moved")]
+            alive = await ws.wait_dead(pids)
+            expect(not alive, f"processes of Pi survived the cancel: {alive} of {pids}")
             await expect_reply(client, "after cancel", "all clear", context_id=context)
+            await expect_reply(client, "one more", "all clear", context_id=context)
+            prompts = [frame["message"] for frame in fake.received("prompt")]
+            want = ["slow", _STOPPED_NOTE + "after cancel", "one more"]
+            expect(prompts[-3:] == want, f"the stopped request was not named once: {prompts}")
             argv = fake.argv
-            expect(argv[argv.index("--session-id") + 1] == "fake-session", f"lost session: {argv}")
+            session = argv[argv.index("--session-id") + 1]
+            expect(session == digest_name(context), f"lost session: {argv}")
 
         async with check("pi: crash after acceptance fails without replay; next turn restarts"):
             starts = len(fake.pids)
@@ -128,6 +197,30 @@ async def scenario_pi(ws: Workspace) -> None:
             alive = await ws.wait_dead(fake.pids)
             expect(not alive, f"Pi processes still alive after shutdown: {alive}")
 
+    async with Server(ws, args, fake.env) as server, client_for(server) as client:
+        async with check("pi: shutdown mid-run stops Pi and its tool command"):
+            ws.track_pids(fake.dir / "tool")
+            streaming = asyncio.create_task(stream(client, "tool", []))
+            try:
+                tool = await fake.wait_child("tool")
+                expect(await server.stop(), "server did not stop on SIGINT")
+                alive = await ws.wait_dead([*fake.pids, tool])
+                expect(not alive, f"Pi processes still alive after shutdown: {alive}")
+            finally:
+                streaming.cancel()
+                await asyncio.gather(streaming, return_exceptions=True)
+
+    args = cli_args("pi", ws, *sessions, executable=executable)
+    await check_parallel_conversations(ws, args, fake, "pi", "--session-id", "all clear")
+
+    args = cli_args("pi", ws, *sessions, "--session-id", "mine", executable=executable)
+    async with Server(ws, args, fake.env) as server, client_for(server) as client:
+        async with check("pi: --session-id serves one conversation and refuses a second one"):
+            await expect_reply(client, "first", "all clear", context_id=context)
+            await expect_one_conversation(client, context, "all clear")
+            argv = fake.argv
+            expect(argv[argv.index("--session-id") + 1] == "mine", f"wrong session: {argv}")
+
 
 async def scenario_antigravity(ws: Workspace) -> None:
     script = ws.root / "fake_agy.py"
@@ -141,6 +234,14 @@ async def scenario_antigravity(ws: Workspace) -> None:
             prompt = "/review two words\nnext line"
             await expect_stream(client, prompt, f"resumed: {prompt}", context_id=first["contextId"])
             await expect_reply(client, "other", "new: other")
+
+        async with check("antigravity: a message that is too long fails with the reason"):
+            reason = (
+                "The message is too long for the Antigravity CLI: its text and the list of "
+                "attached files can take at most 131063 bytes. Shorten the message and send it "
+                "again."
+            )
+            await expect_user_error(client, "x" * 131064, reason)
 
         async with check("antigravity: cancel kills agy and its detached tool"):
             await cancel_mid_stream(ws, client, "agy-cancel", tag="agy-cancel")

@@ -15,13 +15,13 @@ Replaces: client.py (deprecated in v0.2, removed in v0.3)
 import asyncio
 import contextlib
 import hmac
-import inspect
 import ipaddress
 import logging
 import os
 import signal
 import sys
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -58,7 +58,12 @@ from a2a.types import (
     Task,
     TaskState,
 )
-from a2a.utils.errors import InvalidParamsError
+from a2a.utils.errors import (
+    ContentTypeNotSupportedError,
+    InvalidParamsError,
+    PushNotificationNotSupportedError,
+    UnsupportedOperationError,
+)
 from a2a.utils.constants import (
     AGENT_CARD_WELL_KNOWN_PATH,
     PROTOCOL_VERSION_CURRENT,
@@ -85,6 +90,8 @@ _INTERRUPT_SIGNALS = frozenset(
     sig for sig in (signal.SIGINT, getattr(signal, "SIGHUP", None)) if sig is not None
 )
 
+# After SIGTERM: how long the server stays once only idle subscriptions are open.
+_IDLE_STREAM_GRACE = 2.0
 
 _RESOLVE_TIMEOUT = 5.0
 _PUSH_URL_REJECTED = "Rejected push notification URL: only public http(s) URLs are allowed"
@@ -96,6 +103,14 @@ _TERMINAL_STATES = frozenset(
         TaskState.TASK_STATE_FAILED,
         TaskState.TASK_STATE_REJECTED,
     }
+)
+_TASK_RUNNING = (
+    "This task is still running and takes no further message. Wait for it to end, "
+    "or send the message with the contextId and without a taskId."
+)
+_BUSY_POLL = 0.02  # seconds between two looks at whether the SDK is done with a run
+_PAUSED_STATES = frozenset(
+    {TaskState.TASK_STATE_INPUT_REQUIRED, TaskState.TASK_STATE_AUTH_REQUIRED}
 )
 
 
@@ -474,22 +489,106 @@ def _create_compat_agent_card_routes(agent_card: AgentCard) -> list[Route]:
     return [Route(path=path, endpoint=_get_agent_card, methods=["GET"]) for path in paths]
 
 
-def _push_sender(
-    httpx_client: httpx.AsyncClient, config_store: InMemoryPushNotificationConfigStore
-) -> BasePushNotificationSender:
-    """Build the push sender for whichever a2a-sdk 1.x is installed.
+class _RequestHandler(DefaultRequestHandler):
+    """Refuses messages it cannot serve, and counts the streams that may wait forever.
 
-    1.0 requires a ``context``; from 1.3 it is ignored and logs a
-    deprecation warning unless it is None, so pass it only when required.
+    Those are the SubscribeToTask streams that wait for an event. Every other
+    request ends by itself. So does a subscription to a task that ran in this
+    process, though its events can lag behind the run (a slow push receiver or
+    task store). Not so while the task waits for input, or if an earlier process
+    left it unfinished.
     """
-    kwargs: dict[str, Any] = {"httpx_client": httpx_client, "config_store": config_store}
-    try:
-        context = inspect.signature(BasePushNotificationSender).parameters.get("context")
-    except (TypeError, ValueError):  # uninspectable: only 1.0 needs a context, and it's not
-        context = None
-    if context is not None and context.default is inspect.Parameter.empty:
-        kwargs["context"] = ServerCallContext()
-    return BasePushNotificationSender(**kwargs)
+
+    idle_subscriptions = 0
+
+    def _check_send(self, params) -> None:
+        """Refuse what this server cannot do, before a task exists or is reserved."""
+        if not self._agent_card.capabilities.push_notifications and params.configuration.HasField(
+            "task_push_notification_config"
+        ):
+            raise PushNotificationNotSupportedError(
+                message="Push notifications are not supported by the agent"
+            )
+        if self.agent_executor.rejects_attachments:
+            for number, part in enumerate(params.message.parts, 1):
+                if part.WhichOneof("content") in ("raw", "url"):
+                    # No type, name or URL: the client wrote them.
+                    raise ContentTypeNotSupportedError(
+                        message=f"Attachment input is not enabled (part {number})."
+                    )
+
+    @asynccontextmanager
+    async def _claim(self, params, context):
+        """Let a message through to its task only if the task is not running.
+
+        The SDK would queue the message, answer it with the result of the run
+        before it, and then run it without a reader.
+        """
+        task_id, executor = params.message.task_id, self.agent_executor
+        # Read as this caller, so another caller's task stays "not found". The
+        # stored state says nothing: it stays "working" if a run ended badly.
+        if not task_id or await self.task_store.get(task_id, context) is None:
+            yield
+            return
+        claim = executor.claim(task_id)
+        if claim is None:
+            raise UnsupportedOperationError(message=_TASK_RUNNING)
+        try:
+            # The SDK has no public way to ask for what follows. The last run may
+            # be over while the SDK still stores its result, sends it to a slow push
+            # receiver, or has it queued for the clients; a message sent on now would
+            # be answered with that result.
+            active = await self._active_task_registry.get(task_id)
+            while (
+                active
+                and not active.is_finished
+                and (
+                    active._request_lock.locked()
+                    or not active._event_queue_subscribers._incoming_queue.empty()
+                )
+            ):
+                await asyncio.sleep(_BUSY_POLL)
+            # A cancel holds _lock while it runs and then interrupts the producer,
+            # which runs nothing any more.
+            if active:
+                async with active._lock:
+                    producer = active._producer_task  # None if its start failed
+                    if producer and producer.cancelling():
+                        raise UnsupportedOperationError(message="This task was canceled.")
+            yield
+        finally:
+            executor.unclaim(task_id, claim)
+
+    async def on_message_send(self, params, context):
+        self._check_send(params)
+        async with self._claim(params, context):
+            return await super().on_message_send(params, context)
+
+    async def on_message_send_stream(self, params, context):
+        if self._agent_card.capabilities.streaming:  # else the SDK refuses the method itself
+            self._check_send(params)
+        async with self._claim(params, context):
+            stream = super().on_message_send_stream(params, context)
+            async with contextlib.aclosing(stream):
+                async for event in stream:
+                    yield event
+
+    async def on_subscribe_to_task(self, params, context):
+        idle = not self.agent_executor.has_run(params.id)
+        first = True  # the stored task, not an event of a run
+        self.idle_subscriptions += idle
+        try:
+            async for event in super().on_subscribe_to_task(params, context):
+                self.idle_subscriptions -= idle
+                status = getattr(event, "status", None)
+                paused = status is not None and status.state in _PAUSED_STATES
+                idle, first = paused or (idle and first), False
+                try:
+                    yield event
+                finally:
+                    self.idle_subscriptions += idle
+        finally:
+            self.idle_subscriptions -= idle
 
 
 def to_a2a(
@@ -534,10 +633,9 @@ def to_a2a(
             can make it send requests.
         allow_private_push_urls: Also accept push URLs on localhost, private
             networks and other non-public addresses (default False: those
-            are rejected with invalid params, -32602 on the A2A 1.0 JSON-RPC
-            methods and -32603 on the v0.3 names under a2a-sdk 1.0; each
-            push connection is checked again and pinned to a checked
-            address, and ``HTTP(S)_PROXY`` env vars are not used for pushes).
+            are rejected with invalid params, -32602; each push connection
+            is checked again and pinned to a checked address, and
+            ``HTTP(S)_PROXY`` env vars are not used for pushes).
         expose_error_details: Send exception text to clients, for local
             debugging. Off by default: a failed task reports a generic
             message with its task id, the exception stays in the server log,
@@ -584,13 +682,13 @@ def to_a2a(
             # checked address. httpx ignores env proxies with a transport.
             push_kwargs["transport"] = _make_pinned_push_transport()
         push_httpx_client = _make_push_client(follow_redirects=False, **push_kwargs)
-        push_sender = _push_sender(push_httpx_client, push_config_store)
+        push_sender = BasePushNotificationSender(push_httpx_client, push_config_store)
     task_store = task_store or _BoundedInMemoryTaskStore(push_config_store)
 
     executor = AdapterAgentExecutor(
         adapter, observer=activity, expose_error_details=expose_error_details
     )
-    handler = DefaultRequestHandler(
+    handler = _RequestHandler(
         agent_executor=executor,
         task_store=task_store,
         agent_card=agent_card,
@@ -626,11 +724,14 @@ def to_a2a(
         middleware.append(Middleware(ActivityMiddleware, log=activity))
     middleware.append(Middleware(SDKLogScope))
 
-    return Starlette(routes=routes, lifespan=_lifespan, middleware=middleware)
+    app = Starlette(routes=routes, lifespan=_lifespan, middleware=middleware)
+    # For serve_agent's shutdown: how many open requests nobody will end.
+    app.state.idle_streams = lambda: handler.idle_subscriptions
+    return app
 
 
 class _ReadyServer(uvicorn.Server):
-    """Uvicorn server with two hooks.
+    """Uvicorn server with two hooks and a SIGTERM that lets streams finish.
 
     ``on_ready`` runs once the socket is listening. ``on_interrupt`` (optional,
     synchronous) runs inside the signal handler on Ctrl+C (SIGINT), on SIGHUP
@@ -640,22 +741,54 @@ class _ReadyServer(uvicorn.Server):
     SIGTERM keeps uvicorn's graceful drain; the lifespan's ``adapter.close()``
     stops the children afterwards.
 
-    The work must be synchronous: uvicorn re-raises captured signals after
-    ``serve()`` returns, so after SIGTERM (or a forced exit) nothing scheduled
-    on the event loop is guaranteed to run.
+    Streams need help to drain: sse-starlette (the SDK's SSE responses) cuts
+    them all, without a final state, once it learns that the server is exiting.
+    It learns that from ``uvicorn.Server.handle_exit``, which it replaces, and
+    from ``should_exit`` of the server whose method handles SIGTERM. So a first
+    SIGTERM only sets ``should_exit``; uvicorn's ``handle_exit`` gets it later:
+    on a second signal, at the end, or when only ``idle_streams`` are left.
+
+    ``on_interrupt`` must be synchronous: uvicorn re-raises captured signals
+    after ``serve()`` returns, so after SIGTERM (or a forced exit) nothing
+    scheduled on the event loop is guaranteed to run.
     """
 
-    def __init__(self, config: uvicorn.Config, on_ready, on_interrupt=None) -> None:
+    def __init__(
+        self, config: uvicorn.Config, on_ready, on_interrupt=None, idle_streams=lambda: 0
+    ) -> None:
         super().__init__(config)
         self._on_ready = on_ready
         self._on_interrupt = on_interrupt
+        self._idle_streams = idle_streams
         self._signal_count = 0
+        self._sigterm_held = False
         self._interrupt_done = False
 
     async def startup(self, sockets=None) -> None:
         await super().startup(sockets=sockets)
         if self.started and not self.should_exit:
             self._on_ready()
+
+    async def shutdown(self, sockets=None) -> None:
+        ending = asyncio.create_task(self._end_idle_streams())
+        try:
+            await super().shutdown(sockets=sockets)
+        finally:
+            ending.cancel()
+
+    async def _end_idle_streams(self) -> None:
+        idle_since = time.monotonic()
+        while not self._sigterm_held or time.monotonic() - idle_since < _IDLE_STREAM_GRACE:
+            await asyncio.sleep(0.1)
+            if len(self.server_state.tasks) > self._idle_streams():
+                idle_since = time.monotonic()
+        self._pass_on_sigterm()
+
+    def _pass_on_sigterm(self) -> None:
+        """Give a held SIGTERM to sse-starlette and to uvicorn, which re-raises it."""
+        if self._sigterm_held:
+            self._sigterm_held = False
+            super().handle_exit(signal.SIGTERM, None)
 
     @contextlib.contextmanager
     def capture_signals(self):
@@ -667,24 +800,31 @@ class _ReadyServer(uvicorn.Server):
         handlers are back, so the process still exits by SIGHUP afterwards.
         """
         with super().capture_signals():
-            sighup = getattr(signal, "SIGHUP", None)
-            if (
-                sighup is None
-                or threading.current_thread() is not threading.main_thread()
-                or signal.getsignal(sighup) is signal.SIG_IGN  # e.g. under nohup: keep it
-            ):
+            if threading.current_thread() is not threading.main_thread():
                 yield
                 return
-            original = signal.signal(sighup, self.handle_exit)
+            # Not the bound method: sse-starlette would find this server in it.
+            signal.signal(signal.SIGTERM, lambda sig, frame: self.handle_exit(sig, frame))
+            sighup = getattr(signal, "SIGHUP", None)
+            if sighup is not None and signal.getsignal(sighup) is signal.SIG_IGN:
+                sighup = None  # e.g. under nohup: keep it
+            original = signal.signal(sighup, self.handle_exit) if sighup is not None else None
             try:
                 yield
             finally:
-                signal.signal(sighup, original)
+                if sighup is not None:
+                    signal.signal(sighup, original)
+                self._pass_on_sigterm()
 
     def handle_exit(self, sig: int, frame) -> None:
-        super().handle_exit(sig, frame)
         # Our own counter: uvicorn sets force_exit only on a second SIGINT.
         self._signal_count += 1
+        if sig == signal.SIGTERM and self._signal_count == 1:
+            self._sigterm_held = True
+            self.should_exit = True
+            return
+        self._pass_on_sigterm()
+        super().handle_exit(sig, frame)
         if self._on_interrupt is None or self._interrupt_done:
             return
         if sig in _INTERRUPT_SIGNALS or self._signal_count >= 2:
@@ -759,8 +899,8 @@ def serve_agent(
             import string, not an app object.
 
     Ctrl+C or a terminal hangup stops running CLI agents (and everything they started)
-    immediately; SIGTERM lets in-flight requests finish within uvicorn's
-    graceful timeout, then stops them.
+    immediately; SIGTERM lets in-flight requests and streams finish within
+    uvicorn's ``timeout_graceful_shutdown`` (default: no limit), then stops them.
 
     Example:
         >>> from a2a_adapter import N8nAdapter, serve_agent
@@ -798,7 +938,12 @@ def serve_agent(
         if app_dir is not None:
             sys.path.insert(0, app_dir)
         config = uvicorn.Config(app, host=host, port=port, log_level=log_level, **kwargs)
-        server = _ReadyServer(config, on_ready=lambda: None, on_interrupt=on_interrupt)
+        server = _ReadyServer(
+            config,
+            on_ready=lambda: None,
+            on_interrupt=on_interrupt,
+            idle_streams=app.state.idle_streams,
+        )
         try:
             server.run()
         except KeyboardInterrupt:
@@ -831,7 +976,10 @@ def serve_agent(
             **kwargs,
         )
         server = _ReadyServer(
-            config, on_ready=lambda: display.ready(agent_card), on_interrupt=on_interrupt
+            config,
+            on_ready=lambda: display.ready(agent_card),
+            on_interrupt=on_interrupt,
+            idle_streams=app.state.idle_streams,
         )
         try:
             server.run()

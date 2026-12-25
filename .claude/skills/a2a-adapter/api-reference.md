@@ -1,6 +1,6 @@
 # a2a-adapter API Reference
 
-**API line**: 0.2 | **A2A SDK**: `a2a-sdk` 1.x | **Python**: >=3.11 | **License**: Apache-2.0
+**API line**: 0.2 | **A2A SDK**: `a2a-sdk` 1.4 or newer 1.x | **Python**: >=3.11 | **License**: Apache-2.0
 
 For installation and quickstart, see SKILL.md.
 
@@ -72,7 +72,7 @@ adapter = N8nAdapter(
 serve_agent(adapter, port=9000)
 ```
 
-With `multimodal_mode=False`, a message with a file fails before the webhook is called. Multimodal mode adds `file_field`, `image_field`, `encode_files_base64`, `fetch_file_urls`, `max_file_bytes`, `supported_input_types` and `supported_output_types`. In multimodal mode the adapter returns multimodal responses when the workflow returns structured content.
+With `multimodal_mode=False`, a message with a file is refused (JSON-RPC `-32005`). Multimodal mode adds `file_field`, `image_field`, `encode_files_base64`, `fetch_file_urls`, `max_file_bytes`, `supported_input_types` and `supported_output_types`. In multimodal mode the adapter returns multimodal responses when the workflow returns structured content.
 
 ### LangChainAdapter -- LangChain Runnable (auto-streaming)
 
@@ -242,15 +242,16 @@ with stream-json input. Do not supply `--input-format` or
 Send `Part(raw=image_bytes, media_type="image/png")` in `message.parts`;
 for a direct `invoke` or `stream` pass `context=ctx` with the full message.
 With images, the parts are authoritative: text blocks keep their positions
-and image-only messages need no placeholder. Unsupported attachments, URLs
-and attachments while disabled fail before a turn. Limits: 10 images, 3 MiB
+and image-only messages need no placeholder. Unsupported attachments and URLs
+fail before a turn; while disabled, a message with any file is refused
+(JSON-RPC `-32005`) and no task is made. Limits: 10 images, 3 MiB
 each and 16 MiB combined in raw bytes, 8,000 pixels per side, 16 million
 pixels per image. A provider may reject smaller requests. Configure proxy
 limits separately. Do not assume native session or A2A task history is ephemeral.
 
-Pi keeps a single session (`session_id`, default `a2a-pi-agent`, stored under `.../pi/<hash>/sessions`). By default the adapter binds to the first A2A `contextId` and fails tasks from any other context; pass `enforce_single_context=False` to let every context share that one Pi session.
+Pi runs one process and one session per A2A `contextId` (stored under `.../pi/<hash>/sessions`): a new context, or none, starts a new session, and a known one continues its session, also after a server restart. At most 8 turns run at once and more wait; at most 4 idle processes stay open, for up to 10 minutes. With `session_id` the server has that one session and serves one conversation: tasks from any other context fail (the client is told that the agent is already in use by another conversation). `enforce_single_context=False` lets every context share one session (`a2a-pi-agent`). After an upgrade from 0.4 or earlier, `session_id="a2a-pi-agent"` continues the old session.
 
-omp (oh-my-pi) works the same way: one `omp --mode rpc` process and one session (the newest in `.../omp/<hash>/sessions`), bound to the first `contextId`. omp runs tools without asking unless `approval_mode` is set, and then denies the tools that need approval (the client is not asked). Messages starting with `/` run as omp slash commands for any client, including session switches and plugin installs. omp's `providers.cacheWarming` (default `idle`) sends small paid requests between turns; disable it in omp's settings or with `cli_args=["--config", overlay]`. Work omp runs after its reply belongs to the task until omp settles, and the task fails if the last such run fails. A turn with no text fails (a local slash command may print nothing). When a turn fails the client gets a generic error (a fixed message at omp's cost cap) and omp's message goes to the server log. `cli_args` must not contain `--`. A cancel sends one `abort` and kills omp (SIGKILL, with its background jobs) if it has not settled and answered within `cancel_grace_timeout` (an abort that cannot be written in that time counts), and at once if writing the abort fails or a second cancel arrives; a turn timeout and shutdown always kill it.
+omp (oh-my-pi) works the same way: one `omp --mode rpc` process and one session per `contextId`, each in its own folder under `.../omp/<hash>/sessions`. It has no `session_id`; `enforce_single_context=False` lets every context share the newest session directly in that folder, where versions up to 0.4 kept theirs. omp runs tools without asking unless `approval_mode` is set, and then denies the tools that need approval (the client is not asked). Messages starting with `/` run as omp slash commands for any client, including plugin installs and model switches; commands that need omp's terminal, such as `/new` and `/resume`, reach the model as normal text. omp's `providers.cacheWarming` (default `idle`) sends small paid requests between turns, from each open process; disable it in omp's settings or with `cli_args=["--config", overlay]`. Work omp runs after its reply belongs to the task until omp settles, and the task fails if the last such run fails. A turn with no text fails (a local slash command may print nothing). When a turn fails the client gets a generic error (a fixed message at omp's cost cap) and omp's message goes to the server log. `cli_args` must not contain `--`. A cancel sends one `abort`, waits until omp has settled (at most `cancel_grace_timeout`; not at all if the abort cannot be written or a second cancel arrives), then kills omp (SIGKILL) with every job it still runs, also one that an earlier turn left; the next message starts omp again on the newest session. A turn timeout does the same, with at most 2 seconds for the abort; shutdown kills omp without an abort. After a cancel, timeout or crash, Pi and omp get a fixed note before the next message (not before a slash command) that the previous request was stopped and is withdrawn, so they do not answer it again. omp also takes a request for which it had finished no message and run no command out of the conversation when it opens the session again: to have it done after all, send it again.
 
 **DeepSeekHarnessAdapter** wraps `deepseek-harness-sdk` (install `a2a-adapter[deepseek-harness]`, set `DEEPSEEK_API_KEY`):
 
@@ -364,7 +365,7 @@ Run it from the project directory the agent should work in. Options before `--` 
 Agent-specific options:
 - **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
 - **`antigravity`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
-- **`pi`:** `--session-id` (default `a2a-pi-agent`), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
+- **`pi`:** `--session-id` (one fixed session for one conversation; default: a session per conversation), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
 - **`omp`:** `--model`, `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`), `--session-dir`; `A2A_OMP_COMMAND` selects an omp source command. Session, mode, approval and provider flags after `--` are rejected (give `--model` as `provider/id`), as are a leading omp subcommand such as `acp` and a second `--`.
 - **`dsh`:** `--model`, `--provider`, `--profile`, `--dsh-home`, `--reasoning-effort`, `--max-tokens`, `--startup-timeout`. For images use `--provider deepseek-official --model deepseek-flash --image-input` and optionally repeat `--image-mime-type`.
 
@@ -417,7 +418,11 @@ app = to_a2a(
 
 The default task store keeps the 1000 newest finished tasks, and `tasks/get` for an older one returns task not found. To keep everything, pass `task_store=InMemoryTaskStore()` or a database store, to `to_a2a` or `serve_agent`; the CLI has no such option.
 
-The app serves JSON-RPC at `/` (A2A 1.0 methods plus the v0.3 names for older clients), REST routes, and the AgentCard at `/.well-known/agent-card.json` (also the legacy `/.well-known/agent.json`). On the generated AgentCard, `streaming` is auto-detected and `push_notifications` is off unless you pass `push_notifications=True`. With push on, URLs on localhost and private or non-public addresses are rejected unless `allow_private_push_urls=True` (JSON-RPC `-32602` on A2A 1.0 methods, HTTP 400 on REST, `-32603` on the v0.3 method names under a2a-sdk 1.0).
+The app serves JSON-RPC at `/` (A2A 1.0 methods plus the v0.3 names for older clients; with an `A2A-Version: 1.x` header a v0.3 name is unknown, `-32601`; a 1.0 request without an `id` runs but gets HTTP 204 and no body), REST routes, and the AgentCard at `/.well-known/agent-card.json` (also the legacy `/.well-known/agent.json`). On the generated AgentCard, `streaming` is auto-detected and `push_notifications` is off unless you pass `push_notifications=True`. With push off, a message that carries a push config is refused (JSON-RPC `-32003`, HTTP 400 on REST). With push on, URLs on localhost and private or non-public addresses are rejected unless `allow_private_push_urls=True` (JSON-RPC `-32602`, HTTP 400 on REST).
+
+A message whose `taskId` names a task that is still running is refused with JSON-RPC `-32004` (HTTP 400 on REST). Wait for the task to end, or send only the `contextId` to start a new task in the same conversation. A reply to an `input-required` task runs; of two replies at once, one is refused.
+
+A task's `history` holds the user's message, the agent's progress messages, and after a question also the question and the reply; the last answer is only in `status.message`. Files of the first message are kept without content or link. `historyLength: N` returns the newest N, `0` none (for a v0.3 client `0` means no limit). Everyone who can read the task can read its history.
 
 ### `build_agent_card()` -- generate AgentCard
 
@@ -447,10 +452,12 @@ Default url is `http://localhost:9000/`. Override with `url="http://prod:8080/"`
 
 All methods receiving `**kwargs` get `context=RequestContext` from the bridge layer. The bridge calls `cancel(context=ctx)` without `context_id`, so identify the task to stop with `kwargs["context"].task_id` (or `.context_id`).
 
+`cancel()` runs while `invoke()`/`stream()` is still going; when it returns, the run is interrupted with `CancelledError`. A `cancel()` that waits for its run to end must stop the run first, and one that stops the run itself should wait for its cleanup before it returns. It is not called for a task that an earlier server process left unfinished.
+
 **Behavioral notes:**
 - `invoke()` is the ONLY required method; all others are optional
 - `stream()` is auto-detected: if overridden, `supports_streaming()` returns `True`
-- When the adapter supports streaming, the bridge uses `stream()` for every request, including non-streaming `SendMessage`; the reply then holds all streamed text
+- When the adapter supports streaming, the bridge uses `stream()` for every request, including non-streaming `SendMessage`; the reply then holds all streamed text (for Claude Code, DeepSeek Harness, Pi and omp only the agent's last message, see below)
 - Exceptions in `invoke()`/`stream()` are caught and converted to failed tasks automatically
 - Raise `CancelledByAdapterError` from `invoke()`/`stream()` when `cancel()` stopped the task: the bridge treats it as already canceled, not failed, and sends nothing more
 - `context_id` enables multi-turn conversations (same ID = same conversation)
@@ -575,7 +582,7 @@ class MultimodalAdapter(BaseA2AAdapter):
         yield Part(url="http://example.com/chart.png", filename="chart.png", media_type="image/png")
 ```
 
-**File input:** `user_input` is only the text. An adapter written directly on `BaseA2AAdapter` can read client files from `kwargs["context"].message.parts`; the built-in text-only adapters fail such messages before the agent runs.
+**File input:** `user_input` is only the text. An adapter written directly on `BaseA2AAdapter` can read client files from `kwargs["context"].message.parts`; for the built-in adapters that read only text, or whose image or file input is off, the server refuses such messages with JSON-RPC `-32005` (HTTP 400 on REST) and makes no task. A subclass of one of these that reads the files itself sets the class attribute `_rejects_attachments = False`.
 
 **Return types:**
 - `invoke()` -> `str` (text only) or `list[Part]` (multimodal)
@@ -682,8 +689,9 @@ The `AdapterAgentExecutor` bridge handles:
 - Routing to `stream()` when `adapter.supports_streaming()`, else `invoke()`
 - Converting text/multimodal responses to A2A events via `TaskUpdater`
 - Filtering non-text parts by the client's `acceptedOutputModes` (text always passes; a response left with nothing fails)
+- Returning only the agent's last message as the result (Claude Code, Codex, DeepSeek Harness, Pi, omp): earlier messages are sent as `working` status messages and stay in the task's `history`. Other adapters return all their text
 - Error handling (exception -> Task with state=failed; the client gets a generic message with the task id and the exception goes to the server log, unless it is a `UserFacingError` or `expose_error_details=True`)
-- Cancellation (`adapter.cancel()` -> Task with state=canceled; if `adapter.cancel()` raises -> Task with state=failed, a "Cancel failed" message, and the cancel request returns that failed task; both hold when `adapter.cancel()` awaits)
+- Cancellation (`adapter.cancel()` -> Task with state=canceled; if `adapter.cancel()` raises, the run is interrupted: state=canceled if it stops within 10 seconds, else state=failed with a "Cancel failed" message; the cancel request returns that task)
 
 Users never interact with the bridge layer directly.
 
@@ -696,6 +704,7 @@ HTTP POST / (JSON-RPC) -> DefaultRequestHandler
     -> TaskUpdater.start_work()
     -> adapter.invoke(user_input, context_id, context=ctx)
     -> drop non-text parts outside acceptedOutputModes (fail if none is left)
+    -> each message of the agent before its last -> TaskUpdater.start_work(message)
     -> TaskUpdater.add_artifact(result)
     -> TaskUpdater.complete()
   -> returns the Task
@@ -710,8 +719,10 @@ HTTP POST / (JSON-RPC) -> DefaultRequestHandler
     -> TaskUpdater.start_work()
     -> adapter.stream(user_input, context_id, context=ctx)
       -> a chunk outside acceptedOutputModes is skipped, never sent
-      -> each chunk -> TaskUpdater.add_artifact(chunk, artifact_id=<one id>, append=<not first chunk>)
-         (one chunk is held back so the last can be marked last_chunk=True)
+      -> each chunk -> TaskUpdater.add_artifact(chunk, artifact_id=<one id>, append=<not first chunk>), at once
+      -> the agent begins its next message -> the text so far -> TaskUpdater.start_work(message);
+         the new text replaces it in the artifact (append=False, same id)
+    -> one empty text piece with last_chunk=True closes the artifact
     -> TaskUpdater.complete()
   -> events SSE-streamed to the client (SendStreamingMessage) or aggregated into the Task (SendMessage)
 ```
@@ -721,9 +732,10 @@ HTTP POST / (JSON-RPC) -> DefaultRequestHandler
 ```
 HTTP POST / (JSON-RPC) -> DefaultRequestHandler
   -> executor.cancel(ctx, queue)
-    -> adapter.cancel(context=ctx)   (the interrupted execute() waits for this)
+    -> adapter.cancel(context=ctx)   (an execute() that ends meanwhile waits for this)
     -> TaskUpdater.cancel()
-       (if adapter.cancel() raises: TaskUpdater.failed(), then the error propagates)
+       (if adapter.cancel() raises: interrupt execute(); TaskUpdater.failed() if it does not stop)
+  -> execute() is interrupted if it is still running
 ```
 
 ## Decision Guide

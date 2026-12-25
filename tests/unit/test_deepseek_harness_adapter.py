@@ -1092,6 +1092,7 @@ class TestStream:
             adapter.stream("run tests", context_id="ctx-1", context=_context("t1"))
         )
         assert chunks == ["Checking the tests.", "\n\nAll tests pass."]
+        assert chunks[1].messages == ("", "All tests pass.")
         assert sdk.run_calls == [("a2a-ctx-1", "run tests")]
 
     @pytest.mark.asyncio
@@ -1104,7 +1105,9 @@ class TestStream:
         assert first == "first"
         assert sdk.harness.gate.is_set() is False
         sdk.harness.gate.set()
-        assert await _collect(stream) == ["\n\nsecond"]
+        rest = await _collect(stream)
+        assert rest == ["\n\nsecond"]
+        assert rest[0].messages == ("", "second")
 
     @pytest.mark.asyncio
     async def test_final_response_is_streamed_when_no_message_event_arrived(self, adapter, sdk):
@@ -1345,7 +1348,7 @@ class TestA2AIntegration:
             for part in event.get("result", {}).get("artifact", {}).get("parts", [])
             if "text" in part
         ]
-        assert chunks == ["step one", "\n\ndone"]
+        assert chunks == ["step one", "done", ""]
         assert events[-1]["result"]["status"]["state"] == "completed"
 
     @pytest.mark.asyncio

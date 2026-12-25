@@ -29,8 +29,8 @@ from a2a.types import (
 from google.protobuf.json_format import MessageToJson
 
 from a2a_adapter import executor as executor_module
-from a2a_adapter.base_adapter import BaseA2AAdapter
-from a2a_adapter.exceptions import UserFacingError
+from a2a_adapter.base_adapter import AgentMessages, BaseA2AAdapter, InputRequired
+from a2a_adapter.exceptions import AgentTimeoutError, UserFacingError
 from a2a_adapter.executor import AdapterAgentExecutor
 from a2a_adapter.integrations._framework import run_with_timeout
 from a2a_adapter.integrations.claude_code import ClaudeCodeAdapter
@@ -46,6 +46,14 @@ from .conftest import (
     StreamingStubAdapter,
     StubAdapter,
 )
+
+
+def _artifact_texts(events) -> list[str]:
+    return [
+        "".join(part.text for part in e.artifact.parts)
+        for e in events
+        if isinstance(e, TaskArtifactUpdateEvent)
+    ]
 
 
 async def _collect_events(queue: EventQueue) -> list:
@@ -235,8 +243,7 @@ class TestExecuteStreaming:
         await executor.execute(ctx, event_queue)
 
         events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert len(artifact_events) == 3
+        assert _artifact_texts(events) == ["Hello", ", ", "world!", ""]
 
     async def test_streaming_filters_empty_chunks(self, ctx, event_queue):
         """Empty string chunks must be silently dropped."""
@@ -246,8 +253,7 @@ class TestExecuteStreaming:
         await executor.execute(ctx, event_queue)
 
         events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert len(artifact_events) == 2
+        assert _artifact_texts(events) == ["Hello", "world", ""]
 
     async def test_streaming_filters_empty_text_parts(self, ctx, event_queue):
         """Part(text="") must also be filtered."""
@@ -262,8 +268,7 @@ class TestExecuteStreaming:
         await executor.execute(ctx, event_queue)
 
         events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert len(artifact_events) == 2
+        assert _artifact_texts(events) == ["Hello", "world", ""]
 
     async def test_streaming_all_empty_produces_no_artifacts(self, ctx, event_queue):
         """A stream of only empty chunks should still complete gracefully."""
@@ -286,8 +291,7 @@ class TestExecuteStreaming:
         await executor.execute(ctx, event_queue)
 
         events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert len(artifact_events) == 1
+        assert _artifact_texts(events) == ["only", ""]
 
     async def test_streaming_part_objects(self, ctx, event_queue):
         chunks = [
@@ -300,57 +304,79 @@ class TestExecuteStreaming:
         await executor.execute(ctx, event_queue)
 
         events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert len(artifact_events) == 2
+        assert _artifact_texts(events) == ["foo", "bar", ""]
 
-    async def test_streaming_failure_closes_artifact(self, ctx, event_queue):
-        """When the stream raises after yielding chunks, the open artifact
-        must be closed (last_chunk=True) and the task must enter failed state."""
-        adapter = FailingStreamAdapter(["Hello", " world"])
-        executor = AdapterAgentExecutor(adapter)
+    async def test_a_chunk_is_sent_before_the_next_one_exists(self, ctx):
+        more = asyncio.Event()
 
-        await executor.execute(ctx, event_queue)
+        class Waits(StreamingStubAdapter):
+            async def stream(self, user_input, context_id=None, **kwargs):
+                yield "a"
+                await more.wait()
+                yield "b"
+
+        queue = _BlockingQueue(lambda e: False)
+        run = asyncio.create_task(AdapterAgentExecutor(Waits([])).execute(ctx, queue))
+        await asyncio.sleep(0.05)
+        while_waiting = [_describe(e) for e in queue.events]
+        more.set()
+        await asyncio.wait_for(run, 5)
+
+        assert while_waiting[-1] == ("artifact", "a", False, False)
+
+    @pytest.mark.parametrize(
+        ("end", "state"),
+        [
+            (None, TaskState.TASK_STATE_COMPLETED),
+            (RuntimeError("stream exploded"), TaskState.TASK_STATE_FAILED),
+            (AgentTimeoutError("too slow"), TaskState.TASK_STATE_FAILED),
+            (InputRequired("Approve?"), TaskState.TASK_STATE_INPUT_REQUIRED),
+        ],
+        ids=["success", "failure", "timeout", "input-required"],
+    )
+    async def test_the_closing_piece(self, ctx, event_queue, end, state):
+        """Every end of a run closes the artifact with one empty piece."""
+        if isinstance(end, Exception):
+            adapter = FailingStreamAdapter(["a", "b"], end)
+        else:
+            adapter = StreamingStubAdapter(["a", "b"] + ([end] if end else []))
+
+        await AdapterAgentExecutor(adapter).execute(ctx, event_queue)
 
         events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert len(artifact_events) >= 1
-
-        status_events = [e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"]
-        states = [
-            getattr(e.status, "state", None)
-            for e in status_events
-            if hasattr(e, "status") and hasattr(getattr(e, "status", None), "state")
+        assert [_describe(e)[:4] for e in events[-4:-1]] == [
+            ("artifact", "a", False, False),
+            ("artifact", "b", True, False),
+            ("artifact", "", True, True),
         ]
-        assert TaskState.TASK_STATE_FAILED in states
+        assert len({e.artifact.artifact_id for e in events[-4:-1]}) == 1
+        assert _states(events)[-1] == ("status", state)
+        assert [s for s in _states(events) if s[0] == "status"] == [
+            ("status", WORKING),
+            ("status", state),
+        ]
 
-    async def test_streaming_failure_flushes_held_chunk(self, ctx, event_queue):
-        """On failure the held-back chunk is sent once to close the artifact;
-        no earlier chunk is duplicated."""
-        adapter = FailingStreamAdapter(["A", "B", "C"])
-        executor = AdapterAgentExecutor(adapter)
+    @pytest.mark.parametrize("error", [None, RuntimeError("boom"), AgentTimeoutError("too slow")])
+    async def test_only_the_last_message_is_the_result(self, ctx, event_queue, error):
+        chunks = ["I'll check ", "the files.", AgentMessages("", '{"ok":'), " true}"]
+        adapter = FailingStreamAdapter(chunks, error) if error else StreamingStubAdapter(chunks)
 
-        await executor.execute(ctx, event_queue)
-
-        events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert [e.artifact.parts[0].text for e in artifact_events] == ["A", "B", "C"]
-        assert [e.append for e in artifact_events] == [False, True, True]
-        assert [e.last_chunk for e in artifact_events] == [False, False, True]
-        assert len({e.artifact.artifact_id for e in artifact_events}) == 1
-
-    async def test_streaming_failure_after_single_chunk(self, ctx, event_queue):
-        """A single chunk followed by a failure is delivered as a closed
-        artifact instead of being dropped."""
-        adapter = FailingStreamAdapter(["only"])
-        executor = AdapterAgentExecutor(adapter)
-
-        await executor.execute(ctx, event_queue)
+        await AdapterAgentExecutor(adapter).execute(ctx, event_queue)
 
         events = await _collect_events(event_queue)
-        artifact_events = [e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"]
-        assert [e.artifact.parts[0].text for e in artifact_events] == ["only"]
-        assert artifact_events[0].append is False
-        assert artifact_events[0].last_chunk is True
+        *sent, last = [_describe(e) for e in events[-8:]]
+        assert sent == [
+            ("status", WORKING, None),
+            ("artifact", "I'll check ", False, False),
+            ("artifact", "the files.", True, False),
+            ("status", WORKING, "I'll check the files."),
+            ("artifact", '{"ok":', False, False),
+            ("artifact", " true}", True, False),
+            ("artifact", "", True, True),
+        ]
+        assert last[1] == FAILED if error else last == ("status", COMPLETED, '{"ok": true}')
+        artifacts = [e for e in events if isinstance(e, TaskArtifactUpdateEvent)]
+        assert len({e.artifact.artifact_id for e in artifacts}) == 1
 
     async def test_streaming_failure_no_chunks_still_fails(self, ctx, event_queue):
         """When stream() raises immediately (no chunks emitted),
@@ -371,6 +397,77 @@ class TestExecuteStreaming:
             if hasattr(e, "status") and hasattr(getattr(e, "status", None), "state")
         ]
         assert TaskState.TASK_STATE_FAILED in states
+
+
+# ── the agent's messages ──────────────────────────────────────
+
+
+class TestAgentMessages:
+    async def _outcome(self, response, ctx, event_queue):
+        """(progress messages, the text left in the artifact, final text) of one run."""
+        stub = StreamingStubAdapter if isinstance(response, list) else StubAdapter
+        await AdapterAgentExecutor(stub(response)).execute(ctx, event_queue)
+        progress, artifact = [], ""
+        for event in await _collect_events(event_queue):
+            kind, value, *rest = _describe(event)
+            if kind == "artifact":
+                artifact = artifact + value if rest[0] else value
+            elif kind == "status" and value == WORKING and rest[0] is not None:
+                progress.append(rest[0])
+        return progress, artifact, rest[0]
+
+    async def test_invoke_with_several_messages(self, request_context, event_queue):
+        response = AgentMessages("one", "two", '{"ok": true}')
+        outcome = await self._outcome(response, request_context, event_queue)
+        assert outcome == (["one", "two"], '{"ok": true}', '{"ok": true}')
+
+    @pytest.mark.parametrize(
+        ("response", "result"),
+        [
+            (["\n", AgentMessages("", "a")], "a"),
+            (["a", AgentMessages("", " \n")], "a"),
+            (AgentMessages("\n", "a"), "a"),
+            (AgentMessages("a", " \n"), "a"),
+            # As without messages:
+            ([" "], " "),
+            (AgentMessages(" "), " "),
+            (["a"], "a"),
+            (AgentMessages("a"), "a"),
+            (["a", "\n\nb"], "a\n\nb"),
+        ],
+    )
+    async def test_a_blank_message_is_neither_progress_nor_the_result(
+        self, request_context, event_queue, response, result
+    ):
+        outcome = await self._outcome(response, request_context, event_queue)
+        assert outcome == ([], result, result)
+
+    @pytest.mark.parametrize("streaming", [True, False])
+    async def test_no_new_text_after_a_cancel_during_the_progress_message(
+        self, request_context, streaming
+    ):
+        if streaming:
+            pieces = ["one", AgentMessages("", "two"), AgentMessages("", "three")]
+            adapter = StreamingStubAdapter(pieces)
+        else:
+            adapter = StubAdapter(AgentMessages("one", "two", "three"))
+        executor = AdapterAgentExecutor(adapter)
+        queue = _BlockingQueue(lambda e: _is_status(WORKING)(e) and e.status.HasField("message"))
+        run = asyncio.create_task(executor.execute(request_context, queue))
+        await asyncio.wait_for(queue.blocked.wait(), 5)
+
+        # The run is still going when cancel() works, as with the SDK.
+        await asyncio.wait_for(executor.cancel(request_context, queue), 5)
+        queue.gate.set()
+        await asyncio.wait_for(run, 5)
+
+        events = [_describe(e) for e in queue.events if not isinstance(e, Task)]
+        # The message on its way when the cancel came lands in this queue; nothing else does.
+        assert sorted(events[1:], key=str) == sorted(
+            [("artifact", "one", False, False)] * streaming
+            + [("status", WORKING, "one"), ("status", CANCELED, None)],
+            key=str,
+        )
 
 
 # ── cancel ────────────────────────────────────────────────────
@@ -417,7 +514,7 @@ class TestCancel:
         assert "cancel failed" in caplog.text
 
     async def test_an_interrupted_execute_waits_for_the_cancel(self, request_context, event_queue):
-        """The SDK cancels execute() before it calls cancel() and closes the
+        """A run can end while cancel() is still at work, and the SDK closes the
         queue when execute() returns, so execute() must outlast cancel()."""
         started, release = asyncio.Event(), asyncio.Event()
 
@@ -433,11 +530,9 @@ class TestCancel:
         run = asyncio.create_task(executor.execute(request_context, event_queue))
         await started.wait()
 
-        async def sdk_cancel():  # ActiveTask.cancel: cancel the run, then call cancel()
-            run.cancel()
-            await executor.cancel(request_context, event_queue)
-
-        cancel = asyncio.create_task(sdk_cancel())
+        cancel = asyncio.create_task(executor.cancel(request_context, event_queue))
+        await asyncio.sleep(0)
+        run.cancel()
         await asyncio.sleep(0.05)
         assert not run.done()
 
@@ -574,9 +669,8 @@ async def _run_and_cancel(
 ):
     """Stream a message through DefaultRequestHandler, then cancel the task.
 
-    ``handler_class`` may be the SDK's LegacyRequestHandler, which calls the
-    executor's cancel() before it cancels the run (the default handler
-    cancels the run first).
+    ``handler_class`` may be the SDK's LegacyRequestHandler. Both handlers call
+    the executor's cancel() first and interrupt the run when it has returned.
 
     Returns ``(cancel result or exception, stream payloads, stream task,
     stored task)``. With ``wait_stream`` the stream is awaited first (for
@@ -820,7 +914,7 @@ class TestCancelThroughHandler:
                     raise RuntimeError("converted") from None
 
         result, payloads, _, stored = await _run_and_cancel(
-            ConvertsStream(), payloads_before_cancel=3
+            ConvertsStream(), payloads_before_cancel=4
         )
 
         assert result.status.state == CANCELED
@@ -829,9 +923,48 @@ class TestCancelThroughHandler:
             ("task", SUBMITTED),
             ("status", WORKING, None),
             ("artifact", "a", False, False),
+            ("artifact", "b", True, False),
             ("status", CANCELED, None),
         ]
         assert stored.status.state == CANCELED
+
+    @pytest.mark.parametrize("end", ["interrupted", "raises", "returns"])
+    async def test_a_cancel_keeps_what_was_said(self, end):
+        """Also when adapter.cancel() ends the stream and is still at work itself."""
+
+        class Says(BaseA2AAdapter):
+            def __init__(self):
+                self.started = asyncio.Event()
+                self.stop = asyncio.Event()
+
+            async def invoke(self, user_input, context_id=None, **kwargs):
+                raise NotImplementedError
+
+            async def stream(self, user_input, context_id=None, **kwargs):
+                yield "a"
+                yield AgentMessages("", "b")
+                self.started.set()
+                await self.stop.wait()
+                if end == "raises":
+                    raise RuntimeError("killed")
+
+            async def cancel(self, context_id=None, **kwargs):
+                if end != "interrupted":
+                    self.stop.set()
+                    await asyncio.sleep(0.05)
+
+        _, payloads, _, stored = await _run_and_cancel(Says(), payloads_before_cancel=5)
+
+        # No closing piece, and nothing after the terminal state.
+        assert [_describe(p) for p in payloads] == [
+            ("task", SUBMITTED),
+            ("status", WORKING, None),
+            ("artifact", "a", False, False),
+            ("status", WORKING, "a"),
+            ("artifact", "b", False, False),
+            ("status", CANCELED, None),
+        ]
+        assert [part.text for a in stored.artifacts for part in a.parts] == ["b"]
 
     async def test_a_result_returned_while_cancelling_is_dropped(self):
         class Swallows(BaseA2AAdapter):
@@ -885,6 +1018,43 @@ class TestCancelThroughHandler:
         observer.task_canceled.assert_called_once()
         observer.task_failed.assert_not_called()
         assert "already gone" in caplog.text
+
+    @pytest.mark.parametrize("how", ["returns", "awaits", "raises"])
+    async def test_a_run_is_interrupted_once(self, how):
+        """A second interrupt would cut the run's cleanup off."""
+
+        class CleansUp(BaseA2AAdapter):
+            def __init__(self):
+                self.started = asyncio.Event()
+                self.seen: list[str] = []
+
+            async def invoke(self, user_input, context_id=None, **kwargs):
+                self.started.set()
+                while "cleaned up" not in self.seen:
+                    try:
+                        await asyncio.sleep(0.05 if self.seen else 60)
+                        self.seen.append("cleaned up")
+                    except asyncio.CancelledError:
+                        self.seen.append("interrupted")
+                raise asyncio.CancelledError
+
+            async def cancel(self, context_id=None, **kwargs):
+                if how == "awaits":
+                    await asyncio.sleep(0.01)
+                if how == "raises":
+                    raise RuntimeError("already gone")
+
+        adapter = CleansUp()
+        result, payloads, _, stored = await _run_and_cancel(adapter)
+
+        assert result.status.state == CANCELED
+        assert stored.status.state == CANCELED
+        assert _states(payloads) == [("task", SUBMITTED), ("status", WORKING), ("status", CANCELED)]
+        for _ in range(100):  # the cancel may be answered before the run has unwound
+            if "cleaned up" in adapter.seen:
+                break
+            await asyncio.sleep(0.01)
+        assert adapter.seen == ["interrupted", "cleaned up"]
 
     @pytest.mark.skipif(not hasattr(os, "killpg"), reason="POSIX process groups")
     async def test_a_failed_cancel_of_a_cli_run_reports_canceled(self, tmp_path):
@@ -966,14 +1136,21 @@ class TestCancelThroughHandler:
                     raise cancel_error
 
         adapter = StubbornStream()
-        result, payloads, stream, _ = await _run_and_cancel(adapter, wait_stream=False)
+        result, payloads, stream, _ = await _run_and_cancel(
+            adapter, wait_stream=False, payloads_before_cancel=3
+        )
         try:
             expected = CANCELED if cancel_error is None else FAILED
             assert result.status.state == expected
         finally:
             await _finish(adapter, stream)
         assert stream.exception() is None
-        assert _states(payloads) == [("task", SUBMITTED), ("status", WORKING), ("status", expected)]
+        assert _states(payloads) == [
+            ("task", SUBMITTED),
+            ("status", WORKING),
+            ("artifact",),
+            ("status", expected),
+        ]
 
 
 class _BlockingQueue:
@@ -1289,6 +1466,20 @@ def _user_message() -> Message:
     return Message(role=Role.ROLE_USER, message_id=uuid.uuid4().hex, parts=[Part(text="hi")])
 
 
+class _TextOnly(StubAdapter):
+    _rejects_attachments = True
+
+
+async def test_without_our_server_a_file_fails_a_text_only_adapter():
+    message = _user_message()
+    message.parts.add(url="https://example.com/a.pdf")
+    task = await _handler(_TextOnly()).on_message_send(
+        SendMessageRequest(message=message), ServerCallContext()
+    )
+    assert task.status.state == TaskState.TASK_STATE_FAILED
+    assert task.status.message.parts[0].text.endswith(": Attachment input is not enabled.")
+
+
 async def _send(adapter, observer=None, **executor_kwargs):
     """message/send through the real handler; return (result, stored task)."""
     handler = _handler(adapter, observer, **executor_kwargs)
@@ -1474,10 +1665,9 @@ async def test_an_http_library_timeout_stays_hidden():
 
 @pytest.mark.skipif(not hasattr(os, "killpg"), reason="the fake omp needs POSIX")
 class TestOmpCancelThroughHandler:
-    """Cancel an omp task while deltas flow, in both orders the SDK uses.
+    """Cancel an omp task while deltas flow, with both handlers of the SDK.
 
-    The default handler cancels the run, then calls cancel(); the legacy one
-    calls cancel() first. In the adapter-first case an adapter.cancel() is
+    Both call cancel() first. In the legacy case an adapter.cancel() is
     already running when the handler's cancel arrives.
 
     The legacy handler sends the canceled state only to the cancel call's
@@ -1487,9 +1677,13 @@ class TestOmpCancelThroughHandler:
     stored task instead.
     """
 
+    @pytest.mark.parametrize("timed_out", [False, True], ids=["mid-turn", "deadlines-abort"])
     @pytest.mark.parametrize("settles", [True, False], ids=["settles", "ignores-abort"])
-    @pytest.mark.parametrize("order", ["producer-first", "adapter-first"])
-    async def test_cancel_while_deltas_flow(self, tmp_path, monkeypatch, order, settles):
+    @pytest.mark.parametrize("legacy", [False, True], ids=["default", "legacy"])
+    async def test_cancel_while_deltas_flow(
+        self, tmp_path, monkeypatch, legacy, settles, timed_out
+    ):
+        """With ``timed_out`` the cancel comes while the turn's timeout aborts it."""
         from types import SimpleNamespace
 
         import a2a_adapter.integrations.omp as omp_module
@@ -1507,7 +1701,7 @@ class TestOmpCancelThroughHandler:
         monkeypatch.setattr(omp_module, "_kill_process_tree", spy)
         on_abort = (
             [
-                {"sleep": 0.3},
+                {"sleep": 1 if timed_out else 0.3},
                 {"abort_reply": {}},
                 {"result": {"status": "aborted"}},
                 {"settled": True},
@@ -1529,18 +1723,22 @@ class TestOmpCancelThroughHandler:
             omp_command=fake.command,
             env_vars=fake.env,
             session_dir=str(tmp_path / "sessions"),
-            cancel_grace_timeout=5 if settles else 0.5,
+            cancel_grace_timeout=5 if settles else 1 if timed_out else 0.5,
+            timeout=1 if timed_out else 600,
         )
         early: list[asyncio.Task] = []
 
         async def ready():
             await fake.wait_sent("message_update", count=2)
-            if order == "adapter-first":
-                context = SimpleNamespace(task_id=adapter._active_task_id)
+            if timed_out:
+                await fake.wait_received("abort")
+            if legacy:
+                context = SimpleNamespace(
+                    task_id=process_helpers.only_conversation(adapter)._active_task_id
+                )
                 early.append(asyncio.create_task(adapter.cancel(context=context)))
                 await fake.wait_received("abort")
 
-        legacy = order == "adapter-first"
         stream = None
         try:
             result, payloads, stream, stored = await _run_and_cancel(
@@ -1561,15 +1759,13 @@ class TestOmpCancelThroughHandler:
                 assert _describe(payloads[-1])[:2] == ("status", CANCELED)
                 assert states.count(("status", CANCELED)) == 1
             assert len(fake.received("abort")) == 1
-            if settles:
-                assert kills == []
-                assert process_helpers.is_alive(first_pid)
-            else:
-                assert kills == [first_pid]
-                assert await process_helpers.wait_dead(first_pid)
+            abort_replies = [f for f in fake.sent("response") if f["command"] == "abort"]
+            assert len(abort_replies) == settles  # the kill waits for omp to settle
+            assert kills == [first_pid]
+            assert await process_helpers.wait_dead(first_pid)
             context_id = stored.context_id
             assert await adapter.invoke("again", context_id=context_id) == "ok"
-            assert (fake.pid == first_pid) is settles
+            assert fake.pid != first_pid
         finally:
             await process_helpers.cancel_and_wait(stream)
             await adapter.close()

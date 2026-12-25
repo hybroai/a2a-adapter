@@ -3,6 +3,9 @@
 `CodexAdapter` runs Codex as an A2A server. Streaming is not supported.
 Example: [examples/codex_agent.py](../../examples/codex_agent.py).
 
+The result is Codex's last message; earlier ones are sent as progress. See
+[How the reply is sent](../server.md#how-the-reply-is-sent).
+
 ## CLI
 
 ```bash
@@ -50,8 +53,12 @@ Shared limits and failure cases are in [../images.md](../images.md).
 ## Sessions
 
 Each A2A conversation (`contextId`) resumes the same Codex session after
-the server restarts. Requests without a `contextId` all share one saved
+the server restarts. A request without a `contextId` starts a new
 session. See [../cli.md](../cli.md#session-state).
+
+A message that was canceled, timed out or crashed stays part of the
+conversation, also when it was the first one. If it was stopped before Codex
+finished its first step, such as a command, the next message may not know it.
 
 ## Configuration
 

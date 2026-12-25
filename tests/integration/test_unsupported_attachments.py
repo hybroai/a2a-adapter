@@ -9,18 +9,23 @@ from a2a_adapter import (
     AntigravityAdapter,
     BaseA2AAdapter,
     CallableAdapter,
+    ClaudeCodeAdapter,
+    CodexAdapter,
     CrewAIAdapter,
+    DeepSeekHarnessAdapter,
     DeepSeekHarnessHeadlessAdapter,
     HermesAdapter,
     LangChainAdapter,
     LangGraphAdapter,
     N8nAdapter,
     OllamaAdapter,
+    OmpAdapter,
     OpenClawAdapter,
+    PiAdapter,
     to_a2a,
 )
 from a2a_adapter.loader import _BUILTIN_MAP
-from tests.e2e.contracts import expect_reply, raw_part
+from tests.e2e.contracts import expect_refused, expect_reply, raw_part
 from tests.e2e.harness import final_status, send, status_text, stream
 
 TEXT = {"text": "Summarise this"}
@@ -34,15 +39,21 @@ MESSAGES = {
     # Presence counts, not content: an empty file is still an unread file.
     "empty raw": [TEXT, raw_part(b"", "application/pdf")],
 }
-REJECTED = "Agent execution failed: Attachment input is not enabled."
 
-# Real adapters; the recorder below replaces only what would start the agent.
+# Real adapters with image and file input off; the recorder below replaces only what would start the agent.
 UNSUPPORTED = {
     "antigravity": lambda path: AntigravityAdapter(
         working_dir=path, session_store_path=f"{path}/sessions.json"
     ),
     "callable": lambda path: CallableAdapter(func=lambda inputs: "", streaming=True),
+    "claude-code": lambda path: ClaudeCodeAdapter(
+        working_dir=path, session_store_path=f"{path}/sessions.json"
+    ),
+    "codex": lambda path: CodexAdapter(
+        working_dir=path, session_store_path=f"{path}/sessions.json"
+    ),
     "crewai": lambda path: CrewAIAdapter(crew=object()),
+    "deepseek-harness": lambda path: DeepSeekHarnessAdapter(working_dir=path, dsh_home=path),
     "deepseek-harness-headless": lambda path: DeepSeekHarnessHeadlessAdapter(
         working_dir=path, dsh_home=path
     ),
@@ -51,7 +62,9 @@ UNSUPPORTED = {
     "langgraph": lambda path: LangGraphAdapter(graph=object(), streaming=True),
     "n8n": lambda path: N8nAdapter(webhook_url="http://n8n.test/webhook"),
     "ollama": lambda path: OllamaAdapter(),
+    "omp": lambda path: OmpAdapter(working_dir=path),
     "openclaw": lambda path: OpenClawAdapter(working_directory=path),
+    "pi": lambda path: PiAdapter(working_dir=path),
 }
 
 
@@ -95,18 +108,18 @@ async def _final(client, parts, streaming):
 
 
 @pytest.mark.parametrize("name", UNSUPPORTED)
-async def test_file_fails_the_task_before_the_agent_runs(serve, monkeypatch, tmp_path, name):
+async def test_file_is_refused_before_a_task_exists(serve, monkeypatch, tmp_path, name):
     adapter = UNSUPPORTED[name](str(tmp_path))
     runs = _record_runs(monkeypatch, adapter)
     client = await serve(adapter)
 
     # The server refuses SendStreamingMessage when the card has no streaming.
-    for streaming in (False, True) if adapter.supports_streaming() else (False,):
-        for label, parts in MESSAGES.items():
-            status = await _final(client, parts, streaming)
-            assert runs == [], f"{label}: the agent ran"
-            assert status["state"] == "TASK_STATE_FAILED", label
-            assert status_text(status) == REJECTED, label
+    streaming = ["SendStreamingMessage"] if adapter.supports_streaming() else []
+    for method in ["SendMessage", *streaming]:
+        for parts in MESSAGES.values():
+            error = await expect_refused(client, parts, -32005, method)
+            assert error == f"Attachment input is not enabled (part {len(parts)})."
+    assert runs == [], "the agent ran"
 
     # Text-only turns, data parts included, still reach the agent.
     await expect_reply(client, "hello", "ran")
@@ -150,9 +163,8 @@ async def test_enabled_antigravity_tells_the_client_why(serve, monkeypatch, tmp_
 
 
 def test_every_builtin_adapter_is_covered():
-    """A new built-in must reject files (add it above) or handle them itself."""
-    handles_files = {"claude-code", "codex", "deepseek-harness", "omp", "pi"}
-    assert set(UNSUPPORTED) | handles_files == set(_BUILTIN_MAP)
+    """A new built-in must refuse files unless an option turns them on: add it above."""
+    assert set(UNSUPPORTED) == set(_BUILTIN_MAP)
 
 
 @pytest.mark.parametrize("parts", [[TEXT, RAW], [RAW], [URL]], ids=["text", "raw", "url"])
@@ -166,13 +178,20 @@ async def test_custom_adapter_still_reads_file_parts(serve, parts):
     await expect_reply(client, parts, ",".join(next(iter(part)) for part in parts))
 
 
-@pytest.mark.parametrize("name", ["callable", "n8n"])
+@pytest.mark.parametrize("name", ["callable", "claude-code", "n8n"])
 async def test_builtin_subclass_can_opt_out(serve, tmp_path, name):
     builtin = type(UNSUPPORTED[name](str(tmp_path)))
-    config = {"n8n": {"webhook_url": "http://n8n.test/webhook"}, "callable": {"func": str}}
+    config = {
+        "callable": {"func": str},
+        "claude-code": {"working_dir": str(tmp_path)},
+        "n8n": {"webhook_url": "http://n8n.test/webhook"},
+    }
 
     class Reader(builtin):
         _rejects_attachments = False
+
+        def supports_streaming(self):
+            return False
 
         async def invoke(self, user_input, context_id=None, **kwargs):
             return str(len(kwargs["context"].message.parts))

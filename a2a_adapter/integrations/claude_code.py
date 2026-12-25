@@ -77,6 +77,9 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         serve_agent(adapter, port=9010)
     """
 
+    # claude starts each shell command in a process group of its own (2.1.336).
+    _kill_detached_descendants = True
+
     def __init__(
         self,
         working_dir: str,
@@ -369,6 +372,21 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             return StreamEvent(session_id=obj.get("session_id") or None)
         return None
 
+    def _session_id_in(self, line: str) -> str | None:
+        # Hook events name the session earlier, but claude has not started it then.
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if (
+            isinstance(obj, dict)
+            and obj.get("type") == "system"
+            and obj.get("subtype") == "init"
+            and obj.get("session_id")
+        ):
+            return str(obj["session_id"])
+        return None
+
     def _extract_error(self, stdout_text: str) -> str | None:
         for line in reversed(stdout_text.splitlines()):
             try:
@@ -388,7 +406,18 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         """
         if not obj.get("is_error"):
             return None
-        return str(obj.get("result") or _RESULT_ERROR_FALLBACK)
+        return (
+            "\n".join(ClaudeCodeAdapter._result_error_messages(obj)).strip()
+            or _RESULT_ERROR_FALLBACK
+        )
+
+    @staticmethod
+    def _result_error_messages(obj: dict) -> list[str]:
+        """``result`` of a failed run, or its ``errors`` list (a missing session has only that)."""
+        if obj.get("result"):
+            return [str(obj["result"])]
+        errors = obj.get("errors")
+        return [str(error) for error in errors] if isinstance(errors, list) else []
 
     def _is_stale_session_error(self, stdout_text: str, stderr_text: str) -> bool:
         run = _stream_run.get()
@@ -462,8 +491,8 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             isinstance(block, dict) and block.get("type") == "tool_result" for block in content
         )
 
-    @staticmethod
-    def _error_records(stdout_text: str) -> list[str]:
+    @classmethod
+    def _error_records(cls, stdout_text: str) -> list[str]:
         """Messages of ``error`` events and ``is_error`` results in stream-json output."""
         records = []
         for line in stdout_text.splitlines():
@@ -477,7 +506,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 error = obj.get("error")
                 records.append(str(error.get("message", "") if isinstance(error, dict) else error))
             elif obj.get("type") == "result" and obj.get("is_error"):
-                records.append(str(obj.get("result", "")))
+                records.extend(cls._result_error_messages(obj))
         return records
 
     def _forget_stale_session(self, context_key: str) -> None:
@@ -504,8 +533,14 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
 
     @staticmethod
     def _extract_text(obj: dict) -> list[str]:
-        """Extract text from an assistant event's message.content blocks."""
+        """Text Claude itself wrote in an assistant event.
+
+        A subagent's events have ``parent_tool_use_id`` set (it is null on
+        Claude's own); its text is a report to Claude, not to the client.
+        """
         chunks: list[str] = []
+        if obj.get("parent_tool_use_id"):
+            return chunks
         message = obj.get("message", {})
         if not isinstance(message, dict):
             return chunks

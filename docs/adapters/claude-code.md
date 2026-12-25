@@ -3,6 +3,9 @@
 `ClaudeCodeAdapter` runs Claude Code as an A2A server. Streaming is
 supported. Example: [examples/claude_code_agent.py](../../examples/claude_code_agent.py).
 
+The result is Claude Code's last message; earlier ones are sent as progress. See
+[How the reply is sent](../server.md#how-the-reply-is-sent).
+
 ## CLI
 
 ```bash
@@ -40,8 +43,12 @@ image-only messages. Shared limits and failure cases are in
 ## Sessions
 
 Each A2A conversation (`contextId`) resumes the same Claude Code session
-after the server restarts. Requests without a `contextId` all share one
-saved session. See [../cli.md](../cli.md#session-state).
+after the server restarts. A request without a `contextId` starts a new
+session. See [../cli.md](../cli.md#session-state).
+
+A message that was canceled, timed out or crashed stays part of the
+conversation, also when it was the first one. If it was stopped in its first
+seconds, before Claude Code had saved it, the next message does not know it.
 
 ## Configuration
 

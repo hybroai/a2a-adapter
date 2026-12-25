@@ -6,7 +6,9 @@ answers ``get_state``, ``open_session`` and ``abort``, and plays a scripted
 behaviour for each ``prompt``. Every command it reads and every frame it
 writes is appended, in order, to ``$OMP_FAKE_DIR/log.jsonl``; it writes its
 pid to ``$OMP_FAKE_DIR/pid`` (and appends it to ``pids``), its argv to
-``argv.json``, and on SIGTERM creates ``sigterm`` (which no test expects).
+``argv.json``, and on SIGTERM creates ``sigterm`` (which no omp test expects) and, unless
+``ignore_term`` is set, kills the process group of each ``spawn_moved`` command,
+as Pi does.
 
 The behaviour comes from the JSON scenario in ``$OMP_FAKE_SCENARIO``:
 
@@ -22,6 +24,10 @@ The behaviour comes from the JSON scenario in ``$OMP_FAKE_SCENARIO``:
   ``{"settled": bool, "delay": s}``. Once empty, every answer is settled.
 - ``prompts``: actions per prompt message (``"*"`` matches any other one).
   Default: reply, one delta "ok", ``prompt_result`` completed, settled.
+- ``replies``: for any other command type, the reply's fields (``success``,
+  ``error``, ``data``), or a list of them used in order (the last one stays).
+  A type without an entry is an unknown command.
+- ``ignore_term``: ``true`` keeps running on SIGTERM.
 - ``on_abort``: actions run when an ``abort`` arrives. Default: the abort
   reply, ``prompt_result`` aborted (settled), ``session_settled``.
 
@@ -32,10 +38,13 @@ string ``"$PROMPT"`` is replaced by the current prompt id), ``result``
 (``session_settled``), ``abort_reply`` (``{}`` or ``{"success": false}``),
 ``sleep``, ``wait`` (a command matching the given keys, received after the
 current prompt), ``until_abort`` (end the script once an abort arrives),
+``until_file`` (wait until the named file exists in ``$OMP_FAKE_DIR``),
 ``hang``, ``exit``, ``batch`` (the frames of the inner actions in one write),
-``spawn_detached`` / ``spawn_inherit`` (a ``sleep 60`` in a session of its
+``spawn_detached`` / ``spawn_inherit`` (a 60 s sleep in a session of its
 own, with its pid written to the named file; ``spawn_inherit`` keeps the
-fake's stdout and stderr), ``stderr``, ``raw`` (a line written as is,
+fake's stdout and stderr), ``spawn_moved`` (a command in a session of its own
+whose child moved to yet another group; the child's pid goes to the named file
+and the command's to ``<name>-command``), ``stderr``, ``raw`` (a line written as is,
 latin-1 encoded) and ``raw_size`` (a JSON string line of that many bytes).
 """
 
@@ -68,7 +77,72 @@ _DEFAULT_ABORT = [
 ]
 
 
+# The command of ``spawn_moved``: argv is the fake's directory; it prints its child's pid.
+_MOVED_COMMAND = """
+import subprocess, sys, time
+sleep = [sys.executable, "-c", "import time; time.sleep(60)", sys.argv[1]]
+child = subprocess.Popen(sleep, stdout=subprocess.DEVNULL, process_group=0)
+print(child.pid, flush=True)
+time.sleep(60)
+"""
+_command_groups: list[int] = []  # the running spawn_moved commands
+
+
+# ──── The agent's messages, for Pi and omp alike ────
+
+START = {"type": "message_start", "message": {"role": "assistant"}}
+USER = {"type": "message_start", "message": {"role": "user"}}
+RESTART = {"type": "message_update", "assistantMessageEvent": {"type": "start"}}
+
+
+def frames(events: list[Any]) -> list[dict[str, Any]]:
+    """``events`` as JSONL frames; a string is a piece of text."""
+    return [
+        (
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": event},
+            }
+            if isinstance(event, str)
+            else event
+        )
+        for event in events
+    ]
+
+
+def new_messages(pieces: list[str]) -> list[str]:
+    """The pieces marked as the start of a message after the first."""
+    return [piece for piece in pieces if hasattr(piece, "messages")]
+
+
+# What the agent does, and the pieces of text the adapter yields.
+MESSAGES = {
+    "one-message": ([START, "o", "ne"], ["o", "ne"]),
+    "two-messages": ([START, "o", "ne", START, "t", "wo"], ["o", "ne", "\n\nt", "wo"]),
+    "blank-lines-first": ([START, "one", START, "\n", "  two"], ["one", "\n\n  two"]),
+    "white-space-only": ([START, "one", START, " \n"], ["one"]),
+    "blank-between": ([START, "one", START, "\n", START, "two"], ["one", "\n\ntwo"]),
+    "malformed-start": ([START, "o", {"type": "message_start", "message": "x"}, "ne"], ["o", "ne"]),
+    "no-text": ([START, START, "one", START], ["one"]),
+    "a-users-message": ([START, "o", USER, "ne"], ["o", "ne"]),
+}
+
+
 # ──── The fake process ────
+
+
+def _publish(path: Path, pid: int) -> None:
+    """Write *pid* in one step; two fakes may do it at the same time."""
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(str(pid))
+    os.replace(temporary, path)
+
+
+def _session_id() -> str:
+    """Pi opens the session of its ``--session-id``."""
+    if "--session-id" in sys.argv:
+        return sys.argv[sys.argv.index("--session-id") + 1]
+    return "fake-session"
 
 
 class _Fake:
@@ -174,6 +248,9 @@ class _Fake:
             elif "until_abort" in action:
                 self.wait_for({"type": "abort"}, start)
                 return
+            elif "until_file" in action:
+                while not (self.dir / action["until_file"]).exists():
+                    time.sleep(0.02)
             elif "hang" in action:
                 while True:
                     time.sleep(60)
@@ -186,11 +263,27 @@ class _Fake:
                 null = subprocess.DEVNULL
                 streams: dict[str, Any] = {} if inherit else {"stdout": null, "stderr": null}
                 child = subprocess.Popen(
-                    ["sleep", "60"], stdin=null, start_new_session=True, **streams
+                    # The directory in argv tells this child from a reused PID.
+                    [sys.executable, "-c", "import time; time.sleep(60)", str(self.dir)],
+                    stdin=null,
+                    start_new_session=True,
+                    **streams,
                 )
                 path = self.dir / name
-                path.with_suffix(".tmp").write_text(str(child.pid))
-                os.replace(path.with_suffix(".tmp"), path)
+                _publish(path, child.pid)
+            elif "spawn_moved" in action:
+                name = action["spawn_moved"]
+                null = subprocess.DEVNULL
+                command = subprocess.Popen(
+                    [sys.executable, "-c", _MOVED_COMMAND, str(self.dir)],
+                    stdin=null,
+                    stdout=subprocess.PIPE,
+                    stderr=null,
+                    start_new_session=True,
+                )
+                _command_groups.append(command.pid)
+                (self.dir / f"{name}-command").write_text(str(command.pid))
+                (self.dir / name).write_text(command.stdout.readline().decode())
             elif "stderr" in action:
                 sys.stderr.write(action["stderr"])
                 sys.stderr.flush()
@@ -238,7 +331,11 @@ class _Fake:
         elif kind == "extension_ui_response":
             pass
         else:
-            self.emit([self.response(request_id, kind, success=False, error="unknown command")])
+            unknown = {"success": False, "error": "unknown command"}
+            reply = self.scenario.get("replies", {}).get(kind, unknown)
+            if isinstance(reply, list):
+                reply = reply.pop(0) if len(reply) > 1 else reply[0]
+            self.emit([self.response(request_id, kind, **reply)])
 
     def _get_state(self, request_id: Any) -> None:
         default_model = self.scenario.get(
@@ -260,7 +357,7 @@ class _Fake:
             self.emit([self.response(request_id, "get_state", success=False, error="busy")])
             return
         data = {
-            "sessionId": "fake-session",
+            "sessionId": _session_id(),
             "sessionFile": str(self.dir / "session.jsonl"),
             "isSettled": bool(answer),
             "model": model,
@@ -278,7 +375,7 @@ class _Fake:
             data = {
                 "cancelled": spec.get("cancelled", False),
                 "resumed": spec.get("resumed", False),
-                "sessionId": "fake-session",
+                "sessionId": _session_id(),
                 "sessionFile": str(self.dir / "session.jsonl"),
             }
             frame = self.response(command.get("id"), "open_session", data=data)
@@ -307,12 +404,14 @@ def _main() -> None:
     (directory / "argv.json").write_text(json.dumps(sys.argv[1:]))
     with open(directory / "pids", "a") as pids:
         pids.write(f"{os.getpid()}\n")
-    (directory / "pid.tmp").write_text(str(os.getpid()))
-    os.replace(directory / "pid.tmp", directory / "pid")
+    _publish(directory / "pid", os.getpid())
 
     def on_term(*_: Any) -> None:
         (directory / "sigterm").touch()
-        os._exit(143)
+        if not scenario.get("ignore_term"):
+            for pgid in _command_groups:
+                os.killpg(pgid, signal.SIGKILL)
+            os._exit(143)
 
     signal.signal(signal.SIGTERM, on_term)
 

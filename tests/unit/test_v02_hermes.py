@@ -85,7 +85,7 @@ class TestConstructor:
         assert a._model is None
         assert a._provider_name is None
         assert a._enabled_toolsets is None
-        assert a._running_agents == {}
+        assert a._turns == {}
 
     def test_custom_params(self):
         a = HermesAdapter(
@@ -223,9 +223,9 @@ class TestInvoke:
         mock_agent = _make_mock_agent()
         ctx = _make_context("task-99")
         with patch.object(adapter, "_make_agent", return_value=mock_agent):
-            assert "task-99" not in adapter._running_agents
+            assert "task-99" not in adapter._turns
             await adapter.invoke("Hi", context_id="c1", context=ctx)
-        assert "task-99" not in adapter._running_agents
+        assert "task-99" not in adapter._turns
 
     @pytest.mark.asyncio
     async def test_invoke_removes_agent_on_exception(self, adapter):
@@ -235,7 +235,7 @@ class TestInvoke:
         with patch.object(adapter, "_make_agent", return_value=mock_agent):
             with pytest.raises(RuntimeError, match="boom"):
                 await adapter.invoke("Hi", context_id="c1", context=ctx)
-        assert "task-err" not in adapter._running_agents
+        assert "task-err" not in adapter._turns
 
     @pytest.mark.asyncio
     async def test_invoke_accepts_context_kwarg(self, adapter):
@@ -291,7 +291,7 @@ class TestStream:
         with patch.object(adapter, "_make_agent", return_value=mock_agent):
             async for _ in adapter.stream("Hi", context_id="c1", context=ctx):
                 pass
-        assert "stream-task" not in adapter._running_agents
+        assert "stream-task" not in adapter._turns
 
     @pytest.mark.asyncio
     async def test_stream_accepts_context_kwarg(self, adapter):
@@ -337,14 +337,6 @@ class TestStream:
 
 
 class TestCancel:
-    @pytest.mark.asyncio
-    async def test_cancel_calls_interrupt(self, adapter):
-        mock_agent = MagicMock()
-        adapter._running_agents["task-1"] = mock_agent
-        ctx = _make_context("task-1")
-        await adapter.cancel(context_id="c1", context=ctx)
-        mock_agent.interrupt.assert_called_once()
-
     @pytest.mark.asyncio
     async def test_cancel_noop_when_no_agent(self, adapter):
         ctx = _make_context("nonexistent")
@@ -1004,7 +996,7 @@ class TestTimeout:
 class TestCloseInterrupts:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("streaming", [True, False])
-    async def test_close_interrupts_running_agents(self, adapter, blocking_agents, streaming):
+    async def test_close_interrupts_turns(self, adapter, blocking_agents, streaming):
         agent = blocking_agents()
         with patch.object(adapter, "_make_agent", return_value=agent):
             coro = (

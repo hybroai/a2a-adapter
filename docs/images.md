@@ -69,7 +69,9 @@ These fail the whole request, rather than running just its text:
 - URLs
 - Animated images
 - Invalid or unsupported files
-- Attachments sent while image input is disabled
+
+While image input is off, a message with any file is refused before a task
+exists. See [server.md](server.md#attachments).
 
 ## Limits
 
@@ -78,16 +80,18 @@ Send at most 10 images, 3 MiB each and 16 MiB total before base64, up to
 
 Pi and omp image JSON frames use a 64 MiB project input cap. Pi raises
 its stdout reader limit to 128 MiB for image mode. These are safety
-limits, not protocol guarantees. Provider limits may be lower, especially
-with conversation history.
+limits, not protocol guarantees. Up to 8 conversations can run a turn at the
+same time, each with images of its own in memory. Provider limits may be
+lower, especially with conversation history.
 
 Pi, omp, and Claude image turns do not retry after acceptance. Pi and omp
 discard stderr for the lifetime of an image-enabled process, so a later
 plain turn cannot reuse it.
 
 Set HTTP request size and concurrency limits at your proxy: the SDK
-parses the body before image validation. Native agent sessions and the
-server's task history may retain inputs.
+parses the body before image validation. Native agent sessions may retain
+inputs. The server's [task history](server.md#task-history) keeps the text, not
+the images.
 
 ## Codex image files
 

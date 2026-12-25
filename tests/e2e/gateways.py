@@ -151,7 +151,7 @@ async def scenario_dsh(ws: Workspace) -> None:
             await expect_card(client, streaming=True)
             await _sessions(client)
         async with check("dsh: stream only this session's assistant messages in order"):
-            await expect_stream(client, "stream", "checking\n\nready")
+            await expect_stream(client, "stream", "ready")
         async with check("dsh: a failed turn with no answer is sanitized"):
             await expect_failure(client, "fail")
         async with check("dsh: cancel closes the runtime; next turn resumes on a new one"):

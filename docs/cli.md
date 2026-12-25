@@ -109,8 +109,9 @@ configure it the same way you would without the adapter, in two ways:
   - Pi and omp: their settings and installed extensions
 
   Claude Code, Codex, Antigravity, and OpenClaw start a fresh process for
-  each request, so changes apply to the next request. Pi and omp keep one
-  process running, so restart the server after changing their config.
+  each request, so changes apply to the next request. Pi and omp keep
+  processes open between messages, so restart the server after changing their
+  config.
 - **Native CLI flags after `--`.** Use these for settings that should
   apply only to this server, such as a different model or sandbox mode.
 
@@ -122,12 +123,15 @@ user, outside the project: under
 `~/.local/state/a2a-adapter/...` when `XDG_STATE_HOME` is unset. Each
 working directory gets its own store.
 
-With Claude Code, Codex, and Antigravity, each A2A conversation
+With Claude Code, Codex, Antigravity, Pi, and omp, each A2A conversation
 (`contextId`) resumes the same agent session after the server restarts.
-Requests without a `contextId` all share one saved session.
+A request without a `contextId` starts a new session; to continue it, send
+the `contextId` from the reply.
 
-Pi keeps its single session (`--session-id`) for the working directory.
-omp reopens the newest session in its session directory.
+Pi and omp also keep a process per conversation open for a while; see
+[adapters/pi.md](adapters/pi.md#sessions) and
+[adapters/omp.md](adapters/omp.md#sessions). `a2a-adapter pi --session-id <id>`
+serves one conversation on one fixed session instead.
 
 DeepSeek Harness session storage is described on
 [adapters/deepseek-harness.md](adapters/deepseek-harness.md). OpenClaw
@@ -143,8 +147,9 @@ prints (run it in the agent's working directory; agent is `codex` or
 python -c "from a2a_adapter.base_adapter import default_state_dir; print(default_state_dir('codex', '.'))"
 ```
 
-Otherwise delete the old folder. Old Claude Code entries were never
-reused and can just be deleted.
+For Pi, also start the server with `--session-id a2a-pi-agent`, the name of
+the old session. If you don't need the sessions, delete the old folder. Old
+Claude Code entries were never reused and can just be deleted.
 
 ## Adapter guides
 

@@ -389,7 +389,7 @@ async def scenario_dsh(ws: Workspace) -> None:
             await expect_reply(
                 client,
                 [{"text": a}, png, {"text": b}, jpeg],
-                "checking\n\nready",
+                "ready",
                 context_id="images",
             )
             blocks = [_text_block(a), png_block, _text_block(b), jpeg_block]
@@ -398,7 +398,7 @@ async def scenario_dsh(ws: Workspace) -> None:
         async with check("dsh: cancel after a delta, resume with only an image, then send text"):
             await cancel_mid_stream(ws, client, [{"text": "hang"}, png], context_id="images")
             _expect_inputs(log, {"resume": False, "blocks": [_text_block("hang"), png_block]})
-            await expect_stream(client, [jpeg], "checking\n\nready", context_id="images")
+            await expect_stream(client, [jpeg], "ready", context_id="images")
             _expect_inputs(log, {"resume": True, "blocks": [jpeg_block]})
             await expect_reply(client, "plain", "resumed: stream\n\nplain", context_id="images")
             _expect_inputs(log, {"resume": True, "text": _digest("plain")})

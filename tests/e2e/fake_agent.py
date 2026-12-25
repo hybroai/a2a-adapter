@@ -10,14 +10,16 @@ The prompt picks the behaviour: ``mode:<name> tag:<tag> <text>``.
 
   reply   one answer naming the session and turn (the default)
   slow    five answers, 0.1 s apart (Claude streams each one)
-  hang    print "started" and "working", then sleep forever
-  child   like hang, plus a child process in the same group
-  orphan  print both, start a child that keeps stdout open, then exit 0
-  linger  print both, close stdout, keep running (stderr stays open)
+  long    print "started" and "working", then "finished" 3.5 s later
+  child   print "started", start a child in the same group and a
+          tool command in a session of its own (as claude 2.1.336 and codex
+          0.162.1 run them), then sleep forever
+  orphan  print "started", start a child that keeps stdout open, then exit 0
+  linger  print "started", close stdout, keep running (stderr stays open)
   drip    print "tick N" every 0.2 s forever (never quiet long enough for a per-line timeout)
   crash   write a secret marker to stderr and exit 3
 
-Every run records its PIDs (its own, plus its child's) in
+Every run records its PIDs (its own, plus its children's) in
 ``$FAKE_AGENT_STATE/pids/<tag>.json`` before it blocks, so the driver can
 check nothing outlives a cancel or timeout. Untagged runs use a unique tag.
 Sessions live in ``$FAKE_AGENT_STATE/sessions/<id>`` (the turn count),
@@ -61,16 +63,21 @@ def write_json(path: Path, data) -> None:
     os.replace(tmp, path)
 
 
-def record_pids(tag: str, child: subprocess.Popen | None = None) -> None:
-    pids = [os.getpid()] + ([child.pid] if child else [])
+def record_pids(tag: str, *children: subprocess.Popen) -> None:
+    pids = [os.getpid()] + [child.pid for child in children]
     write_json(STATE / "pids" / f"{tag}.json", pids)
 
 
-def start_child() -> subprocess.Popen:
+def start_child(**options) -> subprocess.Popen:
     # Inherits stdout and stderr, so it holds the CLI's pipes like an MCP server would.
     # The state path in argv lets the driver tell this child from a reused PID.
     sleeper = "import time; time.sleep(3600)"
-    return subprocess.Popen([sys.executable, "-c", sleeper, str(STATE)])
+    return subprocess.Popen([sys.executable, "-c", sleeper, str(STATE)], **options)
+
+
+def start_tool() -> subprocess.Popen:
+    null = subprocess.DEVNULL
+    return start_child(start_new_session=True, stdin=null, stdout=null, stderr=null)
 
 
 class Dialect:
@@ -86,6 +93,8 @@ class Dialect:
     def start(self, session: str) -> None:
         if self.codex:
             self.emit({"type": "thread.started", "thread_id": session})
+        else:
+            self.emit({"type": "system", "subtype": "init", "session_id": session})
 
     def say(self, text: str) -> None:
         if self.codex:
@@ -211,7 +220,9 @@ def main() -> int:
             if dialect.codex:
                 print(f"Error: thread not found: {session}", file=sys.stderr)
             else:
-                print(f"No conversation found with session ID: {session}", file=sys.stderr)
+                message = f"No conversation found with session ID: {session}"
+                print(message, file=sys.stderr)
+                dialect.emit({"type": "result", "is_error": True, "errors": [message]})
             return 1
     else:
         session = uuid.uuid4().hex[:12]
@@ -219,7 +230,7 @@ def main() -> int:
     turn = int(turn_file.read_text()) + 1 if turn_file.exists() else 1
     write_json(turn_file, turn)
 
-    if mode not in ("hang", "child", "orphan", "linger"):
+    if mode not in ("child", "orphan", "linger"):
         record_pids(tag)  # the blocking modes record once their child exists
     if mode == "crash":
         print(
@@ -238,17 +249,21 @@ def main() -> int:
         for i in range(1, 6):
             dialect.say(f"chunk {i}")
             time.sleep(0.1)
+    elif mode == "long":
+        dialect.say("started")
+        dialect.say("working")
+        time.sleep(3.5)  # longer than the server keeps an idle stream after SIGTERM
+        dialect.say("finished")
     elif mode == "drip":
         for i in range(1, 100_000):
             dialect.say(f"tick {i}")
             time.sleep(0.2)
-    elif mode in ("hang", "child", "orphan", "linger"):
-        # Two answers: the executor holds the latest chunk back until the next
-        # one arrives, so the client sees "started" while the agent hangs.
+    elif mode in ("child", "orphan", "linger"):
         dialect.say("started")
-        dialect.say("working")
-        child = start_child() if mode in ("child", "orphan") else None
-        record_pids(tag, child)
+        children = [start_child()] if mode in ("child", "orphan") else []
+        if mode == "child":
+            children.append(start_tool())
+        record_pids(tag, *children)
         if mode == "orphan":
             return 0  # the child keeps stdout open after the CLI exits
         if mode == "linger":

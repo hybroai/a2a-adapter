@@ -119,6 +119,18 @@ class TestBaseA2AAdapterContract:
 # ── Multimodal invoke ────────────────────────────────────────
 
 
+def test_rejects_attachments_follows_the_image_policy():
+    class Reader(ConcreteAdapter):
+        _rejects_attachments = False
+
+    adapter, reader = ConcreteAdapter(), Reader()
+    assert adapter._rejects_attachments is False
+    for enabled in (False, True):
+        adapter._image_policy = reader._image_policy = SimpleNamespace(enabled=enabled)
+        assert adapter._rejects_attachments is not enabled
+        assert reader._rejects_attachments is False
+
+
 class MultimodalAdapter(BaseA2AAdapter):
     async def invoke(self, user_input, context_id=None, **kwargs):
         return [Part(text="multi")]
@@ -1313,7 +1325,7 @@ class TestStaleSessionHook:
         exited.set()
         for _ in range(ticks):
             await asyncio.sleep(0)
-        # The SDK's order: it cancels the running task, then asks the adapter.
+        # The run was interrupted already when the cancel arrives.
         job.cancel()
         await asyncio.sleep(0)
         await adapter.cancel(context=SimpleNamespace(task_id="task-1"))

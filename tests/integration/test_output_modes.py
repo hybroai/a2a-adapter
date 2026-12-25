@@ -157,6 +157,7 @@ async def test_stream_filters_chunks_before_sending(serve, modes, expected):
         if "artifactUpdate" in e
         for p in e["artifactUpdate"]["artifact"]["parts"]
     ]
+    expected = [*expected, {"text": ""}]  # the piece that closes the artifact
     expect(sent == expected, f"streamed parts {sent}")
     task_id = next(e["task"]["id"] for _, e in events if "task" in e)
     expect_parts(await call(client, "GetTask", {"id": task_id}), expected)

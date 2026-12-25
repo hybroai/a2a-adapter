@@ -3,18 +3,22 @@
 omp is a fork of Pi and keeps Pi's JSONL RPC shape (``omp --mode rpc``), so
 this module started as a copy of ``pi.py``. The parts still shared with it
 (spawning, the stderr tail, JSONL parsing, extension-UI answers, the group
-watch, close, and the adapter's turn lock, context binding and cancel
-markers) should stay in step: check a fix to one file against the other.
+watch, close, and the start, close and stopped-request note of a conversation)
+should stay in step: check a fix to one file against the other. Only omp can
+also take a stopped request out of its session (``_remove_stopped_requests``).
 
 The turn, abort and cancel core differs by design. The stdout reader
 dispatches every frame, in arrival order, into the state machine of the one
 active turn (``_Turn``), whether or not anyone reads the turn's text; the
 generator returned by :meth:`OmpRpcProcess.prompt` only consumes that text.
 A turn ends in one place, ``_Turn.finish``. Each turn has at most one abort
-task, started by whichever comes first of a cancelled reader and
-:meth:`OmpRpcProcess.abort`; it writes the one ``abort``, checks that omp
-settled, and kills omp once the turn's grace deadline passes. Every kill on
-a turn path goes through ``_kill_once``.
+task, started by whichever comes first of a cancelled reader,
+:meth:`OmpRpcProcess.abort` and the turn's timeout; it writes the one
+``abort``, waits until omp settled (at most until the abort's grace deadline),
+then kills omp: an ``abort`` stops only omp's foreground command, not its
+background jobs. The ``abort`` still comes first, since omp records it in the
+session; without it the next turn can take the ended request up again. Every
+kill on a turn path goes through ``_kill_once``.
 """
 
 from __future__ import annotations
@@ -34,10 +38,12 @@ from .._image_input import (
     ImageInputPolicy,
     RpcTurnGate,
     model_supports_images,
+    starts_with_slash_command,
 )
 from ..base_adapter import (
     AdapterMetadata,
-    BaseA2AAdapter,
+    _STOPPED_NOTE,
+    _MessageTexts,
     _cancel_and_wait,
     _child_env,
     _forget_own_group,
@@ -50,6 +56,7 @@ from ..base_adapter import (
     default_state_dir,
 )
 from ..exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
+from ._rpc_pool import RpcPoolAdapter, digest_name
 
 logger = logging.getLogger(__name__)
 
@@ -61,8 +68,20 @@ _GROUP_POLL_INTERVAL = 0.5  # how often to check whether omp exited, and its gro
 _SETTLE_POLL_INTERVAL = 0.2  # between get_state calls while waiting for omp to settle
 _EXIT_DRAIN = 0.5  # how long frames omp wrote before exiting may still be dispatched
 _STDERR_WAIT = 1.0  # how long a startup failure waits for omp's stderr
+_TIMEOUT_ABORT_GRACE = 2.0  # most time the abort of a timed-out turn may take
 _STDOUT_LIMIT = 10 * 1024 * 1024  # longest JSONL line read from omp
 _DEFAULT_IMAGE_INPUT_LIMIT = 64 * 1024 * 1024
+
+# Used instead of _STOPPED_NOTE when the stopped request was taken out of the session.
+# "Any other": a stopped request that stayed lost its own note if that note stood in the
+# message taken out.
+_REMOVED_NOTE = (
+    "[Note from the server: an earlier request in this conversation was stopped before it was "
+    "finished. It is no longer shown here, and part of it may already have been done. Any other "
+    "stopped request that is still shown is withdrawn too: do not carry it out, continue it or "
+    "repeat it, unless the message below asks for that. Answer the message below. If it refers to "
+    "a request that you cannot see, ask for it to be sent again.]\n\n"
+)
 
 
 def _validate_omp_image_args(cli_args: Sequence[str]) -> None:
@@ -157,8 +176,9 @@ _END = object()  # end marker on a turn's text queue
 class _Abort:
     """The one abort of a turn: its task, ``abort`` id, answer and deadline."""
 
-    def __init__(self, deadline: float) -> None:
+    def __init__(self, deadline: float, timeout_error: OmpTurnTimeoutError | None) -> None:
         self.deadline = deadline
+        self.timeout_error = timeout_error  # set if the turn's timeout started it
         self.abort_id: str | None = None
         self.acked = False
         self.wake = asyncio.Event()
@@ -183,7 +203,8 @@ class _Turn:
         self.deadline = 0.0  # loop time the turn may run until
         self.abort: _Abort | None = None
         self.detached = False  # no generator reads the text any more
-        self.emitted = False  # any text was queued
+        self.emitted = False  # any text came in
+        self.texts = _MessageTexts()
         self.images_expected = 0
 
     @property
@@ -193,7 +214,8 @@ class _Turn:
     def emit(self, text: Any) -> None:
         if text and not self.detached and not self.done:
             self.emitted = True
-            self.out.put_nowait(str(text))
+            if piece := self.texts.add(str(text)):
+                self.out.put_nowait(piece)
 
     def wake(self) -> None:
         if self.abort is not None:
@@ -202,13 +224,16 @@ class _Turn:
     def finish(self, outcome: BaseException | None) -> bool:
         """End the turn with ``outcome`` (None: completed). The first call wins.
 
-        Once an abort was requested the outcome is always an abort. A run of
-        the agent that completed with no text fails; a local command (it
-        finishes before RUNNING) may print nothing.
+        Once an abort was requested the outcome is always an abort, or the
+        timeout that requested it. A run of the agent that completed with no
+        text fails; a local command (it finishes before RUNNING) may print
+        nothing.
         """
         if self.done:
             return False
-        if self.abort is not None and not isinstance(outcome, OmpTurnAbortedError):
+        if self.abort is not None and self.abort.timeout_error is not None:
+            outcome = self.abort.timeout_error
+        elif self.abort is not None and not isinstance(outcome, OmpTurnAbortedError):
             outcome = OmpTurnAbortedError("omp turn was aborted")
         elif (
             outcome is None
@@ -267,6 +292,43 @@ def _run_outcome(messages: Any) -> BaseException | None:
     return None
 
 
+def _is_unanswered(request_id: str, data: dict[str, Any]) -> bool:
+    """Whether the session's branch ends in this request with no answer to it.
+
+    ``data`` is a ``get_entries`` reply for what came after the request. An
+    aborted or failed message, also its text, and a tool call without a result
+    are no answer: omp normally hides them from the model when it reopens.
+    Raises AttributeError, KeyError or TypeError if the reply is damaged.
+    """
+    if not request_id or not isinstance(request_id, str):
+        return False
+    entries = {entry.get("id"): entry for entry in data.get("entries") or []}
+    at = data.get("leafId")
+    # Each entry once: the parents of a damaged session can form a circle.
+    while at is not None and (entry := entries.pop(at, None)) is not None:
+        at = entry.get("parentId")
+        if entry["type"] in ("compaction", "reset_boundary"):
+            return False  # taking the request out would undo a /compact or /clear
+        if entry["type"] != "message":
+            continue
+        message = entry.get("message") or {}
+        if message.get("role") == "fileMention":
+            continue  # part of the request: a file it names with @
+        details = message.get("details")  # any type: an extension's tool may set it
+        if isinstance(details, dict) and details.get("executed") is False:
+            continue  # omp's own result for a tool call that it never started
+        if message.get("role") != "assistant":
+            return False
+        if message.get("stopReason") in ("aborted", "error"):
+            continue
+        if message.get("stopReason") != "toolUse":
+            return False
+        for block in message["content"]:
+            if block.get("type") == "text" and (block.get("text") or "").strip():
+                return False
+    return at == request_id
+
+
 def _is_home(path: str) -> bool:
     return os.path.realpath(path) == os.path.realpath(os.path.expanduser("~"))
 
@@ -318,6 +380,7 @@ class OmpRpcProcess:
 
         self.session_id: str | None = None
         self.resumed: bool | None = None
+        self.removed_request = False  # start() took a stopped request out of the session
 
         self._process: Process | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -470,6 +533,8 @@ class OmpRpcProcess:
                     "refused the switch)"
                 )
             await self._settle_at_startup(deadline)
+            if data.get("resumed"):
+                self.removed_request = await self._remove_stopped_requests(deadline)
         except OmpCommandTimeoutError as error:
             raise OmpStartupError(
                 f"omp did not finish starting within {self.startup_timeout} seconds"
@@ -525,6 +590,37 @@ class OmpRpcProcess:
             state = await self.request({"type": "get_state"}, timeout=deadline - loop.time())
             if (state.get("data") or {}).get("isSettled") is not False:
                 return
+
+    async def _remove_stopped_requests(self, deadline: float) -> bool:
+        """Take stopped, unanswered requests out of the end of the resumed conversation.
+
+        The model would see them right before the next message and carry them
+        out. More than one can stand there: a request that the provider refused
+        leaves omp running. omp keeps them in its file, on a side branch.
+        """
+        loop = asyncio.get_running_loop()
+
+        async def ask(command: dict[str, Any]) -> dict[str, Any]:
+            reply = await self.request(command, timeout=deadline - loop.time())
+            return reply.get("data") or {}
+
+        removed = False
+        try:
+            requests = (await ask({"type": "get_branch_messages"})).get("messages") or []
+            for request in reversed(requests):
+                request_id = request.get("entryId")
+                after = await ask({"type": "get_entries", "since": request_id})
+                if not _is_unanswered(request_id, after):
+                    break
+                moved = await ask({"type": "navigate_tree", "entryId": request_id})
+                if moved.get("cancelled") is not False:
+                    break
+                removed = True
+        except OmpCommandError as error:  # an older omp, or a reply over its 1 MiB limit
+            logger.warning("omp could not check for a stopped request: %s", error)
+        except (AttributeError, KeyError, TypeError):  # leave a damaged session as it is
+            logger.warning("omp's reply about a stopped request is damaged", exc_info=True)
+        return removed
 
     # ──── Requests ────
 
@@ -614,10 +710,11 @@ class OmpRpcProcess:
     ) -> AsyncGenerator[str, None]:
         """Run one prompt, yielding its text until omp ends the turn.
 
-        Closing or cancelling the generator before the end aborts the turn
-        and waits for that abort (bounded by ``cancel_grace_timeout``, plus up
-        to 5 seconds to reap omp if it is killed) before re-raising what came
-        in; the turn's own outcome is raised only to a reader that saw its end.
+        Closing or cancelling the generator before the end aborts the turn,
+        unless omp already ended it, and kills omp. That is waited for (bounded
+        by ``cancel_grace_timeout``, plus up to 5 seconds to reap omp) before
+        what came in is re-raised; the turn's own outcome is raised only to a
+        reader that saw its end.
         """
         if self._active is not None:
             raise OmpRpcError("omp already has an active turn")
@@ -715,9 +812,17 @@ class OmpRpcProcess:
 
     def _on_turn_deadline(self, turn: _Turn) -> None:
         turn.timer = None
-        if turn.finish(OmpTurnTimeoutError(f"omp turn timed out after {self.timeout} seconds")):
-            self._kill_once()
-            self._signal_failure(OmpRpcError("omp was killed after its turn timed out"))
+        if turn.done or (turn.abort is not None and turn.abort.timeout_error is not None):
+            return  # the image loop in prompt() calls this too
+        error = OmpTurnTimeoutError(f"omp turn timed out after {self.timeout} seconds")
+        if turn.abort is None and turn.state is not _State.NEW:
+            self._begin_abort(turn, error)
+            return
+        # Another writer is stuck and holds the prompt back, or a cancel's
+        # abort is still under way: neither gets more time.
+        turn.finish(error)
+        self._kill_once()
+        self._signal_failure(OmpRpcError("omp was killed after its turn timed out"))
 
     def _abandon_turn(self, turn: _Turn, reason: str) -> None:
         turn.finish(OmpTurnAbortedError(f"omp turn was aborted: {reason}"))
@@ -727,27 +832,30 @@ class OmpRpcProcess:
     # ──── Abort ────
 
     async def abort(self) -> None:
-        """Abort the active turn and wait for it to end; never raises.
+        """Abort the active turn, then kill omp and wait for both; never raises.
 
-        omp is killed if it has not settled and answered the ``abort`` by the
-        turn's grace deadline. Cancelling the caller does not stop the abort.
+        The kill waits until omp has settled and answered the ``abort``, at
+        most until the turn's grace deadline. If omp had already ended the
+        turn, it is killed without an ``abort``: its jobs still run. A turn
+        whose prompt was never written kills nothing. If the turn's timeout
+        already started its abort, this waits for that. Cancelling the caller
+        does not stop the abort.
         """
         turn = self._active
         if turn is None:
             return
         record = self._begin_abort(turn)
-        if record is None or record.task is None:
-            return
-        await asyncio.wait({record.task})
+        if record.task is not None:
+            await asyncio.wait({record.task})
 
-    def _begin_abort(self, turn: _Turn) -> _Abort | None:
-        """The turn's abort, started now unless it exists; None for a finished turn."""
+    def _begin_abort(self, turn: _Turn, timeout_error: OmpTurnTimeoutError | None = None) -> _Abort:
+        """The turn's abort, started now unless it exists."""
         if turn.abort is not None:
             return turn.abort
-        if turn.done:
-            return None
-        loop = asyncio.get_running_loop()
-        record = _Abort(loop.time() + self.cancel_grace_timeout)
+        grace = self.cancel_grace_timeout
+        if timeout_error is not None:
+            grace = min(grace, _TIMEOUT_ABORT_GRACE)
+        record = _Abort(asyncio.get_running_loop().time() + grace, timeout_error)
         turn.abort = record
         record.task = asyncio.create_task(self._run_abort(turn, record))
         return record
@@ -791,22 +899,23 @@ class OmpRpcProcess:
         if turn.state is _State.NEW:
             turn.finish(OmpTurnAbortedError("omp turn was aborted before its prompt was sent"))
             return
-        if turn.done:
-            return
 
-        written = await self._write_abort(turn, record)
-        if written is None:
-            return
-        if written:
+        failed: str | None = None
+        written = None if turn.done else await self._write_abort(turn, record)
+        if written is False:
+            failed = "the abort could not be sent"
+        elif written:
             while True:
                 record.wake.clear()
                 if self._failure is not None:
                     return  # omp lost, killed or closing: the turn is finished
                 checking = record.check is not None and not record.check.done()
                 if turn.done and record.acked and not checking and not record.check_unanswered:
-                    return
+                    break
                 now = loop.time()
                 if now >= record.deadline:
+                    missing = "answer" if turn.done else "settle"
+                    failed = f"it did not {missing} in time after an abort"
                     break
                 if (
                     record.acked
@@ -823,15 +932,10 @@ class OmpRpcProcess:
 
         if self._failure is not None:
             return
-        if not written:
-            reason = "the abort could not be sent"
-        elif not turn.done:
-            reason = f"it did not settle within {self.cancel_grace_timeout} seconds of an abort"
-        else:
-            # omp runs commands one at a time: the next prompt would wait
-            # behind the unanswered command.
-            reason = f"it did not answer within {self.cancel_grace_timeout} seconds of an abort"
-        logger.warning("Killing omp: %s", reason)
+        # Also when all went well, or the turn had ended before the abort was
+        # written: the jobs omp started still run, and omp does not report them.
+        reason = failed or f"its turn {'timed out' if record.timeout_error else 'was canceled'}"
+        logger.log(logging.WARNING if failed else logging.DEBUG, "Killing omp: %s", reason)
         process = self._process
         self._abandon_turn(turn, reason)
         if process is not None and process.returncode is None:
@@ -857,7 +961,7 @@ class OmpRpcProcess:
                     process.stdin.write(encoded)
                     await process.stdin.drain()
         except TimeoutError:
-            logger.warning("omp did not take an abort within %ss", self.cancel_grace_timeout)
+            logger.warning("omp did not take an abort in time")
             return False
         except Exception as error:
             logger.warning("Could not send an abort to omp: %s", error)
@@ -1021,14 +1125,18 @@ class OmpRpcProcess:
                 text = frame.get("text")
                 if text:
                     turn.collected.append(str(text))
-        elif kind == "message_update":
-            event = frame.get("assistantMessageEvent")
-            if (
-                isinstance(event, dict)
-                and event.get("type") == "text_delta"
-                and state in (_State.RUNNING, _State.POST_RESULT)
-            ):
-                turn.emit(event.get("delta"))
+        elif kind in ("message_start", "message_update"):
+            if state not in (_State.RUNNING, _State.POST_RESULT):
+                return
+            message, event = frame.get("message"), frame.get("assistantMessageEvent")
+            if kind == "message_start":
+                if isinstance(message, dict) and message.get("role") == "assistant":
+                    turn.texts.start()
+            elif isinstance(event, dict):
+                if event.get("type") == "start":
+                    turn.texts.start()  # also when omp begins the message again
+                elif event.get("type") == "text_delta":
+                    turn.emit(event.get("delta"))
         elif kind == "prompt_result":
             if str(frame.get("id")) != turn.id or state is _State.POST_RESULT:
                 return
@@ -1231,12 +1339,16 @@ class OmpRpcProcess:
         )
 
 
-class OmpAdapter(BaseA2AAdapter):
-    """Expose one persistent omp RPC process and session as an A2A agent.
+class OmpAdapter(RpcPoolAdapter):
+    """Expose omp as an A2A agent, with one RPC process and session per conversation.
 
-    The first request starts ``omp --mode rpc`` lazily and opens the newest
-    session in ``session_dir`` (one per working directory by default); later
-    requests reuse the process and session, one turn at a time.
+    The first request of a context starts ``omp --mode rpc`` lazily and opens the
+    newest session in the context's own folder in ``session_dir``; later ones reuse
+    the process (until a cancel, a timeout or an idle close) and the session, one
+    turn at a time. A request without a context gets a new session.
+    ``RpcPoolAdapter`` limits how many turns run at once and closes idle processes.
+    ``enforce_single_context=False`` lets all contexts share the newest session
+    directly in ``session_dir``.
 
     Things to know before serving it:
 
@@ -1244,13 +1356,14 @@ class OmpAdapter(BaseA2AAdapter):
       set, a tool that needs approval is denied: the A2A client is not asked.
     - omp's own settings stay in effect, including ``providers.cacheWarming``
       (default ``idle``), which sends small paid requests between turns to keep
-      the provider's prompt cache warm. Turn it off in omp's settings, or with
+      the provider's prompt cache warm; every open process does. Turn it off in omp's settings, or with
       ``cli_args=["--config", "<overlay.yml>"]``.
     - Messages starting with ``/`` run as omp slash commands, from any A2A
-      client, including ``/new``, ``/fork``, ``/resume``, plugin installs and
-      model switches; they do not go through ``approval_mode``. A command
-      that switches sessions moves this adapter to that session (a restart
-      reopens the newest non-empty session in ``session_dir``).
+      client, including plugin installs and model switches; they do not go
+      through ``approval_mode``. Commands that need omp's terminal (``/new``,
+      ``/fork``, ``/resume``) reach the model as normal text (omp 19.8.14).
+      ``/move`` and ``/wt`` move the session out of the conversation's folder:
+      once its process is closed, the next request starts a new session.
     - Work omp runs after a reply (background jobs, goals) is part of the
       task until omp settles, bounded by ``timeout``; the task fails if the
       last such run fails. A turn that ends with no text fails (a local
@@ -1258,11 +1371,15 @@ class OmpAdapter(BaseA2AAdapter):
     - A failed turn raises ``OmpTurnError``: the client gets a generic error
       and its text (from omp and the provider) goes to the server log. At
       omp's cost cap the client gets the fixed ``OmpCostCapError`` message.
-    - A cancel sends one ``abort``. omp is killed (SIGKILL, with the
-      background jobs it started) if it has not settled and answered within
-      ``cancel_grace_timeout`` (an abort that cannot be written in that time
-      counts), and at once if writing the abort fails or on a second
-      cancellation; a turn timeout and close always kill it.
+    - A cancel sends one ``abort``, waits until omp has settled, then kills
+      omp (SIGKILL) with every job it still runs, also one that an earlier
+      turn left. The next request starts omp again on the newest session. A
+      stopped request without an answer is then taken out of the conversation,
+      also after a timeout or a crash: omp would carry it out. The next message
+      that is no slash command starts with a fixed note about it. The kill comes without waiting longer after
+      ``cancel_grace_timeout``, if the abort cannot be written, or on a second
+      cancellation. A turn timeout does the same, but the abort gets at most 2
+      seconds; close kills omp without an abort.
       Processes omp's daemon supervises are not killed; jobs are orphaned if
       omp exits on its own.
     - ``cli_args`` come before the adapter's own flags and must not repeat
@@ -1303,6 +1420,7 @@ class OmpAdapter(BaseA2AAdapter):
         if "--" in (cli_args or []):
             # The adapter's own flags follow cli_args: omp would read them as prompt text.
             raise ValueError("cli_args must not contain '--'")
+        super().__init__()
         self._image_policy = ImageInputPolicy(image_input, image_mime_types)
         if image_input:
             _validate_omp_image_args(cli_args or ())
@@ -1328,34 +1446,74 @@ class OmpAdapter(BaseA2AAdapter):
         self._documentation_url = documentation_url
         self._icon_url = icon_url
 
-        self._rpc: OmpRpcProcess | None = None
-        self._starting_rpc: OmpRpcProcess | None = None  # set while it starts
         self._rpc_factory = _rpc_factory
+
+    def get_metadata(self) -> AdapterMetadata:
+        return AdapterMetadata(
+            name=self._name or "omp",
+            description=self._description or "omp (oh-my-pi) coding agent",
+            streaming=True,
+            input_modes=["text", *self._image_policy.mime_types],
+            skills=self._skills,
+            provider=self._provider,
+            documentation_url=self._documentation_url,
+            icon_url=self._icon_url,
+        )
+
+    def _conversation_name(self, context_id: str | None) -> str:
+        """A folder in ``session_dir``, or "" for ``session_dir`` itself."""
+        return digest_name(context_id) if self.enforce_single_context else ""
+
+    def _new_conversation(self, name: str) -> _OmpConversation:
+        return _OmpConversation(self, name)
+
+    def _create_rpc(self, name: str) -> OmpRpcProcess:
+        if self._rpc_factory is not None:
+            return self._rpc_factory()
+        return OmpRpcProcess(
+            command=self.omp_command,
+            cli_args=self.cli_args,
+            working_dir=self.working_dir,
+            session_dir=os.path.join(self.session_dir, name) if name else self.session_dir,
+            env_vars=self.env_vars,
+            model=self.model,
+            approval_mode=self.approval_mode,
+            timeout=self.timeout,
+            startup_timeout=self.startup_timeout,
+            cancel_grace_timeout=self.cancel_grace_timeout,
+            image_mode=self._image_policy.enabled,
+        )
+
+
+class _OmpConversation:
+    """One A2A conversation: its omp process, its turns and its stopped-request note.
+
+    Turns are serialized: a process runs one at a time. ``OmpAdapter`` says which
+    session this is, when a turn may run and when an idle process is closed.
+    """
+
+    def __init__(self, adapter: OmpAdapter, name: str) -> None:
+        self._adapter = adapter
+        self._name = name
+        self.turns = 0  # messages that run or wait here; counted by the adapter
+        self._rpc: OmpRpcProcess | None = None
         self._startup_lock = asyncio.Lock()
-        self._turn_gate = RpcTurnGate()
+        self._turn_gate = RpcTurnGate(lambda: adapter._place(self))
         self._active_task_id: str | None = None
-        self._cancelled_tasks: set[str] = set()
         self._checking_task_id: str | None = None
         self._checking_request: asyncio.Task | None = None
-        self._bound_context_id: str | None = None
-        self._closed = False
-
-    async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
-        chunks = [chunk async for chunk in self.stream(user_input, context_id=context_id, **kwargs)]
-        return "".join(chunks)
+        self._pending_note = ""  # tells the next message of a stopped request
 
     async def stream(
-        self, user_input: str, context_id: str | None = None, **kwargs: Any
+        self, user_input: str, context_id: str | None, context: Any
     ) -> AsyncIterator[str]:
-        context = kwargs.get("context")
         task_id = context.task_id if context else (context_id or "_direct")
 
         self._raise_if_cancelled(task_id)
         async with self._turn_gate.enter(
-            task_id, context, self._image_policy, user_input, self.timeout
+            task_id, context, self._adapter._image_policy, user_input, self._adapter.timeout
         ) as (user_input, image_blocks, deadline):
             self._raise_if_cancelled(task_id)
-            self._bind_context(context_id)
             if image_blocks:
                 self._checking_task_id = task_id
 
@@ -1375,10 +1533,10 @@ class OmpAdapter(BaseA2AAdapter):
                 try:
                     rpc = await request
                 except asyncio.CancelledError:
-                    if task_id in self._cancelled_tasks:
-                        self._cancelled_tasks.discard(task_id)
+                    if task_id in self._adapter._cancelled_tasks:
+                        self._adapter._cancelled_tasks.discard(task_id)
                         raise CancelledByAdapterError(f"Task {task_id} was cancelled") from None
-                    if self._closed:
+                    if self._adapter._closed:
                         raise RuntimeError("OmpAdapter is closed") from None
                     raise
                 finally:
@@ -1388,14 +1546,18 @@ class OmpAdapter(BaseA2AAdapter):
                 rpc = await self._ensure_started()
             # A cancel during startup marked the task but found no turn.
             self._raise_if_cancelled(task_id)
-            if self._closed:
+            if self._adapter._closed:
                 raise RuntimeError("OmpAdapter is closed")
             self._active_task_id = task_id
 
             def can_send() -> None:
-                if task_id in self._cancelled_tasks:
+                if task_id in self._adapter._cancelled_tasks:
                     raise CancelledByAdapterError(f"Task {task_id} was cancelled")
 
+            # A slash command must stay first in its message: the note waits.
+            noted = not starts_with_slash_command(user_input)
+            if noted:
+                user_input = self._pending_note + user_input
             inner = (
                 rpc.prompt(
                     user_input,
@@ -1406,26 +1568,29 @@ class OmpAdapter(BaseA2AAdapter):
                 if image_blocks
                 else rpc.prompt(user_input)
             )
-            lost = False
+            lost = finished = False
             try:
                 try:
                     async for chunk in inner:
                         yield chunk
+                    finished = True
+                    if noted:
+                        self._pending_note = ""
                 except (OmpCommandTimeoutError, OmpTurnTimeoutError):
                     if image_blocks:
                         raise AgentTimeoutError(
-                            f"Command timed out after {self.timeout} seconds"
+                            f"Command timed out after {self._adapter.timeout} seconds"
                         ) from None
                     raise
                 except (CancelledByAdapterError, UserFacingError):
                     raise
                 except OmpTurnAbortedError as error:
-                    if task_id in self._cancelled_tasks:
+                    if task_id in self._adapter._cancelled_tasks:
                         raise CancelledByAdapterError(f"Task {task_id} was cancelled") from error
                     raise
                 except OmpProcessLostError as error:
                     lost = True
-                    if task_id in self._cancelled_tasks:
+                    if task_id in self._adapter._cancelled_tasks:
                         raise CancelledByAdapterError(f"Task {task_id} was cancelled") from error
                     if image_blocks:
                         raise RuntimeError("omp image request failed") from None
@@ -1441,24 +1606,18 @@ class OmpAdapter(BaseA2AAdapter):
                     await inner.aclose()
             finally:
                 self._active_task_id = None
-                self._cancelled_tasks.discard(task_id)
+                self._adapter._cancelled_tasks.discard(task_id)
                 if lost or not rpc.is_running:
-                    # Kills (and reaps) what omp left. _rpc is cleared only
-                    # afterwards so kill_children_now() can still reach it.
-                    try:
-                        await asyncio.shield(rpc.close())
-                    finally:
-                        if self._rpc is rpc:
-                            self._rpc = None
+                    # A stopped slash command leaves a waiting note as it is.
+                    if not finished and (noted or not self._pending_note):
+                        self._pending_note = _STOPPED_NOTE
+                    # Kills what omp left in its process group.
+                    await self._close_rpc(rpc)
 
-    async def cancel(self, context_id: str | None = None, **kwargs: Any) -> None:
-        context = kwargs.get("context")
-        if context is None:
-            return
-        task_id = context.task_id
+    async def cancel(self, task_id: str) -> None:
         if self._turn_gate.cancel(task_id):
             return
-        self._cancelled_tasks.add(task_id)
+        self._adapter._cancelled_tasks.add(task_id)
         if task_id == self._checking_task_id and self._checking_request is not None:
             await _cancel_and_wait(self._checking_request)
             return
@@ -1466,105 +1625,78 @@ class OmpAdapter(BaseA2AAdapter):
         if task_id == self._active_task_id and self._rpc is not None:
             await self._rpc.abort()
 
-    def _release_task(self, task_id: str) -> None:
-        self._cancelled_tasks.discard(task_id)
-
-    def kill_children_now(self) -> None:
-        """SIGKILL the omp process group, synchronously, a starting one too."""
-        for rpc in (self._rpc, self._starting_rpc):
-            if rpc is not None:
-                rpc.kill_now()
+    def kill_now(self) -> None:
+        """SIGKILL the omp process group, synchronously, a starting or closing one too."""
+        if self._rpc is not None:
+            self._rpc.kill_now()
 
     async def close(self) -> None:
-        self._closed = True
         if self._checking_request is not None:
             await _cancel_and_wait(self._checking_request)
         await self._turn_gate.close()
-        starting = self._starting_rpc
-        if starting is not None:
+        if self._startup_lock.locked() and self._rpc is not None:
             # Ends the startup now instead of waiting for it.
-            await starting.close()
+            await self._rpc.close()
         async with self._startup_lock:
-            rpc = self._rpc
-            self._rpc = None
-        if rpc is not None:
-            await rpc.close()
-
-    def get_metadata(self) -> AdapterMetadata:
-        return AdapterMetadata(
-            name=self._name or "omp",
-            description=self._description or "omp (oh-my-pi) coding agent",
-            streaming=True,
-            input_modes=["text", *self._image_policy.mime_types],
-            skills=self._skills,
-            provider=self._provider,
-            documentation_url=self._documentation_url,
-            icon_url=self._icon_url,
-        )
+            if self._rpc is not None:
+                await self._close_rpc(self._rpc)
 
     async def _ensure_started(self) -> OmpRpcProcess:
-        if self._closed:
-            raise RuntimeError("OmpAdapter is closed")
-        if self._rpc is not None and self._rpc.is_running:
-            return self._rpc
-
         async with self._startup_lock:
-            if self._closed:
+            if self._adapter._closed:
                 raise RuntimeError("OmpAdapter is closed")
-            if self._rpc is not None and self._rpc.is_running:
-                return self._rpc
-
-            stale_rpc = self._rpc
-            self._rpc = None
-            if stale_rpc is not None:
-                # Fully reaped first: two processes would append to one session.
-                await stale_rpc.close()
-                if self._closed:  # close() came meanwhile
+            if self._rpc is not None:
+                if self._rpc.is_running:
+                    return self._rpc
+                await self._close_rpc(self._rpc)
+                if self._adapter._closed:  # close() came meanwhile
                     raise RuntimeError("OmpAdapter is closed")
 
-            rpc = self._create_rpc()
-            self._starting_rpc = rpc
+            rpc = self._rpc = self._adapter._create_rpc(self._name)
             try:
                 await rpc.start()
             except BaseException:  # a cancel during startup must not orphan omp
-                await asyncio.shield(rpc.close())
+                await self._close_rpc(rpc)
                 raise
-            finally:
-                self._starting_rpc = None
-            if self._closed:  # close() came as the start finished
-                await asyncio.shield(rpc.close())
+            if self._adapter._closed:  # close() came as the start finished
+                await self._close_rpc(rpc)
                 raise RuntimeError("OmpAdapter is closed")
-            self._rpc = rpc
+            if rpc.removed_request:
+                self._pending_note = _REMOVED_NOTE
             return rpc
 
-    def _create_rpc(self) -> OmpRpcProcess:
-        if self._rpc_factory is not None:
-            return self._rpc_factory()
-        return OmpRpcProcess(
-            command=self.omp_command,
-            cli_args=self.cli_args,
-            working_dir=self.working_dir,
-            session_dir=self.session_dir,
-            env_vars=self.env_vars,
-            model=self.model,
-            approval_mode=self.approval_mode,
-            timeout=self.timeout,
-            startup_timeout=self.startup_timeout,
-            cancel_grace_timeout=self.cancel_grace_timeout,
-            image_mode=self._image_policy.enabled,
-        )
+    async def _close_rpc(self, rpc: OmpRpcProcess) -> None:
+        """Close *rpc* and forget it. A cancelled caller leaves ``_rpc`` set.
+
+        ``_rpc`` is set from before the start until the close has returned, so the
+        next start joins a close that is still under way (two processes would write
+        one session) and kill_now() reaches it.
+        """
+        try:
+            # Shielded: cancelling this request must not abandon the close.
+            await asyncio.shield(rpc.close())
+        except Exception:
+            self._forget_rpc(rpc)
+            raise
+        self._forget_rpc(rpc)
+
+    def _forget_rpc(self, rpc: OmpRpcProcess) -> None:
+        if self._rpc is rpc:
+            self._rpc = None
 
     async def _ensure_started_within(self, deadline: float | None) -> OmpRpcProcess:
         if deadline is None:
             return await self._ensure_started()
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
-            raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
+            raise AgentTimeoutError(f"Command timed out after {self._adapter.timeout} seconds")
         try:
             async with asyncio.timeout(remaining):
                 return await self._ensure_started()
         except TimeoutError:
-            raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds") from None
+            raise AgentTimeoutError(
+                f"Command timed out after {self._adapter.timeout} seconds"
+            ) from None
 
     async def _image_state(self, rpc: OmpRpcProcess, deadline: float | None) -> dict[str, Any]:
         if deadline is None:
@@ -1572,32 +1704,20 @@ class OmpAdapter(BaseA2AAdapter):
         else:
             timeout = deadline - asyncio.get_running_loop().time()
             if timeout <= 0:
-                raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
+                raise AgentTimeoutError(f"Command timed out after {self._adapter.timeout} seconds")
         try:
             return await rpc.request({"type": "get_state"}, timeout=timeout)
         except OmpCommandTimeoutError:
-            await asyncio.shield(rpc.close())
-            if self._rpc is rpc:
-                self._rpc = None
-            raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds") from None
+            await self._close_rpc(rpc)
+            raise AgentTimeoutError(
+                f"Command timed out after {self._adapter.timeout} seconds"
+            ) from None
         except (OmpRpcError, OSError):
-            if self._closed:
+            if self._adapter._closed:
                 raise RuntimeError("OmpAdapter is closed") from None
             raise UserFacingError("omp could not verify image input support.") from None
 
-    def _bind_context(self, context_id: str | None) -> None:
-        if not self.enforce_single_context or context_id is None:
-            return
-        if self._bound_context_id is None:
-            self._bound_context_id = context_id
-            return
-        if self._bound_context_id != context_id:
-            raise RuntimeError(
-                "This OmpAdapter exposes one session and is already bound to "
-                f"A2A context {self._bound_context_id!r}; received {context_id!r}"
-            )
-
     def _raise_if_cancelled(self, task_id: str) -> None:
-        if task_id in self._cancelled_tasks:
-            self._cancelled_tasks.discard(task_id)
+        if task_id in self._adapter._cancelled_tasks:
+            self._adapter._cancelled_tasks.discard(task_id)
             raise CancelledByAdapterError(f"Task {task_id} was cancelled before execution started")

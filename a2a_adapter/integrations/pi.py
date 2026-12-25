@@ -18,15 +18,21 @@ from .._image_input import (
     ImageInputPolicy,
     RpcTurnGate,
     model_supports_images,
+    starts_with_slash_command,
 )
 from ..base_adapter import (
     AdapterMetadata,
-    BaseA2AAdapter,
+    _ONE_CONVERSATION,
+    _STOPPED_NOTE,
+    _MessageTexts,
     _cancel_and_wait,
     _child_env,
+    _descendants,
     _forget_own_group,
     _forget_own_group_if_empty,
+    _identities,
     _kill_process_tree,
+    _kill_survivors,
     _owns_group,
     _spawn_cli,
     _spawn_owned,
@@ -34,6 +40,7 @@ from ..base_adapter import (
     default_state_dir,
 )
 from ..exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
+from ._rpc_pool import RpcPoolAdapter, digest_name
 
 logger = logging.getLogger(__name__)
 
@@ -167,8 +174,6 @@ class PiRpcProcess:
         self._closing = False
         self._close_task: asyncio.Task[None] | None = None
         self._turn_active = False
-        self._turn_settled = asyncio.Event()
-        self._turn_settled.set()
         self._stderr_tail: deque[bytes] = deque(maxlen=64)
 
     @property
@@ -218,6 +223,9 @@ class PiRpcProcess:
                 cwd=self.working_dir,
                 env=env,
                 limit=self.stdout_limit,
+                # Pi (1.10.0) starts each shell command in a process group of
+                # its own. It stops those itself on SIGTERM, not on SIGKILL.
+                sweep_descendants=True,
             )
         except FileNotFoundError as error:
             raise FileNotFoundError(
@@ -285,8 +293,8 @@ class PiRpcProcess:
                 if remaining <= 0:
                     raise asyncio.TimeoutError
                 limit = remaining if limit is None else min(limit, remaining)
-            # Not wait_for(): on Python 3.11 it swallows a cancel (the caller's or
-            # abort()'s deadline) that lands just as the reply arrives.
+            # Not wait_for(): on Python 3.11 it swallows a cancel that lands
+            # just as the reply arrives.
             async with asyncio.timeout(limit):
                 response = await asyncio.shield(future)
         except asyncio.TimeoutError:
@@ -326,10 +334,10 @@ class PiRpcProcess:
         image_state = _ImageTurn(len(images), deadline) if image_turn else None
         loop = asyncio.get_running_loop()
         self._turn_active = True
-        self._turn_settled.clear()
         self._image_turn = image_state
         accepted = False
         turn_error: PiRpcError | None = None
+        texts = _MessageTexts()
 
         try:
             try:
@@ -413,14 +421,18 @@ class PiRpcProcess:
                         delta_type = delta.get("type")
                         if delta_type == "text_delta":
                             text = delta.get("delta", "")
-                            if text:
-                                yield str(text)
+                            if text and (piece := texts.add(str(text))):
+                                yield piece
                         elif delta_type == "error":
                             reason = str(delta.get("reason", "error"))
                             if reason == "aborted":
                                 turn_error = PiTurnAbortedError("Pi turn was aborted")
                             else:
                                 turn_error = PiRpcError(f"Pi assistant stream failed: {reason}")
+                    elif event_type == "message_start":
+                        begun = event.get("message")
+                        if isinstance(begun, dict) and begun.get("role") == "assistant":
+                            texts.start()
                     elif event_type == "agent_settled":
                         if turn_error:
                             raise turn_error
@@ -431,7 +443,8 @@ class PiRpcProcess:
                     f"Pi turn timed out after {self.timeout} seconds"
                 ) from None
         except (asyncio.CancelledError, GeneratorExit):
-            await self._abort_cancelled_coroutine()
+            # The caller is gone: don't leave its turn running in Pi.
+            await self.close()
             raise
         finally:
             if image_state is not None and image_state.timer is not None:
@@ -439,7 +452,6 @@ class PiRpcProcess:
             if self._image_turn is image_state:
                 self._image_turn = None
             self._turn_active = False
-            self._turn_settled.set()
             if image_turn and self._close_task is not None:
                 await asyncio.shield(self._close_task)
 
@@ -454,15 +466,13 @@ class PiRpcProcess:
             self._begin_close()
 
     async def abort(self) -> None:
-        """Abort the active turn, killing Pi only if it does not settle."""
-        if not self._turn_active or not self.is_running:
-            return
+        """End the active turn by closing Pi, or join the close under way.
 
-        try:
-            async with asyncio.timeout(self.cancel_grace_timeout):
-                await self.request({"type": "abort"}, timeout=self.cancel_grace_timeout)
-                await self._turn_settled.wait()
-        except (PiRpcError, OSError, asyncio.TimeoutError):
+        Pi's own ``abort`` command is not used: it kills the commands before
+        _terminate_process() can list what they started. On SIGTERM Pi marks
+        the turn as aborted in its session file as well.
+        """
+        if self._turn_active or self._closing:
             await self.close()
 
     async def close(self) -> None:
@@ -708,16 +718,6 @@ class PiRpcProcess:
             async with asyncio.timeout_at(deadline):
                 await write()
 
-    async def _abort_cancelled_coroutine(self) -> None:
-        """Prevent a disconnected caller from leaving a turn running in Pi."""
-        try:
-            if self.is_running:
-                with suppress(PiRpcError, OSError, asyncio.TimeoutError):
-                    async with asyncio.timeout(self.cancel_grace_timeout):
-                        await self.request({"type": "abort"}, timeout=self.cancel_grace_timeout)
-        finally:
-            await self.close()
-
     def _signal_failure(self, error: BaseException) -> None:
         if self._failure is not None:
             return
@@ -727,10 +727,9 @@ class PiRpcProcess:
                 future.set_exception(error)
         self._pending.clear()
         self._events.put_nowait(error)
-        self._turn_settled.set()
 
     def kill_now(self) -> None:
-        """SIGKILL Pi and its process group immediately (signal-handler safe)."""
+        """SIGKILL Pi and its process tree immediately (signal-handler safe)."""
         if self._process is not None:
             _kill_process_tree(self._process)
             # SIGKILL can't be ignored: the group is done, and its ID must not
@@ -739,6 +738,12 @@ class PiRpcProcess:
 
     async def _terminate_process(self) -> None:
         """SIGTERM Pi's process group, wait the grace period, then SIGKILL it.
+
+        On SIGTERM Pi closes its MCP servers and kills each command's own
+        process group, but not a process that a command moved into another
+        group. Nothing leads to that one once the command is gone, so Pi's
+        descendants are listed first and what is left of them is killed. (Not
+        found: one started or moved in the milliseconds between the two.)
 
         For a group we spawned, the group is signalled even when Pi already
         exited, since its tool children may not have; only the waits are
@@ -752,6 +757,9 @@ class PiRpcProcess:
             return
 
         leader_running = process.returncode is None
+        outside: set[str] = set()
+        if leader_running and owned:
+            outside = _identities(p for p in _descendants(process.pid) if p[1] != process.pid)
         _kill_process_tree(process, signal.SIGTERM)
         if leader_running:
             try:
@@ -760,6 +768,8 @@ class PiRpcProcess:
                     return
             except asyncio.TimeoutError:
                 pass
+            finally:  # also when this close is cancelled
+                _kill_survivors(outside)
         _kill_process_tree(process)
         # SIGKILL can't be ignored: the group is done, and its ID may be
         # reused once its members are reaped.
@@ -779,12 +789,22 @@ class PiRpcProcess:
         )
 
 
-class PiAdapter(BaseA2AAdapter):
-    """Expose one persistent Pi RPC process and session as an A2A agent.
+class PiAdapter(RpcPoolAdapter):
+    """Expose Pi as an A2A agent, with one RPC process and session per conversation.
 
-    The first request starts Pi lazily. Every later request reuses the same
-    process and durable session. Turns are globally serialized because Pi's
-    asynchronous agent events are session-scoped rather than prompt-correlated.
+    The first request of a context starts Pi lazily. Later ones reuse the process
+    and its durable session, also after a server restart; a request without a
+    context gets a new session. ``RpcPoolAdapter`` limits how many turns run at once
+    and closes idle processes. Within a conversation turns are serialized, because
+    Pi's asynchronous agent events are session-scoped rather than prompt-correlated.
+
+    A cancel or a turn timeout stops the conversation's process; the next request
+    starts Pi again on the same session. Its message then starts with a fixed note
+    that the previous request was stopped (also after a crash), unless it is a slash
+    command: Pi would answer that request again.
+
+    ``session_id`` fixes one session, for one conversation: other contexts are
+    refused. ``enforce_single_context=False`` lets all contexts share one session.
     """
 
     def __init__(
@@ -793,7 +813,7 @@ class PiAdapter(BaseA2AAdapter):
         *,
         pi_command: Sequence[str] | None = None,
         cli_args: Sequence[str] | None = None,
-        session_id: str = "a2a-pi-agent",
+        session_id: str | None = None,
         session_dir: str | None = None,
         timeout: float = 600,
         startup_timeout: float = 30,
@@ -818,10 +838,13 @@ class PiAdapter(BaseA2AAdapter):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
         if "--" in (cli_args or []):
             raise ValueError("cli_args must not contain '--'")
+        super().__init__()
         self._image_policy = ImageInputPolicy(image_input, image_mime_types)
         if image_input:
             _validate_pi_image_args(cli_args or ())
-        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", session_id):
+        if session_id is not None and not re.fullmatch(
+            r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", session_id
+        ):
             raise ValueError(
                 "session_id must contain only alphanumeric characters, '-', '_', "
                 "and '.', and must start and end with an alphanumeric character"
@@ -849,30 +872,75 @@ class PiAdapter(BaseA2AAdapter):
         self._documentation_url = documentation_url
         self._icon_url = icon_url
 
-        self._rpc: PiRpcProcess | None = None
         self._rpc_factory = _rpc_factory
+
+    def get_metadata(self) -> AdapterMetadata:
+        return AdapterMetadata(
+            name=self._name or "Pi",
+            description=self._description or "Pi coding agent",
+            streaming=True,
+            input_modes=["text", *self._image_policy.mime_types],
+            skills=self._skills,
+            provider=self._provider,
+            documentation_url=self._documentation_url,
+            icon_url=self._icon_url,
+        )
+
+    def _conversation_name(self, context_id: str | None) -> str:
+        if self.session_id is not None:
+            return self.session_id
+        return digest_name(context_id) if self.enforce_single_context else "a2a-pi-agent"
+
+    def _new_conversation(self, name: str) -> _PiConversation:
+        return _PiConversation(self, name)
+
+    def _create_rpc(self, name: str) -> PiRpcProcess:
+        if self._rpc_factory is not None:
+            return self._rpc_factory()
+        return PiRpcProcess(
+            command=self.pi_command,
+            cli_args=self.cli_args,
+            working_dir=self.working_dir,
+            session_id=name,
+            session_dir=self.session_dir,
+            env_vars=self.env_vars,
+            provider=self.model_provider,
+            model=self.model,
+            timeout=self.timeout,
+            startup_timeout=self.startup_timeout,
+            cancel_grace_timeout=self.cancel_grace_timeout,
+            image_mode=self._image_policy.enabled,
+        )
+
+
+class _PiConversation:
+    """One A2A conversation: its Pi process, its turns and its stopped-request note.
+
+    Turns are serialized: a process runs one at a time. ``PiAdapter`` says which
+    session this is, when a turn may run and when an idle process is closed.
+    """
+
+    def __init__(self, adapter: PiAdapter, name: str) -> None:
+        self._adapter = adapter
+        self._name = name
+        self.turns = 0  # messages that run or wait here; counted by the adapter
+        self._rpc: PiRpcProcess | None = None
         self._startup_lock = asyncio.Lock()
-        self._turn_gate = RpcTurnGate()
+        self._turn_gate = RpcTurnGate(lambda: adapter._place(self))
         self._active_task_id: str | None = None
-        self._cancelled_tasks: set[str] = set()
         self._checking_task_id: str | None = None
         self._checking_request: asyncio.Task | None = None
         self._bound_context_id: str | None = None
-        self._closed = False
-
-    async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
-        chunks = [chunk async for chunk in self.stream(user_input, context_id=context_id, **kwargs)]
-        return "".join(chunks)
+        self._note_stopped = False  # the next message must name the stopped request
 
     async def stream(
-        self, user_input: str, context_id: str | None = None, **kwargs: Any
+        self, user_input: str, context_id: str | None, context: Any
     ) -> AsyncIterator[str]:
-        context = kwargs.get("context")
         task_id = context.task_id if context else (context_id or "_direct")
 
         self._raise_if_cancelled(task_id)
         async with self._turn_gate.enter(
-            task_id, context, self._image_policy, user_input, self.timeout
+            task_id, context, self._adapter._image_policy, user_input, self._adapter.timeout
         ) as (user_input, image_blocks, deadline):
             self._raise_if_cancelled(task_id)
             self._bind_context(context_id)
@@ -894,10 +962,10 @@ class PiAdapter(BaseA2AAdapter):
                 try:
                     rpc = await request
                 except asyncio.CancelledError:
-                    if task_id in self._cancelled_tasks:
-                        self._cancelled_tasks.discard(task_id)
+                    if task_id in self._adapter._cancelled_tasks:
+                        self._adapter._cancelled_tasks.discard(task_id)
                         raise CancelledByAdapterError(f"Task {task_id} was cancelled") from None
-                    if self._closed:
+                    if self._adapter._closed:
                         raise RuntimeError("PiAdapter is closed") from None
                     raise
                 finally:
@@ -906,16 +974,20 @@ class PiAdapter(BaseA2AAdapter):
             else:
                 rpc = await self._ensure_started()
             self._raise_if_cancelled(task_id)
-            if self._closed:
+            if self._adapter._closed:
                 raise RuntimeError("PiAdapter is closed")
             self._active_task_id = task_id
-            lost = False
+            lost = finished = False
             produced = False
 
             def can_send() -> None:
-                if task_id in self._cancelled_tasks:
+                if task_id in self._adapter._cancelled_tasks:
                     raise CancelledByAdapterError(f"Task {task_id} was cancelled")
 
+            # A slash command must stay first in its message: the note waits.
+            noted = self._note_stopped and not starts_with_slash_command(user_input)
+            if noted:
+                user_input = _STOPPED_NOTE + user_input
             inner = (
                 rpc.prompt(
                     user_input,
@@ -931,59 +1003,56 @@ class PiAdapter(BaseA2AAdapter):
                     async for chunk in inner:
                         produced = True
                         yield chunk
+                    finished = True
+                    if noted:
+                        self._note_stopped = False
                 except (PiCommandTimeoutError, PiTurnTimeoutError):
                     if image_blocks:
                         raise AgentTimeoutError(
-                            f"Command timed out after {self.timeout} seconds"
+                            f"Command timed out after {self._adapter.timeout} seconds"
                         ) from None
                     raise
                 except (CancelledByAdapterError, UserFacingError):
                     raise
                 except PiTurnAbortedError as error:
-                    if task_id in self._cancelled_tasks:
+                    if task_id in self._adapter._cancelled_tasks:
                         raise CancelledByAdapterError(f"Task {task_id} was cancelled") from error
                     raise
                 except PiProcessLostError as error:
                     lost = True
-                    if task_id in self._cancelled_tasks:
+                    if task_id in self._adapter._cancelled_tasks:
                         raise CancelledByAdapterError(f"Task {task_id} was cancelled") from error
                     if image_blocks:
                         raise RuntimeError("Pi image request failed") from None
                     raise
-                except PiRpcError:
+                except PiRpcError as error:
+                    # E.g. cancelled before Pi accepted the prompt.
+                    if task_id in self._adapter._cancelled_tasks:
+                        raise CancelledByAdapterError(f"Task {task_id} was cancelled") from error
                     if image_blocks:
                         raise RuntimeError("Pi image request failed") from None
                     raise
                 finally:
-                    # Keep the lock until the inner turn has ended and its abort
+                    # Keep the lock until the inner turn has ended and its close
                     # (when one was needed) is done.
                     await inner.aclose()
             finally:
                 self._active_task_id = None
-                self._cancelled_tasks.discard(task_id)
+                self._adapter._cancelled_tasks.discard(task_id)
                 if lost or not rpc.is_running:
-                    # Kills what Pi left in its process group. _rpc is cleared
-                    # only afterwards so kill_children_now() can still reach it.
-                    try:
-                        # Shielded: cancelling this request must not abandon
-                        # the close between SIGTERM and SIGKILL.
-                        await asyncio.shield(rpc.close())
-                    finally:
-                        if self._rpc is rpc:
-                            self._rpc = None
+                    if not finished:
+                        self._note_stopped = True
+                    # Kills what Pi left in its process group.
+                    await self._close_rpc(rpc)
             if not produced:
                 # A turn can settle with no text and no error event; an empty
                 # answer must not be reported as success.
                 raise PiRpcError("Pi returned no output")
 
-    async def cancel(self, context_id: str | None = None, **kwargs: Any) -> None:
-        context = kwargs.get("context")
-        if context is None:
-            return
-        task_id = context.task_id
+    async def cancel(self, task_id: str) -> None:
         if self._turn_gate.cancel(task_id):
             return
-        self._cancelled_tasks.add(task_id)
+        self._adapter._cancelled_tasks.add(task_id)
         if task_id == self._checking_task_id and self._checking_request is not None:
             await _cancel_and_wait(self._checking_request)
             return
@@ -991,96 +1060,73 @@ class PiAdapter(BaseA2AAdapter):
         if task_id == self._active_task_id and self._rpc is not None:
             await self._rpc.abort()
 
-    def _release_task(self, task_id: str) -> None:
-        self._cancelled_tasks.discard(task_id)
-
-    def kill_children_now(self) -> None:
-        """SIGKILL the Pi RPC process group, synchronously (no SIGTERM grace)."""
-        rpc = self._rpc
-        if rpc is not None:
-            rpc.kill_now()
+    def kill_now(self) -> None:
+        """SIGKILL the Pi RPC process tree, synchronously (no SIGTERM grace)."""
+        if self._rpc is not None:
+            self._rpc.kill_now()
 
     async def close(self) -> None:
-        self._closed = True
         if self._checking_request is not None:
             await _cancel_and_wait(self._checking_request)
         await self._turn_gate.close()
         async with self._startup_lock:
-            rpc = self._rpc
-            self._rpc = None
-        if rpc is not None:
-            await rpc.close()
-
-    def get_metadata(self) -> AdapterMetadata:
-        return AdapterMetadata(
-            name=self._name or "Pi",
-            description=self._description or "Pi coding agent",
-            streaming=True,
-            input_modes=["text", *self._image_policy.mime_types],
-            skills=self._skills,
-            provider=self._provider,
-            documentation_url=self._documentation_url,
-            icon_url=self._icon_url,
-        )
+            if self._rpc is not None:
+                await self._close_rpc(self._rpc)
 
     async def _ensure_started(self) -> PiRpcProcess:
-        if self._closed:
-            raise RuntimeError("PiAdapter is closed")
-        if self._rpc is not None and self._rpc.is_running:
-            return self._rpc
-
         async with self._startup_lock:
-            if self._closed:
+            if self._adapter._closed:
                 raise RuntimeError("PiAdapter is closed")
-            if self._rpc is not None and self._rpc.is_running:
-                return self._rpc
+            if self._rpc is not None:
+                if self._rpc.is_running:
+                    return self._rpc
+                await self._close_rpc(self._rpc)
+                if self._adapter._closed:  # close() came meanwhile
+                    raise RuntimeError("PiAdapter is closed")
 
-            stale_rpc = self._rpc
-            self._rpc = None
-            if stale_rpc is not None:
-                await stale_rpc.close()
-
-            rpc = self._create_rpc()
+            rpc = self._rpc = self._adapter._create_rpc(self._name)
             try:
                 await rpc.start()
-            except BaseException:
-                await rpc.close()
+            except BaseException:  # a cancel during startup must not orphan Pi
+                await self._close_rpc(rpc)
                 raise
-            if self._closed:
-                await rpc.close()
+            if self._adapter._closed:  # close() came as the start finished
+                await self._close_rpc(rpc)
                 raise RuntimeError("PiAdapter is closed")
-            self._rpc = rpc
             return rpc
 
-    def _create_rpc(self) -> PiRpcProcess:
-        if self._rpc_factory is not None:
-            return self._rpc_factory()
-        return PiRpcProcess(
-            command=self.pi_command,
-            cli_args=self.cli_args,
-            working_dir=self.working_dir,
-            session_id=self.session_id,
-            session_dir=self.session_dir,
-            env_vars=self.env_vars,
-            provider=self.model_provider,
-            model=self.model,
-            timeout=self.timeout,
-            startup_timeout=self.startup_timeout,
-            cancel_grace_timeout=self.cancel_grace_timeout,
-            image_mode=self._image_policy.enabled,
-        )
+    async def _close_rpc(self, rpc: PiRpcProcess) -> None:
+        """Close *rpc* and forget it. A cancelled caller leaves ``_rpc`` set.
+
+        ``_rpc`` is set from before the start until the close has returned, so the
+        next start joins a close that is still under way (two processes would write
+        one session) and kill_now() reaches it.
+        """
+        try:
+            # Shielded: cancelling this request must not abandon the close.
+            await asyncio.shield(rpc.close())
+        except Exception:
+            self._forget_rpc(rpc)
+            raise
+        self._forget_rpc(rpc)
+
+    def _forget_rpc(self, rpc: PiRpcProcess) -> None:
+        if self._rpc is rpc:
+            self._rpc = None
 
     async def _ensure_started_within(self, deadline: float | None) -> PiRpcProcess:
         if deadline is None:
             return await self._ensure_started()
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
-            raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
+            raise AgentTimeoutError(f"Command timed out after {self._adapter.timeout} seconds")
         try:
             async with asyncio.timeout(remaining):
                 return await self._ensure_started()
         except TimeoutError:
-            raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds") from None
+            raise AgentTimeoutError(
+                f"Command timed out after {self._adapter.timeout} seconds"
+            ) from None
 
     async def _image_state(self, rpc: PiRpcProcess, deadline: float | None) -> dict[str, Any]:
         if deadline is None:
@@ -1088,32 +1134,35 @@ class PiAdapter(BaseA2AAdapter):
         else:
             timeout = deadline - asyncio.get_running_loop().time()
             if timeout <= 0:
-                raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
+                raise AgentTimeoutError(f"Command timed out after {self._adapter.timeout} seconds")
         try:
             return await rpc.request({"type": "get_state"}, timeout=timeout, deadline=deadline)
         except PiCommandTimeoutError:
-            await asyncio.shield(rpc.close())
-            if self._rpc is rpc:
-                self._rpc = None
-            raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds") from None
+            await self._close_rpc(rpc)
+            raise AgentTimeoutError(
+                f"Command timed out after {self._adapter.timeout} seconds"
+            ) from None
         except (PiRpcError, OSError):
-            if self._closed:
+            if self._adapter._closed:
                 raise RuntimeError("PiAdapter is closed") from None
             raise UserFacingError("Pi could not verify image input support.") from None
 
     def _bind_context(self, context_id: str | None) -> None:
-        if not self.enforce_single_context or context_id is None:
+        if not self._adapter.enforce_single_context or context_id is None:
             return
         if self._bound_context_id is None:
             self._bound_context_id = context_id
             return
         if self._bound_context_id != context_id:
-            raise RuntimeError(
-                "This PiAdapter exposes one session and is already bound to "
-                f"A2A context {self._bound_context_id!r}; received {context_id!r}"
+            # The client must not learn the other context's id.
+            logger.warning(
+                "PiAdapter is bound to A2A context %r; refused %r",
+                self._bound_context_id,
+                context_id,
             )
+            raise UserFacingError(_ONE_CONVERSATION)
 
     def _raise_if_cancelled(self, task_id: str) -> None:
-        if task_id in self._cancelled_tasks:
-            self._cancelled_tasks.discard(task_id)
+        if task_id in self._adapter._cancelled_tasks:
+            self._adapter._cancelled_tasks.discard(task_id)
             raise CancelledByAdapterError(f"Task {task_id} was cancelled before execution started")

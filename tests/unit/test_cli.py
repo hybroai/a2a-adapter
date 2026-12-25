@@ -55,9 +55,17 @@ def test_pi_cli_uses_current_contract_and_forwards_native_args(tmp_path, monkeyp
     assert adapter.working_dir == str(tmp_path.resolve())
     assert adapter.pi_command == ["npx", "tsx", "/opt/pi/src/cli.ts"]
     assert adapter.cli_args == ["--model", "anthropic/example", "--thinking", "high"]
+    assert adapter.session_id is None  # one session per conversation
     serve.assert_called_once_with(
         adapter, host="127.0.0.1", port=9012, log_level="warning", display=ANY, auth_token=None
     )
+
+
+def test_pi_cli_session_id_fixes_the_session(tmp_path):
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["pi", "--cwd", str(tmp_path), "--session-id", "mine"])
+
+    assert serve.call_args.args[0].session_id == "mine"
 
 
 def test_codex_cli_forwards_native_args_before_adapter_protocol_args(tmp_path):

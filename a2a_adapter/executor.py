@@ -19,7 +19,7 @@ import asyncio
 import contextlib
 import logging
 import uuid
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
@@ -27,16 +27,16 @@ from typing import Protocol
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
-from a2a.types import Part, Task, TaskState, TaskStatus
+from a2a.types import Message, Part, Task, TaskState, TaskStatus
 
 from ._image_input import NO_ATTACHMENTS, has_attachments
-from .base_adapter import BaseA2AAdapter, InputRequired
+from .base_adapter import AgentMessages, BaseA2AAdapter, InputRequired
 from .exceptions import CancelledByAdapterError, UserFacingError
 
 logger = logging.getLogger(__name__)
 
-# How long a cancel whose adapter.cancel() raised waits for the interrupted
-# run to unwind before it gives up and reports the task failed. Also bounds
+# How long a cancel whose adapter.cancel() raised waits for the run it
+# interrupted to unwind before it gives up and reports the task failed. Also bounds
 # the wait for a terminal-state enqueue that a cancellation interrupted.
 # Longer than base_adapter._POST_KILL_WAIT, so a killed CLI can be reaped.
 _CANCEL_SETTLE_TIMEOUT = 10.0
@@ -127,11 +127,30 @@ def _log_dropped(task_id: str, dropped: Counter[str]) -> None:
         )
 
 
+def _first_history(message: Message | None) -> list[Message]:
+    """The user's message as a new task keeps it: files without content or link.
+
+    A link can hold a signature, and a ``data:`` URL the file itself. The empty
+    part keeps the file's name and type.
+    """
+    if not isinstance(message, Message):
+        return []
+    kept = Message()
+    kept.CopyFrom(message)
+    for part in kept.parts:
+        if part.HasField("raw"):
+            part.raw = b""
+        elif part.HasField("url"):
+            part.url = ""
+    return [kept]
+
+
 @dataclass
 class _Run:
     """State of one execute() call, shared with a concurrent cancel()."""
 
     finished: asyncio.Event  # set when _execute() has unwound
+    task: asyncio.Task | None = None  # the asyncio task that runs execute()
     terminal: bool = False  # a terminal state was (or is being) enqueued
 
 
@@ -142,9 +161,7 @@ class TaskObserver(Protocol):
     executor sends over A2A.
     """
 
-    def task_submitted(
-        self, task_id: str, context_id: str, prompt: str, message_id: str | None = None
-    ) -> None: ...
+    def task_submitted(self, task_id: str, context_id: str, prompt: str) -> None: ...
 
     def task_working(self, task_id: str, context_id: str) -> None: ...
 
@@ -185,14 +202,38 @@ class AdapterAgentExecutor(AgentExecutor):
         self._adapter = adapter
         self._observer = observer
         self._expose_error_details = expose_error_details
-        # tasks/cancel calls in progress, by task id. The SDK cancels the
-        # running execute() before it calls cancel(), and closes the event
+        # tasks/cancel calls in progress, by task id. The run can end while
+        # adapter.cancel() is still at work, and the SDK closes the event
         # queue once execute() returns, so execute() waits for these: the
         # terminal state that cancel() sends would otherwise be dropped.
         self._cancelling: dict[str, asyncio.Future[None]] = {}
         # The execute() call in flight, by task id. The SDK runs at most one
         # execute() per task at a time.
         self._runs: dict[str, _Run] = {}
+        self._recent_task_ids: deque[str] = deque(maxlen=1000)
+        # Messages let through to an existing task whose execute() has not begun.
+        self._claims: dict[str, object] = {}
+
+    @property
+    def rejects_attachments(self) -> bool:
+        """Whether the adapter cannot read raw and url parts."""
+        return self._adapter._rejects_attachments
+
+    def has_run(self, task_id: str) -> bool:
+        """Whether this process runs the task, or did in one of its 1000 newest runs."""
+        return task_id in self._runs or task_id in self._recent_task_ids
+
+    def claim(self, task_id: str) -> object | None:
+        """Reserve the task's next run; None if it is reserved or still running."""
+        if task_id in self._claims or task_id in self._runs:
+            return None
+        self._claims[task_id] = claim = object()
+        return claim
+
+    def unclaim(self, task_id: str, claim: object) -> None:
+        """Give a reservation back, unless its run has begun and ended it."""
+        if self._claims.get(task_id) is claim:
+            del self._claims[task_id]
 
     def _notify(self, event: str, *args) -> None:
         if self._observer is None:
@@ -212,8 +253,10 @@ class AdapterAgentExecutor(AgentExecutor):
             context: Request context with user input, task_id, context_id.
             event_queue: Queue for publishing A2A lifecycle events.
         """
-        run = _Run(asyncio.Event())
+        run = _Run(asyncio.Event(), asyncio.current_task())
         self._runs[context.task_id] = run
+        self._recent_task_ids.append(context.task_id)
+        self._claims.pop(context.task_id, None)
         try:
             await self._execute(context, event_queue, run)
         finally:
@@ -309,19 +352,16 @@ class AdapterAgentExecutor(AgentExecutor):
                         id=context.task_id,
                         context_id=context.context_id,
                         status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+                        # The SDK adds every later message, but not this one.
+                        history=_first_history(context.message),
                     )
                 )
-            self._notify(
-                "task_submitted",
-                context.task_id,
-                context.context_id,
-                user_input,
-                getattr(context.message, "message_id", None) or None,
-            )
+            self._notify("task_submitted", context.task_id, context.context_id, user_input)
             await updater.start_work()
             self._notify("task_working", context.task_id, context.context_id)
 
-            if self._adapter._rejects_attachments and has_attachments(context):
+            # The server refuses these before; this is for other request handlers.
+            if self.rejects_attachments and has_attachments(context):
                 raise UserFacingError(NO_ATTACHMENTS)
 
             if self._adapter.supports_streaming():
@@ -371,10 +411,8 @@ class AdapterAgentExecutor(AgentExecutor):
     def _is_empty_chunk(chunk: str | Part) -> bool:
         """Check if a chunk carries no meaningful content.
 
-        Empty text chunks (``text=""``) carry no meaningful content and should
-        be filtered out before reaching the wire. Also catches Parts where no
-        ``oneof content`` variant was set at all (e.g. ``Part()``), which
-        serialize to ``{}`` on the wire.
+        That is empty text, and a Part where no ``oneof content`` variant was
+        set at all (e.g. ``Part()``), which serializes to ``{}`` on the wire.
         """
         if isinstance(chunk, str):
             return chunk == ""
@@ -400,6 +438,12 @@ class AdapterAgentExecutor(AgentExecutor):
         else:
             raise TypeError(f"Unexpected type {type(chunk).__name__}. Expected str or Part.")
 
+    @staticmethod
+    async def _send_progress(updater: TaskUpdater, text: str) -> None:
+        """Send a message that was not the agent's last; the SDK keeps it in the history."""
+        if text.strip():
+            await updater.start_work(message=updater.new_agent_message([Part(text=text)]))
+
     async def _execute_invoke(
         self,
         updater: TaskUpdater,
@@ -409,6 +453,8 @@ class AdapterAgentExecutor(AgentExecutor):
     ) -> None:
         """Non-streaming execution: invoke() -> single artifact -> complete.
 
+        Of several ``AgentMessages`` only the last is the artifact; the others
+        are sent before it as working status messages.
         Handles both text-only (str) and multimodal (list[Part]) responses.
         A result that arrives while the task is being canceled is dropped.
         """
@@ -418,6 +464,13 @@ class AdapterAgentExecutor(AgentExecutor):
         if isinstance(result, InputRequired):
             await self._send_input_required(updater, result, context, run)
             return
+
+        if isinstance(result, AgentMessages):
+            *progress, result = [m for m in result.messages if m.strip()] or [str(result)]
+            for message in progress:
+                await self._send_progress(updater, message)
+                if self._drop_late_result(context, run):
+                    return
 
         # Type detection: str (backward compatible) or list[Part] (multimodal)
         if isinstance(result, str):
@@ -432,7 +485,7 @@ class AdapterAgentExecutor(AgentExecutor):
                 f"Expected str, list[Part] or InputRequired."
             )
 
-        # Match the streaming path: Parts with no content serialize to {}.
+        # Match the streaming path, which skips empty parts.
         parts = [p for p in parts if not self._is_empty_chunk(p)]
         dropped: Counter[str] = Counter()
         parts = _drop_unaccepted(parts, _accepted_output_modes(context), dropped)
@@ -444,7 +497,6 @@ class AdapterAgentExecutor(AgentExecutor):
         if self._drop_late_result(context, run):
             return
 
-        # Part(text="") would also serialize to {} in the completion message.
         message = updater.new_agent_message([Part(text=response_text or "[Empty response]")])
         await self._send_terminal(
             run,
@@ -479,15 +531,18 @@ class AdapterAgentExecutor(AgentExecutor):
     ) -> None:
         """Streaming execution: stream() -> incremental artifacts -> complete.
 
-        Handles both text chunks (str) and multimodal chunks (Part).
-        Empty text chunks are silently dropped to avoid producing malformed
-        wire-format Parts (protobuf omits default-value fields).
+        Handles both text chunks (str) and multimodal chunks (Part). Each is
+        sent when it arrives; empty text chunks are silently dropped.
 
-        If the stream raises mid-flight, the open artifact is closed with
-        ``last_chunk=True`` before the exception propagates so downstream
-        consumers never see an unclosed artifact. While the task is being
-        canceled nothing more is sent, so the artifact is left open
-        (``last_chunk=False``): no event may follow the canceled state.
+        When the agent begins its next message (``AgentMessages``), the text so
+        far was progress: it is sent as a working status message, and the new
+        text replaces it in the same artifact (``append=False``). So the
+        artifact ends up with the agent's last message only.
+
+        One more piece with empty text and ``last_chunk=True`` closes the
+        artifact when the stream ends, also when it raises. While the task is
+        being canceled nothing more is sent, so the artifact is left open:
+        no event may follow the canceled state.
 
         An ``InputRequired`` item ends the stream: nothing after it is read,
         the artifact is closed and the task ends in input-required.
@@ -498,10 +553,17 @@ class AdapterAgentExecutor(AgentExecutor):
         """
         chunks: list[str | Part] = []
         paused: InputRequired | None = None
-        prev_chunk: str | Part | None = None
         artifact_id = uuid.uuid4().hex
         modes = _accepted_output_modes(context)
         dropped: Counter[str] = Counter()
+
+        async def send(chunk: str | Part, last: bool = False) -> None:
+            await updater.add_artifact(
+                self._to_parts(chunk),
+                artifact_id=artifact_id,
+                append=bool(chunks),
+                last_chunk=last,
+            )
 
         stream = self._adapter.stream(user_input, context.context_id, context=context)
         # Close the generator before returning, also when cancelled, so its
@@ -526,49 +588,33 @@ class AdapterAgentExecutor(AgentExecutor):
                         dropped[_part_type(chunk) or "untyped"] += 1
                         continue
 
-                    if prev_chunk is not None:
-                        chunks.append(prev_chunk)
-
-                        await updater.add_artifact(
-                            self._to_parts(prev_chunk),
-                            artifact_id=artifact_id,
-                            append=len(chunks) > 1,
-                            last_chunk=False,
-                        )
-                    prev_chunk = chunk
+                    if isinstance(chunk, AgentMessages):
+                        chunk = chunk.messages[-1]
+                        if not chunk.strip():
+                            continue  # must not replace a real result
+                        if chunks:
+                            await self._send_progress(updater, self._concatenate_chunks(chunks))
+                            chunks.clear()  # the next piece replaces the artifact's text
+                            if self._cancel_owns(context.task_id, run):
+                                break
+                    await send(chunk)
+                    chunks.append(chunk)
         except CancelledByAdapterError:
-            # cancel() already emitted the canceled state; sending the
-            # held-back chunk now would follow the task's terminal state.
+            # cancel() already emitted the canceled state: send nothing more.
             raise
         except Exception:
-            # Close the artifact with the held-back chunk, which has not
-            # been sent yet; re-sending chunks[-1] would duplicate content.
-            if prev_chunk is not None and not self._cancel_owns(context.task_id, run):
-                chunks.append(prev_chunk)
-                await updater.add_artifact(
-                    self._to_parts(prev_chunk),
-                    artifact_id=artifact_id,
-                    append=len(chunks) > 1,
-                    last_chunk=True,
-                )
+            if chunks and not self._cancel_owns(context.task_id, run):
+                await send("", last=True)
             raise
         finally:
             _log_dropped(context.task_id, dropped)
 
         if self._drop_late_result(context, run):
             return
-        if paused is None and prev_chunk is None and dropped:
-            # Nothing reached add_artifact: only prev_chunk is ever sent.
+        if paused is None and not chunks and dropped:
             raise UserFacingError(_NO_ACCEPTED_PARTS)
-        if prev_chunk is not None:
-            chunks.append(prev_chunk)
-
-            await updater.add_artifact(
-                self._to_parts(prev_chunk),
-                artifact_id=artifact_id,
-                append=len(chunks) > 1,
-                last_chunk=True,
-            )
+        if chunks:
+            await send("", last=True)
 
         if self._drop_late_result(context, run):
             return
@@ -643,8 +689,9 @@ class AdapterAgentExecutor(AgentExecutor):
 
         Called by DefaultRequestHandler when a tasks/cancel request arrives.
         Delegates to the adapter's cancel() method, then emits canceled state.
-        If adapter.cancel() raises, this waits (up to
-        ``_CANCEL_SETTLE_TIMEOUT``) for the interrupted run to unwind. If it
+        The run is still going then: the SDK interrupts it when this returns.
+        If adapter.cancel() raises, this interrupts the run itself and waits
+        (up to ``_CANCEL_SETTLE_TIMEOUT``) for it to unwind. If it
         stopped (invoke() returned or raised, or the stream() generator was
         closed), the task is canceled and the error is only logged.
         Otherwise the work may still be running, so the task is not
@@ -653,8 +700,8 @@ class AdapterAgentExecutor(AgentExecutor):
         returns that failed task instead of a JSON-RPC error. The decision
         and its enqueue finish even if this call is cancelled.
 
-        The interrupted execute() waits until this returns, so the event
-        queue is still open for the terminal state even when
+        An execute() that ends meanwhile waits until this returns, so the
+        event queue is still open for the terminal state even when
         adapter.cancel() awaits. While a cancel is in progress, execute()
         sends no terminal state and no late artifact of its own. If the
         in-flight execute() had already sent one, this sends nothing; a
@@ -708,9 +755,10 @@ class AdapterAgentExecutor(AgentExecutor):
     async def _cancel_idle(self, context: RequestContext, event_queue: EventQueue) -> None:
         """Cancel a task that waits for the client, with no execute() in flight.
 
-        The SDK cancels the task's idle producer just before calling
-        cancel(), and the producer closes ``event_queue`` as soon as it next
-        runs, so the canceled state is enqueued before anything here awaits
+        The canceled state makes the task's idle producer in the SDK close its
+        queues, and the SDK interrupts that producer when this returns. One
+        interrupted in the middle of closing never ends, and its task stays in
+        memory. So the state is enqueued before anything here awaits
         (TaskUpdater only suspends to put the event). adapter.cancel() then
         runs for cleanup; with nothing of ours running, the task is canceled
         whatever it does, so its errors are only logged.
@@ -840,13 +888,16 @@ class AdapterAgentExecutor(AgentExecutor):
 
     @staticmethod
     async def _run_stopped(run: _Run | None) -> bool:
-        """Wait, bounded, for the interrupted run to unwind; True if it did.
+        """Interrupt the run and wait, bounded, for it to unwind; True if it did.
+
+        The SDK interrupts it only when cancel() returns.
 
         No run means no execute() is in flight, so nothing of ours runs.
         """
         if run is None:
             return True
         if not run.finished.is_set():
+            run.task.cancel()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(run.finished.wait(), _CANCEL_SETTLE_TIMEOUT)
         return run.finished.is_set()

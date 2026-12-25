@@ -88,6 +88,13 @@ def command_line(pid: int) -> str | None:
     return result.stdout.strip() or None
 
 
+async def exited(proc: subprocess.Popen, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    return proc.poll() is not None
+
+
 class Workspace:
     """Temp dirs shared by one run: agent cwd, state home, fake-agent state."""
 
@@ -252,9 +259,7 @@ class Server:
             return True
         proc.send_signal(signal.SIGINT)
         try:
-            deadline = time.monotonic() + STOP_TIMEOUT
-            while proc.poll() is None and time.monotonic() < deadline:
-                await asyncio.sleep(0.05)
+            await exited(proc, STOP_TIMEOUT)
         finally:  # also when a second interrupt cancels the wait
             stopped = proc.poll() is not None
             if not stopped:
@@ -328,6 +333,20 @@ def artifact_text(task: dict) -> str:
     return "".join(p.get("text", "") for a in task.get("artifacts", []) for p in a["parts"])
 
 
+def streamed_text(events: list) -> str:
+    """The artifact's text after a stream; the second item of each event is its content.
+
+    A piece without ``append`` replaces what came before it.
+    """
+    text = ""
+    for _, event in events:
+        update = event.get("artifactUpdate", event)
+        if "artifact" in update:
+            piece = artifact_text({"artifacts": [update["artifact"]]})
+            text = text + piece if update.get("append") else piece
+    return text
+
+
 async def call(client: httpx.AsyncClient, method: str, params: dict, **headers) -> dict:
     resp = await client.post("/", json=rpc(method, params), headers={**V1, **headers})
     expect(resp.status_code == 200, f"{method} returned HTTP {resp.status_code}: {resp.text}")
@@ -342,7 +361,10 @@ async def send(client: httpx.AsyncClient, text: Prompt, **ids) -> dict:
 
 async def stream(client: httpx.AsyncClient, text: Prompt, events: list, **ids) -> None:
     """SendStreamingMessage; appends (arrival time, result) to ``events``."""
-    body = rpc("SendStreamingMessage", message(text, **ids))
+    await read_stream(client, rpc("SendStreamingMessage", message(text, **ids)), events)
+
+
+async def read_stream(client: httpx.AsyncClient, body: dict, events: list) -> None:
     async with client.stream("POST", "/", json=body, headers=V1) as resp:
         expect(resp.status_code == 200, f"stream returned HTTP {resp.status_code}")
         async for line in resp.aiter_lines():
@@ -417,7 +439,7 @@ async def cancel_mid_stream(
     events: list = []
     streaming = asyncio.create_task(stream(client, text, events, **ids))
     try:
-        # A one-shot CLI must die on cancel; persistent omp must survive it.
+        # Without a tag the caller checks its own fake's processes.
         pids = await ws.pids(tag) if tag else []
         deadline = time.monotonic() + 5
         while not any("artifactUpdate" in e for _, e in events):

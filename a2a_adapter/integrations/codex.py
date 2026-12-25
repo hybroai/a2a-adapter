@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import tempfile
 import uuid
 from collections.abc import AsyncGenerator, Callable, Sequence
@@ -25,6 +26,7 @@ from .._image_input import (
 )
 from ..base_adapter import (
     AdapterMetadata,
+    AgentMessages,
     BaseA2AAdapter,
     CommandResult,
     ParseResult,
@@ -37,9 +39,8 @@ _SUFFIX = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image
 
 logger = logging.getLogger(__name__)
 
-# What Codex can print when `exec resume <id>` names an unknown thread (found
-# in the Codex 0.162.1 binary; which one, and on which stream, is unconfirmed).
-# Lowercase; matched against stdout and stderr.
+# What Codex can print when `exec resume <id>` names an unknown thread. Codex
+# 0.162.1 prints the second one on stderr; the others are only in its binary.
 _STALE_SESSION_PATTERNS = (
     "no saved session found with id ",
     "no rollout found for thread id ",
@@ -54,9 +55,13 @@ async def _finish_io(operation: Callable[[], _T]) -> _T:
 
 
 def _missing_thread(stdout: str, stderr: str, thread_id: str) -> bool:
-    """Require only explicit missing-thread errors, never a partial transcript."""
-    expected = {prefix + thread_id.lower() for prefix in _STALE_SESSION_PATTERNS}
-    messages = [stderr] if stderr else []
+    """Require only explicit missing-thread errors, never a partial transcript.
+
+    Stderr may hold other lines too: codex logs its MCP clients there.
+    """
+    phrases = "|".join(map(re.escape, _STALE_SESSION_PATTERNS))
+    missing = re.compile(rf"(?:{phrases}){re.escape(thread_id)}(?![\w-])", re.IGNORECASE)
+    messages = []
     for line in stdout.splitlines():
         if not line.strip():
             continue
@@ -73,9 +78,7 @@ def _missing_thread(stdout: str, stderr: str, thread_id: str) -> bool:
         if not isinstance(event, dict) or not isinstance(event.get("message"), str):
             return False
         messages.append(event["message"])
-    return bool(messages) and all(
-        message.strip().lower().removeprefix("error: ") in expected for message in messages
-    )
+    return all(map(missing.search, messages)) and bool(messages or missing.search(stderr))
 
 
 class CodexAdapter(BaseA2AAdapter):
@@ -103,6 +106,9 @@ class CodexAdapter(BaseA2AAdapter):
         adapter = CodexAdapter(working_dir="/path/to/project")
         serve_agent(adapter, port=9011)
     """
+
+    # codex starts each shell command in a process group of its own (0.162.1).
+    _kill_detached_descendants = True
 
     def __init__(
         self,
@@ -205,7 +211,17 @@ class CodexAdapter(BaseA2AAdapter):
             async with aclosing(owned):
                 return await anext(owned)
         async with self._get_context_lock(transient_key):
-            return await self._run_subprocess(context_id, task_id, user_input=user_input)
+            return await self._run_subprocess(
+                context_id,
+                task_id,
+                user_input=user_input,
+                retry_if=self._thread_is_missing(context_id),
+            )
+
+    def _thread_is_missing(self, context_id: str | None) -> Callable[[str, str], bool]:
+        """Whether a run's (stdout, stderr) says that the thread saved now does not exist."""
+        thread_id = self._sessions.get(context_id) if context_id is not None else None
+        return lambda out, err: thread_id is not None and _missing_thread(out, err, thread_id)
 
     def _stage_images(self, context: Any, files: ExitStack) -> list[str]:
         message = extract_image_input(context, self._image_policy)
@@ -243,7 +259,6 @@ class CodexAdapter(BaseA2AAdapter):
                 try:
                     async with self._image_io:
                         paths = await _finish_io(lambda: self._stage_images(context, files))
-                    thread_id = self._sessions.get(context_id) if context_id is not None else None
 
                     def build() -> CommandResult:
                         command = self._build_command(text, context_id)
@@ -255,8 +270,7 @@ class CodexAdapter(BaseA2AAdapter):
                         task_id,
                         user_input=text,
                         build_command=build,
-                        retry_if=lambda out, err: thread_id is not None
-                        and _missing_thread(out, err, thread_id),
+                        retry_if=self._thread_is_missing(context_id),
                         deadline=deadline,
                     )
                 finally:
@@ -330,8 +344,16 @@ class CodexAdapter(BaseA2AAdapter):
         if not text_parts:
             raise RuntimeError("Codex returned no visible output")
 
-        response_text = "\n\n".join(text_parts)
-        return ParseResult(text=response_text, session_id=thread_id)
+        return ParseResult(text=AgentMessages(*text_parts), session_id=thread_id)
+
+    def _session_id_in(self, line: str) -> str | None:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(event, dict) and event.get("type") == "thread.started":
+            return self._extract_thread_id(event)
+        return None
 
     def _extract_error(self, stdout_text: str) -> str | None:
         error_msg: str | None = None
@@ -349,31 +371,6 @@ class CodexAdapter(BaseA2AAdapter):
             elif event.get("type") == "error" and error_msg is None:
                 error_msg = str(event.get("message") or "Codex reported an error")
         return self._unwrap_api_error(error_msg) if error_msg else None
-
-    def _is_stale_session_error(self, stdout_text: str, stderr_text: str) -> bool:
-        # Only Codex's own error events and stderr: the rest of stdout is the
-        # transcript, where agent text or command output may quote a pattern.
-        errors = [*self._error_records(stdout_text), stderr_text]
-        output = "\n".join(errors).lower()
-        return any(pattern in output for pattern in _STALE_SESSION_PATTERNS)
-
-    @staticmethod
-    def _error_records(stdout_text: str) -> list[str]:
-        """Messages of ``error`` and ``turn.failed`` events in ``--json`` output."""
-        records = []
-        for line in stdout_text.splitlines():
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            if event.get("type") == "error":
-                records.append(str(event.get("message", "")))
-            elif event.get("type") == "turn.failed":
-                error = event.get("error")
-                records.append(str(error.get("message", "") if isinstance(error, dict) else error))
-        return records
 
     def _binary_not_found_message(self) -> str:
         return (

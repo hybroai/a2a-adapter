@@ -57,6 +57,7 @@ class _Turn:
         self._started = False
         self._abandoned = False
         self._finished = False
+        self._interrupted = False
 
     def submit(
         self, executor: ThreadPoolExecutor, agent: Any, call: Callable[[], Any]
@@ -101,10 +102,11 @@ class _Turn:
         self.interrupt("Interrupting an abandoned Hermes run failed")
 
     def interrupt(self, failure_message: str) -> None:
-        """Interrupt the run if its thread is running; log a failure."""
-        if self._started and not self._finished:
+        """Interrupt the run once if its thread is running; log a failure."""
+        if self._started and not self._finished and not self._interrupted:
             try:
                 self._agent.interrupt()
+                self._interrupted = True
             except Exception:
                 logger.warning(failure_message, exc_info=True)
 
@@ -166,7 +168,6 @@ class HermesAdapter(BaseA2AAdapter):
 
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="hermes")
         self._session_db = None  # lazy — see _ensure_session_db()
-        self._running_agents: dict[str, object] = {}  # task_id → AIAgent
         self._turns: dict[str, _Turn] = {}  # task_id → turn, while a call waits on it
         # context_id → lock. Weak: an entry lives only while a holder or waiter
         # references the lock.
@@ -372,7 +373,6 @@ class HermesAdapter(BaseA2AAdapter):
             history = db.get_messages_as_conversation(session_id) or []
 
             agent = self._make_agent(session_id)
-            self._running_agents[task_id] = agent
             self._turns[task_id] = turn
 
             future = turn.submit(
@@ -392,7 +392,6 @@ class HermesAdapter(BaseA2AAdapter):
             turn.abandon()
             raise
         finally:
-            self._running_agents.pop(task_id, None)
             self._turns.pop(task_id, None)
 
         return self._check_hermes_result(result, session_id)
@@ -417,7 +416,6 @@ class HermesAdapter(BaseA2AAdapter):
             history = db.get_messages_as_conversation(session_id) or []
 
             agent = self._make_agent(session_id)
-            self._running_agents[task_id] = agent
             self._turns[task_id] = turn
 
             loop = asyncio.get_running_loop()
@@ -494,7 +492,6 @@ class HermesAdapter(BaseA2AAdapter):
             turn.abandon()
             raise
         finally:
-            self._running_agents.pop(task_id, None)
             self._turns.pop(task_id, None)
 
     # ──── Optional: cancel ────
@@ -503,16 +500,16 @@ class HermesAdapter(BaseA2AAdapter):
         """Cancel an in-flight Hermes Agent execution.
 
         Calls AIAgent.interrupt() which is thread-safe — it sets an atomic
-        flag checked between tool-use iterations.
+        flag checked between tool-use iterations. A run still queued for a
+        thread is dropped when its invoke() or stream() is interrupted.
 
         The conversation's lock stays held until the run's thread ends, so
         the next message on it waits, with no time limit: a tool call that
         never returns blocks that conversation until the server restarts.
         """
-        task_id = self._extract_task_id(kwargs)
-        agent = self._running_agents.get(task_id)
-        if agent:
-            agent.interrupt()
+        turn = self._turns.get(self._extract_task_id(kwargs))
+        if turn is not None:
+            turn.interrupt("Interrupting a canceled Hermes run failed")
 
     # ──── Optional: metadata ────
 

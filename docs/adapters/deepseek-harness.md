@@ -7,6 +7,10 @@ Streaming is supported. Example:
 `DeepSeekHarnessHeadlessAdapter` runs the headless CLI. It is stateless,
 does not stream, and has no CLI subcommand.
 
+With the SDK adapter the result is the agent's last message; earlier ones are
+sent as progress. See
+[How the reply is sent](../server.md#how-the-reply-is-sent).
+
 ## Install
 
 DeepSeek Harness needs the extra and `DEEPSEEK_API_KEY` in the

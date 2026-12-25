@@ -150,7 +150,8 @@ def _killpg_only_own_children(monkeypatch):
             while current in parents and current not in seen:
                 seen.add(current)
                 current = parents[current]
-                if current in spawned:
+                # known_descendants: what an orphan started after it was orphaned.
+                if current in spawned or current in known_descendants:
                     found.add(pid)
                     break
         return found

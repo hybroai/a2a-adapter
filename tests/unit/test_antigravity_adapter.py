@@ -246,12 +246,12 @@ class TestBuildCommand:
         # The argument is "--print=" + message; Linux caps one at 128 KiB incl. NUL.
         limit = 128 * 1024 - 1 - len("--print=")
         assert adapter._build_command("x" * limit, "_default").args[-1].startswith("--print=")
-        with pytest.raises(ValueError, match="too large"):
+        with pytest.raises(UserFacingError, match="too long"):
             adapter._build_command("x" * (limit + 1), "_default")
 
     def test_prompt_over_the_argument_limit_is_rejected(self, adapter):
         # agy takes the prompt only as an argument; Linux caps one at 128 KiB.
-        with pytest.raises(ValueError, match="too large"):
+        with pytest.raises(UserFacingError, match="too long"):
             adapter._build_command("x" * (128 * 1024), "_default")
 
 
@@ -437,9 +437,9 @@ class TestInvoke:
     @pytest.mark.asyncio
     async def test_oversized_prompt_fails_before_spawning(self, adapter):
         with patch("a2a_adapter.base_adapter.create_subprocess_exec") as spawn:
-            with pytest.raises(ValueError, match="too large"):
+            with pytest.raises(UserFacingError, match="too long"):
                 await adapter.invoke("x" * (128 * 1024), context_id="c", context=_make_context())
-            with pytest.raises(ValueError, match="too large"):
+            with pytest.raises(UserFacingError, match="too long"):
                 await _collect(adapter, "x" * (128 * 1024))
         spawn.assert_not_called()
 
@@ -1222,9 +1222,11 @@ class TestFileTurn:
         adapter = make_adapter()
         text = "x" * (128 * 1024 - 1 - len("--print="))
         adapter._build_command(text, None)  # the text alone still fits
-        with caplog.at_level("DEBUG"), pytest.raises(RuntimeError) as caught:
+        with (
+            caplog.at_level("DEBUG"),
+            pytest.raises(UserFacingError, match="too long .* list of attached files") as caught,
+        ):
             await _run(adapter, mode, _file_context(Part(text=text), _file()))
-        assert str(caught.value) == "Antigravity file request failed (ValueError)"
         assert agy.argvs == [] and list(workdir.iterdir()) == []
         _expect_private(_shown(caught.value, caplog), workdir)
 

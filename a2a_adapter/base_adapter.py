@@ -25,7 +25,7 @@ import tempfile
 import weakref
 from abc import ABC, abstractmethod
 from asyncio.subprocess import DEVNULL, PIPE, Process, create_subprocess_exec
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, TypeVar
 
@@ -35,15 +35,29 @@ from .exceptions import AgentTimeoutError, CancelledByAdapterError
 
 logger = logging.getLogger(__name__)
 
+# Why Pi with a fixed session_id refuses a second A2A context.
+_ONE_CONVERSATION = (
+    "This agent serves one conversation at a time and is already in use by another one. "
+    "To continue that conversation, send its contextId; for a second one, use another server."
+)
+# Put before the next message to Pi or omp after a cancel, a timeout or a crash:
+# the stopped request is unanswered in the session they reopen, and without
+# this they answer it again. omp takes such a request out where it can (_REMOVED_NOTE).
+_STOPPED_NOTE = (
+    "[Note from the server: the previous request in this conversation was stopped before it "
+    "was finished, and it is withdrawn. Do not carry it out, continue it or repeat it, unless "
+    "the message below asks for that. Answer the message below.]\n\n"
+)
+
 # ──── Process-tree management ────
 #
 # CLI agents (claude, codex, pi, ...) start their own children: shells, MCP
 # servers, tool processes. Signalling only the direct child leaves those
 # running and holding its stdout/stderr pipes. On POSIX each CLI therefore
 # starts in a new session, so it leads its own process group and the whole
-# tree can be signalled at once with ``os.killpg``. A CLI helper that moves
-# itself into yet another session escapes the group; Windows keeps the
-# single-process kill.
+# tree can be signalled at once with ``os.killpg``. A tool command that runs in
+# yet another session escapes the group: adapters whose CLI starts them that
+# way also search for its descendants. Windows keeps the single-process kill.
 
 # Server secrets that must not reach the agent or the tools it runs. Removed
 # from a CLI's environment unless the adapter's own env_vars set them.
@@ -249,6 +263,65 @@ def _descendants(root: int, table: _ProcessTable | None = None) -> list[tuple[in
     return found
 
 
+def _identities(processes: Iterable[tuple[int, int]]) -> set[str]:
+    """``"pid pgid start-time"`` of each ``(pid, pgid)`` that runs in that group now.
+
+    The start time tells a process from a later one with the same PID.
+    Empty when ``ps`` is missing or fails (logged like :func:`_process_table`).
+    """
+    groups = {str(pid): str(pgid) for pid, pgid in processes}
+    if not groups:
+        return set()
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "pid=,pgid=,lstart=", "-p", ",".join(groups)],
+            capture_output=True,
+            text=True,
+            timeout=_PS_TIMEOUT,
+            check=False,
+            start_new_session=True,  # as in _process_table
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        _log_ps_failure(error)
+        return set()
+    # Not the exit status: it is 1 when none of the processes exists any more.
+    if result.stderr.strip():
+        _log_ps_failure(result.stderr.strip())
+    lines = [line.split() for line in result.stdout.splitlines()]
+    return {" ".join(f) for f in lines if len(f) > 2 and groups.get(f[0]) == f[1]}
+
+
+def _signal_detached(pid: int, pgid: int, sig: int) -> None:
+    """Signal the whole group if ``pid`` leads it, else ``pid`` alone."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        if pgid == pid:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+
+
+def _kill_survivors(before: set[str]) -> None:
+    """SIGKILL what still runs of ``before``, a result of :func:`_identities`.
+
+    With their descendants, which they may have started since. For a CLI that
+    gets to stop its own tools first: once it has exited, they can't be found
+    by their parent any more. The risk that :func:`_kill_detached_descendants`
+    accepts remains: a PID reused in the few milliseconds between two ``ps``
+    runs or between ``ps`` and the kill.
+    """
+
+    def pairs(entries: set[str]) -> set[tuple[int, int]]:
+        return {(int(pid), int(pgid)) for pid, pgid, *_ in map(str.split, entries)}
+
+    left = pairs(before & _identities(pairs(before)))
+    if left:
+        table = _process_table()
+        for pid, _ in list(left):
+            left.update(_descendants(pid, table))
+    for pid, pgid in left:
+        _signal_detached(pid, pgid, _SIGKILL)
+
+
 def _sweeps(proc: Process, sig: int) -> bool:
     return sig == _SIGKILL and proc in _SWEEP_DESCENDANTS and proc.returncode is None
 
@@ -273,15 +346,8 @@ def _kill_detached_descendants(proc: Process, sig: int, table: _ProcessTable | N
     kill; that risk is accepted.
     """
     for pid, pgid in _descendants(proc.pid, table):
-        if pgid == proc.pid:
-            continue
-        try:
-            if pgid == pid:
-                os.killpg(pid, sig)
-            else:
-                os.kill(pid, sig)
-        except (ProcessLookupError, PermissionError):
-            pass
+        if pgid != proc.pid:
+            _signal_detached(pid, pgid, sig)
 
 
 def _kill_process_tree(
@@ -505,6 +571,49 @@ class CommandResult:
     stdin: str | None = None
 
 
+class _WatchedStdout:
+    """A CLI's stdout for ``communicate()``: shows each full line while it is read.
+
+    Only until ``see_line`` returns True: it has what it looks for.
+    """
+
+    def __init__(self, stdout: asyncio.StreamReader, see_line: Callable[[str], bool]) -> None:
+        self._stdout = stdout
+        self._see_line = see_line
+
+    async def read(self) -> bytes:
+        chunks: list[bytes] = []
+        line: list[bytes] = []  # the pieces of the line that is not complete yet
+        done = False
+        while chunk := await self._stdout.read(65536):
+            chunks.append(chunk)
+            if done:
+                continue
+            *ends, rest = chunk.split(b"\n")
+            for end in ends:
+                done = self._see_line(b"".join([*line, end]).decode("utf-8", errors="replace"))
+                if done:
+                    break
+                line = []
+            line.append(rest)
+        return b"".join(chunks)
+
+
+class AgentMessages(str):
+    """An agent's messages as one text, a blank line between them.
+
+    The executor sends the last one as the result and the others as progress.
+    A stream marks the start of a new message with ``AgentMessages("", text)``.
+    """
+
+    messages: tuple[str, ...]
+
+    def __new__(cls, *messages: str) -> "AgentMessages":
+        self = super().__new__(cls, "\n\n".join(messages))
+        self.messages = messages
+        return self
+
+
 @dataclass(frozen=True, slots=True)
 class ParseResult:
     """Output of _parse_invoke_output() — response text + optional session ID.
@@ -526,9 +635,33 @@ class StreamEvent:
     text: str | None = None
     session_id: str | None = None
     error: str | None = None
-    # ``text`` starts a new message: after earlier text it is sent as a new
-    # paragraph (preceded by a blank line), not run on.
+    # ``text`` starts a new message: the text before it was progress, and only
+    # the last message is the task's result (see AgentMessages).
     new_message: bool = False
+
+
+class _MessageTexts:
+    """Marks where the messages of an agent that streams words begin."""
+
+    def __init__(self) -> None:
+        self._said = False
+        self._held: str | None = None  # a new message's text while it is blank
+
+    def start(self) -> None:
+        """The agent begins a message."""
+        if self._said:
+            self._held = ""
+
+    def add(self, text: str) -> str:
+        """The text to pass on for ``text``; "" while the new message is blank."""
+        if self._held is None:
+            self._said = True
+            return text
+        self._held += text
+        if not self._held.strip():
+            return ""
+        text, self._held = self._held.lstrip("\r\n"), None
+        return AgentMessages("", text)
 
 
 class BaseA2AAdapter(ABC):
@@ -556,14 +689,22 @@ class BaseA2AAdapter(ABC):
 
     # Also kill the CLI's descendants that left its process group (tools it
     # starts in a session of their own) on cancel, timeout, close and
-    # shutdown. Lists processes with `ps` on each such kill. POSIX only.
+    # shutdown. Lists processes with `ps` on each such kill. POSIX only. A
+    # process whose parent already exited is not found.
     _kill_detached_descendants = False
 
-    # Fail a message with raw or url parts before invoke() or stream() runs.
-    # Set by the built-in adapters that pass the agent only the text (n8n and
-    # Antigravity: unless their option for files is on). Off here:
-    # a custom adapter can read the parts from kwargs["context"].message.
-    _rejects_attachments = False
+    @property
+    def _rejects_attachments(self) -> bool:
+        """Whether a message with raw or url parts is refused before a task exists.
+
+        The built-in adapters that pass the agent only the text set it as a class
+        attribute (n8n and Antigravity: unless their option for files is on); here
+        it covers the adapters with image input, while that is off. A custom
+        adapter can read the parts from kwargs["context"].message, and a subclass
+        of a built-in that does so sets it to False as a class attribute.
+        """
+        policy = getattr(self, "_image_policy", None)
+        return policy is not None and not policy.enabled
 
     def __init__(
         self,
@@ -847,6 +988,12 @@ class BaseA2AAdapter(ABC):
             raise FileNotFoundError(self._binary_not_found_message())
 
         # 4. Track
+        new_conversation = context_key is not None and context_key not in self._sessions
+        names_session = type(self)._session_id_in is not BaseA2AAdapter._session_id_in
+        if new_conversation and names_session and proc.stdout is not None:
+            proc.stdout = _WatchedStdout(
+                proc.stdout, lambda line: self._see_session(context_key, line)
+            )
         self._active_processes[task_id] = proc
         aborted = False
         try:
@@ -869,8 +1016,8 @@ class BaseA2AAdapter(ABC):
                 _kill_process_tree(proc)
                 await _wait_reaped(proc)
                 raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
-            except (asyncio.CancelledError, OSError):
-                # Cancellation or a pipe error must not orphan the tree.
+            except BaseException:
+                # Cancellation, a pipe error or a failed hook must not orphan the tree.
                 aborted = True
                 _kill_process_tree(proc)
                 await _wait_reaped(proc)
@@ -893,10 +1040,11 @@ class BaseA2AAdapter(ABC):
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
         # 6. Stale retry. A resumed run that fails with no output at all is
-        # treated as a stale session; so is one whose output the adapter's
-        # _is_stale_session_error() hook recognises. Any other stderr is a
-        # real error (auth, env, CLI bug) and the session may still be valid.
+        # treated as a stale session; so is one whose output ``retry_if`` or,
+        # without it, the _is_stale_session_error() hook recognises. Any other
+        # stderr is a real error (auth, env, CLI bug): the session may be valid.
         retryable = allow_retry and cmd_result.used_resume
+        is_stale = retry_if or self._is_stale_session_error
         if retryable and build_command is not None:
             if (
                 proc.returncode is not None
@@ -919,8 +1067,7 @@ class BaseA2AAdapter(ABC):
             and proc.returncode is not None
             and proc.returncode > 0
             and (
-                (not stdout_text.strip() and not stderr_text)
-                or self._is_stale_session_error(stdout_text, stderr_text)
+                (not stdout_text.strip() and not stderr_text) or is_stale(stdout_text, stderr_text)
             )
         ):
             return await self._retry_without_resume(context_key, task_id, user_input)
@@ -941,7 +1088,7 @@ class BaseA2AAdapter(ABC):
         try:
             result = self._parse_invoke_output(output_text, context_key)
         except Exception:
-            if retryable and self._is_stale_session_error(stdout_text, stderr_text):
+            if retryable and is_stale(stdout_text, stderr_text):
                 return await self._retry_without_resume(context_key, task_id, user_input)
             raise
 
@@ -1152,6 +1299,7 @@ class BaseA2AAdapter(ABC):
                 if not text:
                     continue
 
+                self._see_session(context_key, text)
                 event = self._handle_stream_line(text)
                 if event is None:
                     continue
@@ -1175,7 +1323,7 @@ class BaseA2AAdapter(ABC):
                 if event.text:
                     text = event.text
                     if event.new_message and yielded_any:
-                        text = f"\n\n{text}"
+                        text = AgentMessages("", text)
                     yielded_any = True
                     yield text
 
@@ -1330,6 +1478,22 @@ class BaseA2AAdapter(ABC):
             del self._sessions[next(iter(self._sessions))]
         self._save_sessions()
 
+    def _see_session(self, context_key: str | None, line: str) -> bool:
+        """Save the session a running CLI names, if the conversation has none yet.
+
+        Returns whether there is nothing more to look for in later lines.
+
+        So a first message that is stopped keeps its session. A saved session
+        is not replaced before the run has finished: a stopped run may have
+        named a new one that the CLI never wrote.
+        """
+        if context_key is None or context_key in self._sessions:
+            return True
+        session_id = self._session_id_in(line)
+        if session_id:
+            self._remember_session(context_key, session_id)
+        return bool(session_id)
+
     def _load_sessions(self) -> None:
         """Load session mapping from disk. Missing/corrupt -> empty dict."""
         try:
@@ -1422,6 +1586,10 @@ class BaseA2AAdapter(ABC):
     def _handle_stream_line(self, line: str) -> StreamEvent | None:
         """Parse one stdout line for streaming. Override if supports_streaming()."""
         raise NotImplementedError("Streaming CLI adapters must implement _handle_stream_line")
+
+    def _session_id_in(self, line: str) -> str | None:
+        """Override: the session id a stdout line names when a run starts."""
+        return None
 
     def _select_invoke_output(self, stdout_text: str, stderr_text: str) -> str:
         """Pick the text to parse from a successful run. Optional.

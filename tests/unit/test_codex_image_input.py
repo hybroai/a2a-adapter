@@ -50,6 +50,11 @@ _REPLY = _record("thread.started", thread_id="new") + _record(
     "item.completed", item={"type": "agent_message", "text": "done"}
 )
 _STALE = "thread not found: old"
+# What codex 0.162.1 prints, after an unrelated line of an MCP client.
+_REAL_STALE = (
+    b"ERROR rmcp::transport::worker: worker quit\n"
+    b"Error: thread/resume: thread/resume failed: no rollout found for thread id old (code -32600)\n"
+)
 
 
 @pytest.fixture
@@ -116,11 +121,12 @@ async def test_rejection_before_staging(adapter, spawn, tmp_path):
     spawn.assert_not_called()
 
 
-@pytest.mark.parametrize("channel", ["stderr", "zero", "error"])
+@pytest.mark.parametrize("channel", ["stderr", "real", "zero", "error"])
 async def test_retry_keeps_same_private_files_and_stdin(adapter, spawn, channel, caplog):
     adapter._sessions["ctx"] = "old"
     first = {
         "stderr": _process(stderr=_STALE.encode(), code=1),
+        "real": _process(stderr=_REAL_STALE, code=1),
         "zero": _process(_record("turn.failed", error={"message": _STALE})),
         "error": _process(_record("error", message=_STALE), code=1),
     }[channel]
@@ -162,7 +168,8 @@ async def test_retry_keeps_same_private_files_and_stdin(adapter, spawn, channel,
 
 
 @pytest.mark.parametrize(
-    "failure", ["spawn", "parse", "silent", "wrong", "started", "error", "signal", "pipe"]
+    "failure",
+    ["spawn", "parse", "silent", "wrong", "longer", "mixed", "started", "error", "signal", "pipe"],
 )
 async def test_cleanup_without_replay_or_diagnostics(adapter, spawn, failure, caplog):
     adapter._sessions["ctx"] = "old"
@@ -182,7 +189,9 @@ async def test_cleanup_without_replay_or_diagnostics(adapter, spawn, failure, ca
             "parse": _process(b"not-json"),
             "silent": _process(code=1),
             "wrong": _process(stderr=b"thread not found: other", code=1),
-            "started": _process(_record("turn.started"), _STALE.encode(), 1),
+            "longer": _process(stderr=_REAL_STALE.replace(b"id old", b"id old-2"), code=1),
+            "mixed": _process(_record("error", message="busy"), _REAL_STALE, 1),
+            "started": _process(_record("turn.started"), _REAL_STALE, 1),
             "error": _process(_REPLY + _record("error", message=detail)),
             "signal": _process(stderr=_STALE.encode(), code=-9),
         }[failure]

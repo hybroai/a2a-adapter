@@ -475,6 +475,7 @@ class TestParseResult:
         assert "Part 2" in result.text
         # Parts joined with double newline
         assert result.text == "Part 1\n\nPart 2"
+        assert result.text.messages == ("Part 1", "Part 2")
 
     def test_turn_failed_raises(self, adapter):
         stdout = json.dumps(_turn_failed_event("something went wrong"))
@@ -1031,6 +1032,9 @@ class TestStaleSessionRetry:
             "no rollout found for thread id old-thread",
             "no rollout found for conversation id old-thread",
             "thread not found: old-thread",
+            # What codex 0.162.1 prints.
+            "Error: thread/resume: thread/resume failed: "
+            "no rollout found for thread id old-thread (code -32600)",
         ],
     )
     @pytest.mark.parametrize("channel", ["stderr", "stdout"])
@@ -1108,25 +1112,45 @@ class TestStaleSessionRetry:
         assert "resume" not in calls[1]
         assert adapter._sessions.get("ctx-zero") == "new-thread"
 
-    def test_stale_hook_ignores_transcript_text(self, adapter):
-        """Command output or agent text that quotes the message is not a stale thread."""
-        transcript = "\n".join(
-            [
-                json.dumps(_item_completed_event("the log says thread not found: abc")),
-                json.dumps(
-                    {
-                        "type": "item.completed",
-                        "item": {
-                            "type": "command_execution",
-                            "aggregated_output": "no rollout found for thread id abc",
-                        },
-                    }
-                ),
-                json.dumps(_turn_failed_event("rate limited")),
-            ]
+    async def _run_once(self, adapter, *events, stderr=b"", returncode=1):
+        """Invoke on the saved thread "old-thread"; the run fails and must not be repeated."""
+        adapter._sessions["ctx"] = "old-thread"
+        proc = AsyncMock(returncode=returncode, pid=1)
+        proc.communicate = AsyncMock(return_value=("\n".join(events).encode(), stderr))
+        with patch("a2a_adapter.base_adapter.create_subprocess_exec", return_value=proc) as spawn:
+            with pytest.raises(RuntimeError):
+                await adapter.invoke("hi", context_id="ctx", context=_make_context("task"))
+        assert spawn.call_count == 1
+        assert adapter._sessions == {"ctx": "old-thread"}
+
+    @pytest.mark.parametrize("returncode", [1, 0])
+    @pytest.mark.parametrize("thread_id", ["old-thread", "other"])
+    async def test_a_started_turn_is_never_repeated(self, adapter, returncode, thread_id):
+        """Whatever codex logs on stderr: the turn may have run commands."""
+        await self._run_once(
+            adapter,
+            json.dumps(_thread_started_event("old-thread")),
+            json.dumps({"type": "turn.started"}),
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution"}}),
+            json.dumps(_turn_failed_event("rate limited")),
+            stderr=f"ERROR x: thread not found: {thread_id}".encode(),
+            returncode=returncode,
         )
-        assert adapter._is_stale_session_error(transcript, "") is False
-        assert adapter._is_stale_session_error(transcript, "something else") is False
+
+    @pytest.mark.parametrize("thread_id", ["other", "old-thread-2"])
+    async def test_another_missing_thread_keeps_the_session(self, adapter, thread_id):
+        await self._run_once(adapter, stderr=f"thread not found: {thread_id}".encode())
+
+    async def test_quoted_message_in_the_transcript_is_not_a_missing_thread(self, adapter):
+        """Command output or agent text may quote the message."""
+        quote = "thread not found: old-thread"
+        command = {"type": "command_execution", "aggregated_output": quote}
+        await self._run_once(
+            adapter,
+            json.dumps(_item_completed_event(f"the log says {quote}")),
+            json.dumps({"type": "item.completed", "item": command}),
+            json.dumps(_turn_failed_event("rate limited")),
+        )
 
     @pytest.mark.parametrize("returncode", [1, 0])
     @pytest.mark.asyncio

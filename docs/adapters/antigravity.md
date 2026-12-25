@@ -47,7 +47,8 @@ new one from then on.
 
 The Antigravity CLI takes its headless prompt only as an argument
 (`agy --print=<prompt>`). Prompts over about 128 KiB (131,063 bytes,
-including the list of attached files) are rejected.
+including the list of attached files) are rejected; the client is told
+the limit and asked to shorten the message.
 
 ## Text files
 
@@ -114,8 +115,8 @@ Before you turn this on:
 - If agy skips a file for this or another reason, the task still
   completes. The prompt asks the agent to say when it cannot read a
   file, but the adapter does not detect it.
-- agy's saved conversation and the server's task history can keep the
-  content after the files are deleted.
+- agy's saved conversation can keep the content after the files are deleted.
+  The server's [task history](../server.md#task-history) does not.
 - The SDK parses the whole request before these limits apply. Set a
   request size limit at your proxy.
 - An Agent Card you supply yourself is not checked against the enabled
@@ -124,8 +125,8 @@ Before you turn this on:
 ## Sessions
 
 Each A2A conversation (`contextId`) resumes the same Antigravity session
-after the server restarts. Requests without a `contextId` all share one
-saved session. See [../cli.md](../cli.md#session-state).
+after the server restarts. A request without a `contextId` starts a new
+session. See [../cli.md](../cli.md#session-state).
 
 ## Configuration
 
