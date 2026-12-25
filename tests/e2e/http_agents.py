@@ -15,9 +15,9 @@ import httpx
 from .contracts import (
     expect_card,
     expect_failure,
+    expect_refused,
     expect_reply,
     expect_stream,
-    expect_user_error,
     raw_part,
 )
 from .harness import (
@@ -120,11 +120,11 @@ async def _running(ws: Workspace, agent: str):
 
 
 async def _failures(client: httpx.AsyncClient, upstream: _Upstream) -> None:
-    async with check(f"{upstream.agent}: an unread file fails without calling the upstream"):
+    async with check(f"{upstream.agent}: an unread file is refused without calling the upstream"):
         before = len(upstream.calls)
         pdf = raw_part(b"%PDF-1.4", "application/pdf")
         for parts in ([{"text": "hello"}, pdf], [pdf]):
-            await expect_user_error(client, parts, "Attachment input is not enabled.")
+            await expect_refused(client, parts, -32005)
         expect(len(upstream.calls) == before, f"upstream called: {upstream.calls[before:]}")
 
     for text in ("error", "unavailable", "drop", "timeout"):

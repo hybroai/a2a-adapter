@@ -10,5 +10,5 @@ adapter = OllamaAdapter(model="llama3.2", name="Local LLM Agent")
 serve_agent(adapter, port=10010)
 ```
 
-The adapter reads text. A message with a file fails with "Attachment
-input is not enabled." See [../server.md](../server.md#attachments).
+The adapter reads text. A message with a file is refused
+before a task is made. See [../server.md](../server.md#attachments).

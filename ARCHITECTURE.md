@@ -48,12 +48,14 @@ The A2A Adapter SDK converts any AI agent into an A2A Protocol server. The key i
 ```
 A2A Client → HTTP POST /
   → A2AStarletteApplication (routes JSON-RPC)
+    → _RequestHandler.on_message_send()
+      → refuse an inline push config while push is off, files the adapter can't
+        read, and a message to a running task
     → DefaultRequestHandler.on_message_send()
       → creates RequestContext + EventQueue
       → asyncio.create_task(executor.execute(ctx, queue))
         → AdapterAgentExecutor.execute()
           → TaskUpdater.start_work()
-          → fail if the message has files the adapter can't read
           → adapter.invoke(user_input, context_id)
           → drop non-text parts outside acceptedOutputModes (fail if none is left)
           → an agent's messages before its last one (AgentMessages):
@@ -417,7 +419,7 @@ counts as work started, so invoke and stream cannot drift apart.
 Bridge between `BaseA2AAdapter` and A2A SDK's `AgentExecutor`:
 
 - Extracts `user_input` from `RequestContext.get_user_input()`
-- Fails a message with `raw` or `url` parts (the `UserFacingError` "Attachment input is not enabled.") before calling the adapter when `adapter._rejects_attachments` is set. The built-in adapters that pass the agent only text set it, `N8nAdapter` unless `multimodal_mode` is on and `AntigravityAdapter` unless `file_input` is on. Adapters with image or file input check their own attachments. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of a text-only built-in that reads them must set it to `False`
+- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, `AntigravityAdapter` unless `file_input` is on, and every adapter with an `_image_policy` that is off. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
 - Calls `adapter.invoke()` or `adapter.stream()`
 - Converts results to A2A events via `TaskUpdater`
 - Makes the agent's last message the result. Adapters that know where a message begins say so with `AgentMessages` (`base_adapter.py`): `invoke()` returns all messages in one, `stream()` yields `AgentMessages("", text)` at the start of each later one. Nobody knows while it streams which message is the last, so text always goes into the artifact at once; when the next message begins, the finished one is sent as a `working` status message (the SDK moves it to `history`) and the first new piece has `append=False` with the same artifact id. A blank message is neither progress nor the result. After a cancel during the progress message no new text is sent. Claude Code, Codex, DeepSeek Harness (SDK), Pi and omp do this. As a string `AgentMessages` is the messages with a blank line between them, which is what Python callers of `invoke()` and `stream()` see

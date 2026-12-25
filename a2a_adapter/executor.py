@@ -196,6 +196,11 @@ class AdapterAgentExecutor(AgentExecutor):
         # Messages let through to an existing task whose execute() has not begun.
         self._claims: dict[str, object] = {}
 
+    @property
+    def rejects_attachments(self) -> bool:
+        """Whether the adapter cannot read raw and url parts."""
+        return self._adapter._rejects_attachments
+
     def has_run(self, task_id: str) -> bool:
         """Whether this process runs the task, or did in one of its 1000 newest runs."""
         return task_id in self._runs or task_id in self._recent_task_ids
@@ -335,7 +340,8 @@ class AdapterAgentExecutor(AgentExecutor):
             await updater.start_work()
             self._notify("task_working", context.task_id, context.context_id)
 
-            if self._adapter._rejects_attachments and has_attachments(context):
+            # The server refuses these before; this is for other request handlers.
+            if self.rejects_attachments and has_attachments(context):
                 raise UserFacingError(NO_ATTACHMENTS)
 
             if self._adapter.supports_streaming():

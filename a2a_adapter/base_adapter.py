@@ -693,11 +693,18 @@ class BaseA2AAdapter(ABC):
     # process whose parent already exited is not found.
     _kill_detached_descendants = False
 
-    # Fail a message with raw or url parts before invoke() or stream() runs.
-    # Set by the built-in adapters that pass the agent only the text (n8n and
-    # Antigravity: unless their option for files is on). Off here:
-    # a custom adapter can read the parts from kwargs["context"].message.
-    _rejects_attachments = False
+    @property
+    def _rejects_attachments(self) -> bool:
+        """Whether a message with raw or url parts is refused before a task exists.
+
+        The built-in adapters that pass the agent only the text set it as a class
+        attribute (n8n and Antigravity: unless their option for files is on); here
+        it covers the adapters with image input, while that is off. A custom
+        adapter can read the parts from kwargs["context"].message, and a subclass
+        of a built-in that does so sets it to False as a class attribute.
+        """
+        policy = getattr(self, "_image_policy", None)
+        return policy is not None and not policy.enabled
 
     def __init__(
         self,

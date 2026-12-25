@@ -10,10 +10,14 @@ import httpx
 from .harness import (
     CARD_PATH,
     GENERIC_ERROR,
+    V1,
     Prompt,
     artifact_text,
+    call,
     expect,
     final_status,
+    message,
+    rpc,
     send,
     status_text,
     stream,
@@ -64,6 +68,19 @@ async def expect_user_error(client: httpx.AsyncClient, text: Prompt, message: st
     error = status_text(task["status"])
     expect(error == f"Agent execution failed: {message}", f"unexpected error: {error!r}")
     return task
+
+
+async def expect_refused(
+    client: httpx.AsyncClient, text: Prompt, code: int, method: str = "SendMessage", **ids
+) -> str:
+    """The server refuses the message and touches no task; returns the error's text."""
+    before = await call(client, "ListTasks", {})
+    response = await client.post("/", json=rpc(method, message(text, **ids)), headers=V1)
+    error = response.json().get("error", {})
+    expect(error.get("code") == code, f"expected error {code}, got {response.text}")
+    after = await call(client, "ListTasks", {})
+    expect(after == before, f"tasks {after}, expected {before}")
+    return error["message"]
 
 
 async def expect_one_conversation(client: httpx.AsyncClient, context: str, expected: str) -> None:

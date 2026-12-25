@@ -69,7 +69,9 @@ These fail the whole request, rather than running just its text:
 - URLs
 - Animated images
 - Invalid or unsupported files
-- Attachments sent while image input is disabled
+
+While image input is off, a message with any file is refused before a task
+exists. See [server.md](server.md#attachments).
 
 ## Limits
 

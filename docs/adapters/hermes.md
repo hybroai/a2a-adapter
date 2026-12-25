@@ -15,5 +15,5 @@ adapter = HermesAdapter()
 serve_agent(adapter, port=9010)
 ```
 
-The adapter reads text. A message with a file fails with "Attachment
-input is not enabled." See [../server.md](../server.md#attachments).
+The adapter reads text. A message with a file is refused
+before a task is made. See [../server.md](../server.md#attachments).

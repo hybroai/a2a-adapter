@@ -1,6 +1,7 @@
 """What the A2A 1.0 spec asks of the server beyond the SDK, through the real app."""
 
 import asyncio
+import json
 import logging
 
 import httpx
@@ -8,6 +9,7 @@ import pytest
 from a2a.compat.v0_3.jsonrpc_adapter import JSONRPC03Adapter
 
 from a2a_adapter import BaseA2AAdapter, InputRequired, to_a2a
+from tests.e2e.contracts import raw_part
 from tests.e2e.harness import V1, call, message, rpc
 
 
@@ -205,4 +207,37 @@ async def test_v03_request_without_id_keeps_its_error(serve):
     agent = Agent()
     response = await _notify(serve(agent), "message/send", _v03_params("message/send"), {})
     assert response.json()["error"]["code"] == -32602
+    assert agent.ran == []
+
+
+# ──── Files for an agent that reads only text ────
+
+
+class TextOnly(Agent):
+    _rejects_attachments = True
+
+
+FILE = [{"text": "read this"}, raw_part(b"%PDF-1.4", "application/pdf")]
+
+
+@pytest.mark.parametrize("path", ["/message:send", "/message:stream"])
+async def test_rest_file_is_refused(serve, path):
+    agent = TextOnly()
+    response = await serve(agent).post(path, json=message(FILE), headers=V1)
+    assert response.status_code == 400
+    assert response.json()["error"]["details"][0]["reason"] == "CONTENT_TYPE_NOT_SUPPORTED"
+    assert agent.ran == []
+
+
+@pytest.mark.parametrize("method", ["message/send", "message/stream"])
+async def test_v03_file_is_refused(serve, method):
+    agent = TextOnly()
+    params = _v03_params(method)
+    params["message"]["parts"].append({"kind": "file", "file": {"uri": "https://SECRET/a.pdf"}})
+    response = await serve(agent).post("/", json=rpc(method, params))
+    (line,) = [line for line in response.text.splitlines() if "error" in line]
+    error = json.loads(line.removeprefix("data:"))["error"]
+    assert error["code"] == -32005
+    assert error["message"] == "Attachment input is not enabled (part 2)."
+    assert "SECRET" not in response.text
     assert agent.ran == []

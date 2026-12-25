@@ -26,7 +26,7 @@ from .cli_lifecycle import (
     scenario_antigravity,
     scenario_pi,
 )
-from .contracts import expect_card, expect_reply, raw_part
+from .contracts import expect_card, expect_refused, expect_reply, raw_part
 from .gateways import scenario_dsh, scenario_dsh_headless, scenario_openclaw
 from .harness import (
     CARD_PATH,
@@ -73,9 +73,9 @@ async def scenario_claude(ws: Workspace) -> None:
 
         async with check("claude: disabled attachments never run the text part"):
             pids = ws.all_pids()
-            task = await send(client, [{"text": "hello"}, raw_part(b"not an image", "image/png")])
-            expect(task["status"]["state"] == "TASK_STATE_FAILED", "attachment accepted")
-            expect("not enabled" in status_text(task["status"]), "missing opt-in guidance")
+            parts = [{"text": "hello"}, raw_part(b"not an image", "image/png")]
+            error = await expect_refused(client, parts, -32005)
+            expect("not enabled" in error, f"missing opt-in guidance: {error}")
             expect(ws.all_pids() == pids, "agent ran despite disabled attachments")
 
         async with check("claude: message returns a completed task"):

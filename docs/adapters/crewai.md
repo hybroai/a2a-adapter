@@ -21,5 +21,5 @@ serve_agent(adapter, port=9000)
 cannot be copied faithfully fall back to one request at a time. After a
 timed-out kickoff, that next request may still overlap.
 
-The adapter reads text. A message with a file fails with "Attachment
-input is not enabled." See [../server.md](../server.md#attachments).
+The adapter reads text. A message with a file is refused
+before a task is made. See [../server.md](../server.md#attachments).

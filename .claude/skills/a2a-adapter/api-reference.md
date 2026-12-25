@@ -72,7 +72,7 @@ adapter = N8nAdapter(
 serve_agent(adapter, port=9000)
 ```
 
-With `multimodal_mode=False`, a message with a file fails before the webhook is called. Multimodal mode adds `file_field`, `image_field`, `encode_files_base64`, `fetch_file_urls`, `max_file_bytes`, `supported_input_types` and `supported_output_types`. In multimodal mode the adapter returns multimodal responses when the workflow returns structured content.
+With `multimodal_mode=False`, a message with a file is refused (JSON-RPC `-32005`). Multimodal mode adds `file_field`, `image_field`, `encode_files_base64`, `fetch_file_urls`, `max_file_bytes`, `supported_input_types` and `supported_output_types`. In multimodal mode the adapter returns multimodal responses when the workflow returns structured content.
 
 ### LangChainAdapter -- LangChain Runnable (auto-streaming)
 
@@ -242,8 +242,9 @@ with stream-json input. Do not supply `--input-format` or
 Send `Part(raw=image_bytes, media_type="image/png")` in `message.parts`;
 for a direct `invoke` or `stream` pass `context=ctx` with the full message.
 With images, the parts are authoritative: text blocks keep their positions
-and image-only messages need no placeholder. Unsupported attachments, URLs
-and attachments while disabled fail before a turn. Limits: 10 images, 3 MiB
+and image-only messages need no placeholder. Unsupported attachments and URLs
+fail before a turn; while disabled, a message with any file is refused
+(JSON-RPC `-32005`) and no task is made. Limits: 10 images, 3 MiB
 each and 16 MiB combined in raw bytes, 8,000 pixels per side, 16 million
 pixels per image. A provider may reject smaller requests. Configure proxy
 limits separately. Do not assume native session or A2A task history is ephemeral.
@@ -579,7 +580,7 @@ class MultimodalAdapter(BaseA2AAdapter):
         yield Part(url="http://example.com/chart.png", filename="chart.png", media_type="image/png")
 ```
 
-**File input:** `user_input` is only the text. An adapter written directly on `BaseA2AAdapter` can read client files from `kwargs["context"].message.parts`; the built-in text-only adapters fail such messages before the agent runs.
+**File input:** `user_input` is only the text. An adapter written directly on `BaseA2AAdapter` can read client files from `kwargs["context"].message.parts`; for the built-in adapters that read only text, or whose image or file input is off, the server refuses such messages with JSON-RPC `-32005` (HTTP 400 on REST) and makes no task. A subclass of one of these that reads the files itself sets the class attribute `_rejects_attachments = False`.
 
 **Return types:**
 - `invoke()` -> `str` (text only) or `list[Part]` (multimodal)

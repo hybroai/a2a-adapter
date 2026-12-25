@@ -180,11 +180,18 @@ If filtering leaves nothing, the task fails after the agent has run:
 ## Attachments
 
 Most built-in adapters read only text. If a message to one of them has a
-file (a `raw` or `url` part), the task fails with "Attachment input is
-not enabled." before the agent runs, even when the message also has
-text.
+file (a `raw` or `url` part), the message is refused, even when it also has
+text. The agent does not run and no task is made:
 
-A few paths accept more:
+- JSON-RPC `-32005`, on the A2A 1.0 methods and the v0.3 names
+- HTTP 400 on REST
+
+The error text is "Attachment input is not enabled (part 2)."; the number is
+the file's place in the message. A task that waits for input goes on waiting,
+and the client can still answer it.
+
+A few paths accept more. They check each file themselves, and a wrong type or
+size fails the task:
 
 - Images: [images.md](images.md)
 - Antigravity text files: [adapters/antigravity.md](adapters/antigravity.md)

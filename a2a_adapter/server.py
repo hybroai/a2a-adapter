@@ -59,6 +59,7 @@ from a2a.types import (
     TaskState,
 )
 from a2a.utils.errors import (
+    ContentTypeNotSupportedError,
     InvalidParamsError,
     PushNotificationNotSupportedError,
     UnsupportedOperationError,
@@ -508,6 +509,13 @@ class _RequestHandler(DefaultRequestHandler):
             raise PushNotificationNotSupportedError(
                 message="Push notifications are not supported by the agent"
             )
+        if self.agent_executor.rejects_attachments:
+            for number, part in enumerate(params.message.parts, 1):
+                if part.WhichOneof("content") in ("raw", "url"):
+                    # No type, name or URL: the client wrote them.
+                    raise ContentTypeNotSupportedError(
+                        message=f"Attachment input is not enabled (part {number})."
+                    )
 
     @asynccontextmanager
     async def _claim(self, params, context):

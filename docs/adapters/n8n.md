@@ -14,8 +14,8 @@ adapter = N8nAdapter(
 serve_agent(adapter, port=9000)
 ```
 
-By default the adapter reads only text. A message with a file fails with
-"Attachment input is not enabled." before the webhook is called.
+By default the adapter reads only text. A message with a file is refused
+before a task is made, and the webhook is not called.
 `N8nAdapter(multimodal_mode=True)` accepts files.
 
 See [../server.md](../server.md) for bind address, auth, and attachments.

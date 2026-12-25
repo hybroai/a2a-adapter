@@ -18,8 +18,10 @@ serve_agent(MyAdapter(), port=9000)
 ```
 
 A custom adapter receives every message and can read files from
-`kwargs["context"].message.parts`. Built-in text-only adapters reject
-those files before the agent runs. See
+`kwargs["context"].message.parts`. For a built-in adapter that reads only
+text, or whose image or file input is off, the server refuses such a message.
+If your subclass of one reads the files itself, set the class attribute
+`_rejects_attachments = False`. See
 [../server.md](../server.md#attachments).
 
 Override `cancel()` to stop work that a `CancelledError` in `invoke()` or

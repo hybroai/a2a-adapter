@@ -64,7 +64,7 @@ serve_agent(adapter, host="0.0.0.0", auth_token=os.environ["A2A_AUTH_TOKEN"])
 ```
 
 Push notifications are off by default. Most built-in adapters read only
-text; a message with a file fails unless that adapter enables attachments.
+text; a message with a file is refused unless that adapter enables attachments.
 A client can limit returned parts with `acceptedOutputModes`. Details are
 in [docs/server.md](https://github.com/hybroai/a2a-adapter/blob/main/docs/server.md).
 

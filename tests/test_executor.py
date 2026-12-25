@@ -1466,6 +1466,20 @@ def _user_message() -> Message:
     return Message(role=Role.ROLE_USER, message_id=uuid.uuid4().hex, parts=[Part(text="hi")])
 
 
+class _TextOnly(StubAdapter):
+    _rejects_attachments = True
+
+
+async def test_without_our_server_a_file_fails_a_text_only_adapter():
+    message = _user_message()
+    message.parts.add(url="https://example.com/a.pdf")
+    task = await _handler(_TextOnly()).on_message_send(
+        SendMessageRequest(message=message), ServerCallContext()
+    )
+    assert task.status.state == TaskState.TASK_STATE_FAILED
+    assert task.status.message.parts[0].text.endswith(": Attachment input is not enabled.")
+
+
 async def _send(adapter, observer=None, **executor_kwargs):
     """message/send through the real handler; return (result, stored task)."""
     handler = _handler(adapter, observer, **executor_kwargs)
