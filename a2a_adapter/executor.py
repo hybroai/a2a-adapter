@@ -195,10 +195,24 @@ class AdapterAgentExecutor(AgentExecutor):
         # execute() per task at a time.
         self._runs: dict[str, _Run] = {}
         self._recent_task_ids: deque[str] = deque(maxlen=1000)
+        # Messages let through to an existing task whose execute() has not begun.
+        self._claims: dict[str, object] = {}
 
     def has_run(self, task_id: str) -> bool:
         """Whether this process runs the task, or did in one of its 1000 newest runs."""
         return task_id in self._runs or task_id in self._recent_task_ids
+
+    def claim(self, task_id: str) -> object | None:
+        """Reserve the task's next run; None if it is reserved or still running."""
+        if task_id in self._claims or task_id in self._runs:
+            return None
+        self._claims[task_id] = claim = object()
+        return claim
+
+    def unclaim(self, task_id: str, claim: object) -> None:
+        """Give a reservation back, unless its run has begun and ended it."""
+        if self._claims.get(task_id) is claim:
+            del self._claims[task_id]
 
     def _notify(self, event: str, *args) -> None:
         if self._observer is None:
@@ -221,6 +235,7 @@ class AdapterAgentExecutor(AgentExecutor):
         run = _Run(asyncio.Event(), asyncio.current_task())
         self._runs[context.task_id] = run
         self._recent_task_ids.append(context.task_id)
+        self._claims.pop(context.task_id, None)
         try:
             await self._execute(context, event_queue, run)
         finally:

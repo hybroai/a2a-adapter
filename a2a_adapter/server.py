@@ -58,7 +58,7 @@ from a2a.types import (
     Task,
     TaskState,
 )
-from a2a.utils.errors import InvalidParamsError
+from a2a.utils.errors import InvalidParamsError, UnsupportedOperationError
 from a2a.utils.constants import (
     AGENT_CARD_WELL_KNOWN_PATH,
     PROTOCOL_VERSION_CURRENT,
@@ -99,6 +99,11 @@ _TERMINAL_STATES = frozenset(
         TaskState.TASK_STATE_REJECTED,
     }
 )
+_TASK_RUNNING = (
+    "This task is still running and takes no further message. Wait for it to end, "
+    "or send the message with the contextId and without a taskId."
+)
+_BUSY_POLL = 0.02  # seconds between two looks at whether the SDK is done with a run
 _PAUSED_STATES = frozenset(
     {TaskState.TASK_STATE_INPUT_REQUIRED, TaskState.TASK_STATE_AUTH_REQUIRED}
 )
@@ -480,15 +485,69 @@ def _create_compat_agent_card_routes(agent_card: AgentCard) -> list[Route]:
 
 
 class _RequestHandler(DefaultRequestHandler):
-    """Counts the SubscribeToTask streams that wait for an event and may wait forever.
+    """Refuses messages to a running task, and counts the streams that may wait forever.
 
-    Every other request ends by itself. So does a subscription to a task that
-    ran in this process, though its events can lag behind the run (a slow push
-    receiver or task store). Not so while the task waits for input, or if an
-    earlier process left it unfinished.
+    Those are the SubscribeToTask streams that wait for an event. Every other
+    request ends by itself. So does a subscription to a task that ran in this
+    process, though its events can lag behind the run (a slow push receiver or
+    task store). Not so while the task waits for input, or if an earlier process
+    left it unfinished.
     """
 
     idle_subscriptions = 0
+
+    @asynccontextmanager
+    async def _claim(self, params, context):
+        """Let a message through to its task only if the task is not running.
+
+        The SDK would queue the message, answer it with the result of the run
+        before it, and then run it without a reader.
+        """
+        task_id, executor = params.message.task_id, self.agent_executor
+        # Read as this caller, so another caller's task stays "not found". The
+        # stored state says nothing: it stays "working" if a run ended badly.
+        if not task_id or await self.task_store.get(task_id, context) is None:
+            yield
+            return
+        claim = executor.claim(task_id)
+        if claim is None:
+            raise UnsupportedOperationError(message=_TASK_RUNNING)
+        try:
+            # The SDK has no public way to ask for what follows. The last run may
+            # be over while the SDK still stores its result, sends it to a slow push
+            # receiver, or has it queued for the clients; a message sent on now would
+            # be answered with that result.
+            active = await self._active_task_registry.get(task_id)
+            while (
+                active
+                and not active.is_finished
+                and (
+                    active._request_lock.locked()
+                    or not active._event_queue_subscribers._incoming_queue.empty()
+                )
+            ):
+                await asyncio.sleep(_BUSY_POLL)
+            # A cancel holds _lock while it runs and then interrupts the producer,
+            # which runs nothing any more.
+            if active:
+                async with active._lock:
+                    producer = active._producer_task  # None if its start failed
+                    if producer and producer.cancelling():
+                        raise UnsupportedOperationError(message="This task was canceled.")
+            yield
+        finally:
+            executor.unclaim(task_id, claim)
+
+    async def on_message_send(self, params, context):
+        async with self._claim(params, context):
+            return await super().on_message_send(params, context)
+
+    async def on_message_send_stream(self, params, context):
+        async with self._claim(params, context):
+            stream = super().on_message_send_stream(params, context)
+            async with contextlib.aclosing(stream):
+                async for event in stream:
+                    yield event
 
     async def on_subscribe_to_task(self, params, context):
         idle = not self.agent_executor.has_run(params.id)

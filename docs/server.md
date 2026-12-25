@@ -77,6 +77,20 @@ every request except the Agent Card.
 Without a token on a non-loopback address, anyone who can reach the
 port can run the agent.
 
+## Messages to a running task
+
+A task takes one message at a time. A message whose `taskId` names a task
+that is still running is refused, and the agent does not see it:
+
+- JSON-RPC `-32004`, on the A2A 1.0 methods and the v0.3 names
+- HTTP 400 on REST
+
+The client can wait for the task to end, or send the message with only the
+`contextId`: that starts a new task in the same conversation.
+
+A reply to a task that waits for input runs as before. If two replies
+arrive together, one runs and the other is refused.
+
 ## Push notifications
 
 Push notifications are off by default. Turn them on with

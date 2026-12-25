@@ -9,18 +9,16 @@ import io
 import json
 import logging
 import re
-from uuid import UUID
 
 import httpx
 import pytest
 from a2a.server.agent_execution import RequestContext
-from a2a.server.agent_execution.active_task import ActiveTask
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import InMemoryTaskStore
 from a2a.types import Task
 
-from a2a_adapter import AdapterMetadata, BaseA2AAdapter, InputRequired, to_a2a
+from a2a_adapter import AdapterMetadata, BaseA2AAdapter, InputRequired, server, to_a2a
 from a2a_adapter.executor import AdapterAgentExecutor
 from a2a_adapter.terminal import ActivityLog, RailLogHandler, Verbosity
 
@@ -87,11 +85,34 @@ class _ObservedTaskStore(InMemoryTaskStore):
     def __init__(self) -> None:
         super().__init__()
         self.first_saved: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self.pause_saved, self.go_on = asyncio.Event(), asyncio.Event()
 
     async def save(self, task: Task, context: ServerCallContext) -> None:
         await super().save(task, context)
         if not self.first_saved.done():
             self.first_saved.set_result(task.id)
+
+    async def receive_push(self, request: httpx.Request) -> httpx.Response:
+        """A slow push receiver: the pause is stored, but the SDK still sends it."""
+        if b"INPUT_REQUIRED" in request.content or b"input-required" in request.content:
+            self.pause_saved.set()
+            await self.go_on.wait()
+        return httpx.Response(200)
+
+
+def _follow_up_app(adapter, activity, store: _ObservedTaskStore, monkeypatch):
+    monkeypatch.setattr(
+        server,
+        "_make_push_client",
+        lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(store.receive_push)),
+    )
+    return to_a2a(
+        adapter,
+        activity=activity,
+        task_store=store,
+        push_notifications=True,
+        allow_private_push_urls=True,
+    )
 
 
 async def _send_follow_up(
@@ -99,29 +120,9 @@ async def _send_follow_up(
     initial_method: str,
     store: _ObservedTaskStore,
     release_first: asyncio.Event,
-    monkeypatch: pytest.MonkeyPatch,
     padding: int = 0,
 ) -> None:
-    """Queues a reply while the first turn is active and waits for the SDK workers."""
-    follow_up_answered = asyncio.Event()
-    follow_up_active: asyncio.Future[ActiveTask] = asyncio.get_running_loop().create_future()
-    enqueue_request = ActiveTask.enqueue_request
-    execute = AdapterAgentExecutor.execute
-
-    async def enqueue(active: ActiveTask, context: RequestContext) -> UUID:
-        request_id = await enqueue_request(active, context)
-        if context.message.message_id == "two":
-            follow_up_active.set_result(active)
-            release_first.set()
-        return request_id
-
-    async def execute_after_answer(
-        executor: AdapterAgentExecutor, context: RequestContext, queue: EventQueue
-    ) -> None:
-        if context.message.message_id == "two":
-            # Let the middleware finish the reply's HTTP request before its task rows.
-            await follow_up_answered.wait()
-        await execute(executor, context, queue)
+    """Replies as soon as the pause is stored, while a push receiver still holds the SDK."""
 
     def message(method: str, text: str, **extra: str):
         message = {
@@ -133,33 +134,29 @@ async def _send_follow_up(
         if padding:
             message["metadata"] = {"pad": "P" * padding}
         payload = _payload(method, message=message)
+        if text == "one":
+            payload["params"]["configuration"] = {
+                "pushNotificationConfig": {"url": "http://receiver.example/"}
+            }
         return {**payload, "id": text}
 
-    monkeypatch.setattr(ActiveTask, "enqueue_request", enqueue)
-    monkeypatch.setattr(AdapterAgentExecutor, "execute", execute_after_answer)
     async with asyncio.timeout(5), asyncio.TaskGroup() as requests:
         first = requests.create_task(client.post("/", json=message(initial_method, "one")))
-        try:
-            task_id = await store.first_saved
-            lookup = await client.post("/", json=_payload("tasks/get", id=task_id))
-            task = lookup.raise_for_status().json()["result"]
-            assert task["id"] == task_id
-            assert task["status"]["state"] in {"submitted", "working"}
-
-            response = await client.post("/", json=message("message/send", "two", taskId=task_id))
-            payload = response.raise_for_status().json()
-            assert "error" not in payload, payload
-            assert payload["id"] == "two"
-            assert payload["result"]["id"] == task_id
-            assert payload["result"]["status"]["state"] == "input-required"
-            follow_up_answered.set()
-            (await first).raise_for_status()
-            active = await follow_up_active
-            assert active._producer_task is not None and active._consumer_task is not None
-            await asyncio.gather(active._producer_task, active._consumer_task)
-        finally:
-            release_first.set()
-            follow_up_answered.set()
+        task_id = await store.first_saved
+        release_first.set()
+        await store.pause_saved.wait()
+        reply = requests.create_task(
+            client.post("/", json=message("message/send", "two", taskId=task_id))
+        )
+        await asyncio.sleep(0.1)
+        early = reply.done()
+        store.go_on.set()
+        assert not early
+        (await first).raise_for_status()
+        payload = (await reply).raise_for_status().json()
+        assert payload["result"]["id"] == task_id
+        assert payload["result"]["status"]["state"] == "completed"
+    await _settle()
 
 
 @pytest.mark.asyncio
@@ -328,9 +325,7 @@ async def test_observer_errors_never_break_the_task():
 
             return fail
 
-    from a2a.server.agent_execution import RequestContext
     from a2a.server.context import ServerCallContext
-    from a2a.server.events import EventQueue
     from a2a.types import Message, Part, Role, SendMessageRequest, TaskState
 
     executor = AdapterAgentExecutor(EchoAdapter(), observer=Broken())
@@ -406,22 +401,16 @@ async def test_follow_up_message_to_an_active_task_gets_its_own_rows(
         async def invoke(self, user_input, context_id=None, **kwargs):
             if user_input == "one":
                 await release_first.wait()
-                # Keep the task open for the reply already queued by the SDK.
                 return InputRequired("R one")
             return "R " + user_input
 
     stream = io.StringIO()
     store = _ObservedTaskStore()
     log = ActivityLog(stream, color=False, width=200)
-    app = to_a2a(PausingAdapter(), activity=log, task_store=store)
+    app = _follow_up_app(PausingAdapter(), log, store, monkeypatch)
     async with _client(app) as client:
-        await _send_follow_up(client, "message/send", store, release_first, monkeypatch)
+        await _send_follow_up(client, "message/send", store, release_first)
     rows = _rows(stream)
-    # The SDK answers the follow-up at once with the task as it stands and
-    # runs the queued message afterwards: one request row for that answer,
-    # then the follow-up's own task rows, each printed once.
-    answered = [row for row in rows if "← message/send" in row and "submitted" not in row]
-    assert len(answered) == 1, rows
     assert sum('"two"' in row for row in rows) == 1, rows
     assert sum('"R two"' in row and "→ message/send" in row for row in rows) == 1, rows
     assert sum('"R one"' in row for row in rows) == 1, rows
@@ -447,11 +436,9 @@ async def test_large_request_keeps_operation_and_follow_up_identity(
     stream = io.StringIO()
     store = _ObservedTaskStore()
     log = ActivityLog(stream, color=False, width=200)
-    app = to_a2a(PausingAdapter(), activity=log, task_store=store)
+    app = _follow_up_app(PausingAdapter(), log, store, monkeypatch)
     async with _client(app) as client:
-        await _send_follow_up(
-            client, "message/send", store, release_first, monkeypatch, padding=600
-        )
+        await _send_follow_up(client, "message/send", store, release_first, padding=600)
     rows = _rows(stream)
     assert any("← message/send" in row and '"one"' in row for row in rows), rows
     two = [row for row in rows if '"two"' in row or '"R two"' in row]
@@ -516,12 +503,12 @@ async def test_follow_up_after_its_request_finished_keeps_its_own_label(
     stream = io.StringIO()
     store = _ObservedTaskStore()
     display = TerminalDisplay(None, stream=stream, color=False, width=200, version="1")
-    app = to_a2a(PausingStreamAdapter(), activity=display.activity, task_store=store)
+    app = _follow_up_app(PausingStreamAdapter(), display.activity, store, monkeypatch)
     log = display.activity
     display.install_logging("warning")
     try:
         async with _client(app) as client:
-            await _send_follow_up(client, "message/stream", store, release_first, monkeypatch)
+            await _send_follow_up(client, "message/stream", store, release_first)
     finally:
         display.uninstall_logging()
     rows = _rows(stream)

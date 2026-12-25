@@ -419,6 +419,8 @@ The default task store keeps the 1000 newest finished tasks, and `tasks/get` for
 
 The app serves JSON-RPC at `/` (A2A 1.0 methods plus the v0.3 names for older clients), REST routes, and the AgentCard at `/.well-known/agent-card.json` (also the legacy `/.well-known/agent.json`). On the generated AgentCard, `streaming` is auto-detected and `push_notifications` is off unless you pass `push_notifications=True`. With push on, URLs on localhost and private or non-public addresses are rejected unless `allow_private_push_urls=True` (JSON-RPC `-32602`, HTTP 400 on REST).
 
+A message whose `taskId` names a task that is still running is refused with JSON-RPC `-32004` (HTTP 400 on REST). Wait for the task to end, or send only the `contextId` to start a new task in the same conversation. A reply to an `input-required` task runs; of two replies at once, one is refused.
+
 ### `build_agent_card()` -- generate AgentCard
 
 ```python

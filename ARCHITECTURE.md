@@ -444,6 +444,19 @@ Three public functions:
   (`protected`, `signature`, optional `header`) under `signatures` on the served
   card (`/.well-known/agent-card.json` and `/.well-known/agent.json`).
 
+A message to a task that is still running is refused with `-32004` (HTTP 400
+on REST). The SDK would queue it, answer it with the result of the run before
+it, and then run it unseen. `_RequestHandler._claim` checks this before the SDK
+sees the message. `AdapterAgentExecutor.claim()` reserves the task's next run,
+so of two replies to a paused task only one passes; the claim ends when
+`execute()` begins or the request fails. While the SDK still stores or delivers
+the last result, a reply waits; if the task is canceled meanwhile, it is
+refused too. The stored state is not used: it can stay `working` after a run
+is over, for example when the store failed. The SDK has no public way to ask
+whether it is done with a run, so `_claim` reads private fields of its
+`ActiveTask` and of that task's event queue; the CI job for the newest SDK shows
+when they change.
+
 `serve_agent()` binds `127.0.0.1` by default. `to_a2a(auth_token=...)` /
 `serve_agent(auth_token=...)` add a pure-ASGI bearer-token middleware,
 outermost (before the activity middleware, which buffers and may log request
