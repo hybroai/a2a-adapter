@@ -4,7 +4,8 @@ omp is a fork of Pi and keeps Pi's JSONL RPC shape (``omp --mode rpc``), so
 this module started as a copy of ``pi.py``. The parts still shared with it
 (spawning, the stderr tail, JSONL parsing, extension-UI answers, the group
 watch, close, and the start, close and stopped-request note of a conversation)
-should stay in step: check a fix to one file against the other.
+should stay in step: check a fix to one file against the other. Only omp can
+also take a stopped request out of its session (``_remove_stopped_requests``).
 
 The turn, abort and cancel core differs by design. The stdout reader
 dispatches every frame, in arrival order, into the state machine of the one
@@ -69,6 +70,17 @@ _STDERR_WAIT = 1.0  # how long a startup failure waits for omp's stderr
 _TIMEOUT_ABORT_GRACE = 2.0  # most time the abort of a timed-out turn may take
 _STDOUT_LIMIT = 10 * 1024 * 1024  # longest JSONL line read from omp
 _DEFAULT_IMAGE_INPUT_LIMIT = 64 * 1024 * 1024
+
+# Used instead of _STOPPED_NOTE when the stopped request was taken out of the session.
+# "Any other": a stopped request that stayed lost its own note if that note stood in the
+# message taken out.
+_REMOVED_NOTE = (
+    "[Note from the server: an earlier request in this conversation was stopped before it was "
+    "finished. It is no longer shown here, and part of it may already have been done. Any other "
+    "stopped request that is still shown is withdrawn too: do not carry it out, continue it or "
+    "repeat it, unless the message below asks for that. Answer the message below. If it refers to "
+    "a request that you cannot see, ask for it to be sent again.]\n\n"
+)
 
 
 def _validate_omp_image_args(cli_args: Sequence[str]) -> None:
@@ -277,6 +289,40 @@ def _run_outcome(messages: Any) -> BaseException | None:
     return None
 
 
+def _is_unanswered(request_id: str, data: dict[str, Any]) -> bool:
+    """Whether the session's branch ends in this request with no answer to it.
+
+    ``data`` is a ``get_entries`` reply for what came after the request. An
+    aborted or failed message, also its text, and a tool call without a result
+    are no answer: omp normally hides them from the model when it reopens.
+    """
+    entries = {entry.get("id"): entry for entry in data.get("entries") or []}
+    at = data.get("leafId")
+    while at in entries:
+        entry = entries[at]
+        at = entry.get("parentId")
+        if entry.get("type") in ("compaction", "reset_boundary"):
+            return False  # taking the request out would undo a /compact or /clear
+        if entry.get("type") != "message":
+            continue
+        message = entry.get("message") or {}
+        if message.get("role") == "fileMention":
+            continue  # part of the request: a file it names with @
+        details = message.get("details")  # any type: an extension's tool may set it
+        if isinstance(details, dict) and details.get("executed") is False:
+            continue  # omp's own result for a tool call that it never started
+        if message.get("role") != "assistant":
+            return False
+        if message.get("stopReason") in ("aborted", "error"):
+            continue
+        if message.get("stopReason") != "toolUse":
+            return False
+        for block in message.get("content") or []:
+            if block.get("type") == "text" and (block.get("text") or "").strip():
+                return False
+    return at == request_id
+
+
 def _is_home(path: str) -> bool:
     return os.path.realpath(path) == os.path.realpath(os.path.expanduser("~"))
 
@@ -328,6 +374,7 @@ class OmpRpcProcess:
 
         self.session_id: str | None = None
         self.resumed: bool | None = None
+        self.removed_request = False  # start() took a stopped request out of the session
 
         self._process: Process | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -480,6 +527,8 @@ class OmpRpcProcess:
                     "refused the switch)"
                 )
             await self._settle_at_startup(deadline)
+            if data.get("resumed"):
+                self.removed_request = await self._remove_stopped_requests(deadline)
         except OmpCommandTimeoutError as error:
             raise OmpStartupError(
                 f"omp did not finish starting within {self.startup_timeout} seconds"
@@ -535,6 +584,35 @@ class OmpRpcProcess:
             state = await self.request({"type": "get_state"}, timeout=deadline - loop.time())
             if (state.get("data") or {}).get("isSettled") is not False:
                 return
+
+    async def _remove_stopped_requests(self, deadline: float) -> bool:
+        """Take stopped, unanswered requests out of the end of the resumed conversation.
+
+        The model would see them right before the next message and carry them
+        out. More than one can stand there: a request that the provider refused
+        leaves omp running. omp keeps them in its file, on a side branch.
+        """
+        loop = asyncio.get_running_loop()
+
+        async def ask(command: dict[str, Any]) -> dict[str, Any]:
+            reply = await self.request(command, timeout=deadline - loop.time())
+            return reply.get("data") or {}
+
+        removed = False
+        try:
+            requests = (await ask({"type": "get_branch_messages"})).get("messages") or []
+            for request in reversed(requests):
+                request_id = request.get("entryId")
+                after = await ask({"type": "get_entries", "since": request_id})
+                if not _is_unanswered(request_id, after):
+                    break
+                moved = await ask({"type": "navigate_tree", "entryId": request_id})
+                if moved.get("cancelled") is not False:
+                    break
+                removed = True
+        except OmpCommandError as error:  # an older omp, or a reply over its 1 MiB limit
+            logger.warning("omp could not check for a stopped request: %s", error)
+        return removed
 
     # ──── Requests ────
 
@@ -1283,10 +1361,10 @@ class OmpAdapter(RpcPoolAdapter):
       omp's cost cap the client gets the fixed ``OmpCostCapError`` message.
     - A cancel sends one ``abort``, waits until omp has settled, then kills
       omp (SIGKILL) with every job it still runs, also one that an earlier
-      turn left. The next request starts omp again on the newest session. The
-      next message that is no slash command starts with a fixed note that the
-      previous request was stopped, also after a timeout or a crash: omp would
-      answer that request again. The kill comes without waiting longer after
+      turn left. The next request starts omp again on the newest session. A
+      stopped request without an answer is then taken out of the conversation,
+      also after a timeout or a crash: omp would carry it out. The next message
+      that is no slash command starts with a fixed note about it. The kill comes without waiting longer after
       ``cancel_grace_timeout``, if the abort cannot be written, or on a second
       cancellation. A turn timeout does the same, but the abort gets at most 2
       seconds; close kills omp without an abort.
@@ -1412,7 +1490,7 @@ class _OmpConversation:
         self._active_task_id: str | None = None
         self._checking_task_id: str | None = None
         self._checking_request: asyncio.Task | None = None
-        self._note_stopped = False  # the next message must name the stopped request
+        self._pending_note = ""  # tells the next message of a stopped request
 
     async def stream(
         self, user_input: str, context_id: str | None, context: Any
@@ -1465,9 +1543,9 @@ class _OmpConversation:
                     raise CancelledByAdapterError(f"Task {task_id} was cancelled")
 
             # A slash command must stay first in its message: the note waits.
-            noted = self._note_stopped and not starts_with_slash_command(user_input)
+            noted = not starts_with_slash_command(user_input)
             if noted:
-                user_input = _STOPPED_NOTE + user_input
+                user_input = self._pending_note + user_input
             inner = (
                 rpc.prompt(
                     user_input,
@@ -1485,7 +1563,7 @@ class _OmpConversation:
                         yield chunk
                     finished = True
                     if noted:
-                        self._note_stopped = False
+                        self._pending_note = ""
                 except (OmpCommandTimeoutError, OmpTurnTimeoutError):
                     if image_blocks:
                         raise AgentTimeoutError(
@@ -1518,8 +1596,9 @@ class _OmpConversation:
                 self._active_task_id = None
                 self._adapter._cancelled_tasks.discard(task_id)
                 if lost or not rpc.is_running:
-                    if not finished:
-                        self._note_stopped = True
+                    # A stopped slash command leaves a waiting note as it is.
+                    if not finished and (noted or not self._pending_note):
+                        self._pending_note = _STOPPED_NOTE
                     # Kills what omp left in its process group.
                     await self._close_rpc(rpc)
 
@@ -1570,6 +1649,8 @@ class _OmpConversation:
             if self._adapter._closed:  # close() came as the start finished
                 await self._close_rpc(rpc)
                 raise RuntimeError("OmpAdapter is closed")
+            if rpc.removed_request:
+                self._pending_note = _REMOVED_NOTE
             return rpc
 
     async def _close_rpc(self, rpc: OmpRpcProcess) -> None:

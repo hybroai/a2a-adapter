@@ -1,0 +1,262 @@
+"""What omp does with a stopped request when it opens the saved session again."""
+
+import asyncio
+
+import pytest
+
+from a2a_adapter import OmpAdapter
+from a2a_adapter.base_adapter import _STOPPED_NOTE
+from a2a_adapter.integrations._rpc_pool import digest_name
+from a2a_adapter.integrations.omp import _REMOVED_NOTE, OmpProcessLostError
+from tests.omp_fake import FakeOmp
+from tests.process_helpers import is_alive
+
+
+def entry(id, parent, **message):
+    kind = {"type": "message", "message": message} if message else {"type": "custom"}
+    return {"id": id, "parentId": parent, **kind}
+
+
+def said(id, parent, stop, *content):
+    return entry(id, parent, role="assistant", stopReason=stop, content=list(content))
+
+
+CALL = {"type": "toolCall", "name": "bash"}
+TEXT = {"type": "text", "text": "hi"}
+THOUGHT = {"type": "thinking", "thinking": "hm"}
+LISTED = entry("r", "c", role="toolResult", content=[TEXT], details=["a.py"])  # by an extension
+NOT_RUN = entry("n", "c", role="toolResult", content=[TEXT], details={"executed": False})
+FILE = entry("f", "job", role="fileMention")  # omp saves an @file named in the request
+RESULT = entry("r", "c", role="toolResult", content=[TEXT])
+
+
+def tail(entries, leaf):
+    return {"data": {"entries": entries, "leafId": leaf}}
+
+
+ANSWERED = tail([said("b", "old", "stop", TEXT)], "b")
+
+
+def scenario(entries, leaf, **replies):
+    messages = [{"entryId": "old", "text": "a"}, {"entryId": "job", "text": "run it"}]
+    return {
+        "open_session": {"resumed": True},
+        "replies": {
+            "get_branch_messages": {"data": {"messages": messages}},
+            "get_entries": [tail(entries, leaf), ANSWERED],
+            "navigate_tree": {"data": {"cancelled": False}},
+            **replies,
+        },
+    }
+
+
+CRASH = {"prompts": {"job": [{"reply": {}}, {"exit": 1}]}}
+UNSTOPPED = scenario([said("a", "job", "stop", TEXT)], "a")
+
+
+def server(tmp_path):
+    """A server, and a way to ask it: an omp started for that message plays ``scenario``."""
+    fake = FakeOmp(tmp_path)
+    adapter = OmpAdapter(
+        str(tmp_path), omp_command=fake.command, session_dir=str(tmp_path / "s"), env_vars=fake.env
+    )
+
+    async def ask(text, context_id, scenario):
+        fake.scenario = scenario
+        adapter.env_vars = fake.env
+        await adapter.invoke(text, context_id=context_id)
+
+    return fake, adapter, ask
+
+
+def texts(fake):
+    return [frame["message"] for frame in fake.received("prompt")]
+
+
+def moves(fake):
+    """The session folder of each ``navigate_tree``."""
+    log = [(e["pid"], e["frame"]) for e in fake.log() if e["dir"] == "in"]
+    folders = {pid: f["sessionDir"] for pid, f in log if f["type"] == "open_session"}
+    return [folders[pid] for pid, f in log if f["type"] == "navigate_tree"]
+
+
+async def prompts(tmp_path, after, *messages, stopped=False):
+    """Send messages to a server that opens the session of scenario ``after``.
+
+    With ``stopped`` the same server lost omp in a turn before that.
+    """
+    fake, adapter, ask = server(tmp_path)
+    async with adapter:
+        if stopped:
+            with pytest.raises(OmpProcessLostError):
+                await ask("job", "ctx", CRASH)
+        for message in messages:
+            await ask(message, "ctx", after)
+    return fake, [text for text in texts(fake) if text != "job"]
+
+
+@pytest.mark.parametrize(
+    "entries, leaf",
+    [
+        ([], "job"),
+        ([said("a", "job", "aborted")], "a"),
+        ([said("a", "job", "aborted", THOUGHT), entry("x", "a")], "x"),
+        ([said("c", "job", "toolUse", CALL), entry("x", "c")], "x"),
+        ([said("a", "job", "aborted", THOUGHT, TEXT)], "a"),
+        ([said("e", "job", "error")], "e"),
+        ([said("e", "job", "error"), said("a", "e", "aborted")], "a"),
+        ([said("c", "job", "aborted", CALL), entry("x", "c"), {**NOT_RUN, "parentId": "x"}], "n"),
+        ([FILE], "f"),
+        ([FILE, said("a", "f", "aborted")], "a"),
+    ],
+    ids=[
+        "killed",
+        "canceled",
+        "while thinking",
+        "crash in its first command",
+        "while writing text",
+        "provider error",
+        "canceled during a retry",
+        "canceled before its command started",
+        "killed, names a file",
+        "canceled, names a file",
+    ],
+)
+@pytest.mark.parametrize("stopped", [True, False], ids=["same server", "after a restart"])
+async def test_an_unanswered_request_is_taken_out(tmp_path, entries, leaf, stopped):
+    fake, sent = await prompts(tmp_path, scenario(entries, leaf), "next", "later", stopped=stopped)
+    assert [f["since"] for f in fake.received("get_entries")] == ["job", "old"]
+    assert [f["entryId"] for f in fake.received("navigate_tree")] == ["job"]
+    assert sent == [_REMOVED_NOTE + "next", "later"]
+
+
+async def test_every_unanswered_request_at_the_end_is_taken_out(tmp_path):
+    """The provider refused the job, then "try again" was canceled."""
+    refused = said("e", "job", "error")
+    again = entry("again", "e", role="user", content=[TEXT])
+    canceled = said("a", "again", "aborted")
+    ids = ("old", "job", "again")
+    replies = {
+        "get_branch_messages": {"data": {"messages": [{"entryId": i, "text": i} for i in ids]}},
+        "get_entries": [tail([canceled], "a"), tail([refused, again, canceled], "e"), ANSWERED],
+    }
+    fake, sent = await prompts(tmp_path, scenario([], "job", **replies), "next", stopped=True)
+    assert [f["entryId"] for f in fake.received("navigate_tree")] == ["again", "job"]
+    assert sent == [_REMOVED_NOTE + "next"]
+
+
+async def test_the_note_fits_when_omp_takes_out_only_some(tmp_path):
+    moves = [{"data": {"cancelled": False}}, {"success": False, "error": "busy"}]
+    replies = {"get_entries": [tail([], "job"), tail([], "old")], "navigate_tree": moves}
+    fake, sent = await prompts(tmp_path, scenario([], "job", **replies), "next")
+    assert [f["entryId"] for f in fake.received("navigate_tree")] == ["job", "old"]
+    assert sent == [_REMOVED_NOTE + "next"]
+
+
+@pytest.mark.parametrize(
+    "entries, leaf",
+    [
+        ([said("a", "job", "stop", TEXT)], "a"),
+        ([said("c", "job", "toolUse", CALL), LISTED], "r"),
+        ([said("c", "job", "toolUse", TEXT, CALL)], "c"),
+        ([said("a", "job", "stop", TEXT), said("b", "a", "aborted", TEXT)], "b"),
+        ([said("c", "job", "toolUse", CALL), RESULT, said("a", "r", "aborted")], "a"),
+        ([said("a", "job", "aborted"), entry("x", "old")], "x"),
+        ([said("a", "job", "aborted"), {**entry("x", "a"), "type": "reset_boundary"}], "x"),
+        ([said("a", "job", "aborted"), {**entry("x", "a"), "type": "compaction"}], "x"),
+    ],
+    ids=[
+        "answered",
+        "a command of an extension ran",
+        "said something, then crashed in a command",
+        "a completed message, then an aborted one",
+        "a command ran",
+        "on another branch",
+        "cleared",
+        "compacted",
+    ],
+)
+async def test_a_request_with_an_answer_stays(tmp_path, entries, leaf):
+    fake, sent = await prompts(tmp_path, scenario(entries, leaf), "next", stopped=True)
+    assert fake.received("navigate_tree") == []
+    assert sent == [_STOPPED_NOTE + "next"]
+
+
+@pytest.mark.parametrize(
+    "replies",
+    [
+        {"get_branch_messages": {"success": False, "error": "too large"}},
+        {"get_branch_messages": {"data": {"messages": []}}},
+        {"get_entries": {"success": False, "error": "unknown"}},
+        {"navigate_tree": {"success": False, "error": "busy"}},
+        {"navigate_tree": {"data": {"cancelled": True}}},
+    ],
+)
+async def test_the_usual_note_when_omp_cannot_take_it_out(tmp_path, replies):
+    fake, sent = await prompts(tmp_path, scenario([], "job", **replies), "next", stopped=True)
+    assert sent == [_STOPPED_NOTE + "next"]
+
+
+async def test_a_slash_command_is_sent_unchanged_and_the_note_waits(tmp_path):
+    fake, sent = await prompts(tmp_path, scenario([], "job"), "/compact", "next")
+    assert sent == ["/compact", _REMOVED_NOTE + "next"]
+
+
+async def test_the_note_survives_a_new_process_that_finds_nothing(tmp_path):
+    """/compact after the removal, then an idle close: the request is on no branch any more."""
+    fake, adapter, ask = server(tmp_path)
+    async with adapter:
+        await ask("/compact", "A", scenario([], "job"))
+        await ask("other", "B", UNSTOPPED)
+        adapter._start_closing(adapter._conversations[digest_name("A")])
+        await asyncio.wait(adapter._closers)
+        await ask("next", "A", scenario([entry("x", "old")], "x"))
+        await ask("later", "B", UNSTOPPED)
+    assert moves(fake) == [str(tmp_path / "s" / digest_name("A"))]
+    assert texts(fake) == ["/compact", "other", _REMOVED_NOTE + "next", "later"]
+
+
+async def test_a_forgotten_conversation_still_loses_only_its_own_request(tmp_path, monkeypatch):
+    monkeypatch.setattr(OmpAdapter, "_MAX_SESSIONS", 1)
+    fake, adapter, ask = server(tmp_path)
+    async with adapter:
+        with pytest.raises(OmpProcessLostError):
+            await ask("job", "A", CRASH)
+        await ask("other", "B", UNSTOPPED)
+        assert list(adapter._conversations) == [digest_name("B")]
+        await ask("next", "A", scenario([], "job"))
+        await ask("later", "B", UNSTOPPED)
+    assert moves(fake) == [str(tmp_path / "s" / digest_name("A"))]
+    assert texts(fake) == ["job", "other", _REMOVED_NOTE + "next", "later"]
+
+
+async def test_a_stopped_slash_command_keeps_the_waiting_note(tmp_path):
+    """The next opening finds nothing to take out: the request is on no branch any more."""
+    fake, adapter, ask = server(tmp_path)
+    crash = {"prompts": {"/skill:x": [{"reply": {}}, {"exit": 1}]}}
+    async with adapter:
+        with pytest.raises(OmpProcessLostError):
+            await ask("/skill:x", "A", {**scenario([], "job"), **crash})
+        await ask("next", "A", scenario([entry("x", "old")], "x"))
+    assert texts(fake) == ["/skill:x", _REMOVED_NOTE + "next"]
+
+
+async def test_a_message_canceled_during_the_removal_leaves_a_working_conversation(tmp_path):
+    fake, adapter, ask = server(tmp_path)
+    async with adapter:
+        no_answer = {"id": "of no request"}
+        never = asyncio.create_task(ask("never", "A", scenario([], "job", navigate_tree=no_answer)))
+        await fake.wait_received("navigate_tree")
+        never.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await never
+        assert not is_alive(fake.pid)
+        await ask("next", "A", scenario([], "job"))  # omp saved nothing: the request is still there
+    assert texts(fake) == [_REMOVED_NOTE + "next"]
+
+
+async def test_a_new_session_is_not_searched(tmp_path):
+    new = {**scenario([], "job"), "open_session": {"resumed": False}}
+    fake, sent = await prompts(tmp_path, new, "next")
+    assert sent == ["next"]
+    assert not any(fake.received(kind) for kind in new["replies"])

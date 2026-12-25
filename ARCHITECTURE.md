@@ -143,6 +143,13 @@ after the restart. So after a cancel, timeout or crash both adapters put a fixed
 note (`_STOPPED_NOTE`) before the next message of that conversation. Slash
 commands go out unchanged; the note then waits for the next other message, and stays until a turn that
 carried it has finished. It is kept in memory only: a server restart forgets it.
+The note alone does not always stop the model. So when omp opens a saved session
+that ends in requests without an answer (no finished message with text, no command
+result; omp normally hides aborted and failed messages from the model),
+`_remove_stopped_requests` moves the end of the conversation to before them with
+omp's `navigate_tree`, and the next message gets `_REMOVED_NOTE` instead. That reads
+only the session, so it also works after a server restart. If omp cannot do it, the
+request stays, with `_STOPPED_NOTE`. Pi's RPC has no such command.
 
 Pi and omp run one process and one session per A2A conversation
 (`integrations/_rpc_pool.py`). `RpcPoolAdapter`, the base of both adapters, maps

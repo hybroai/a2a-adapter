@@ -44,6 +44,7 @@ def _context(task_id: str) -> MagicMock:
 class FakeOmpRpcProcess:
     def __init__(self, chunks: list[str] | None = None) -> None:
         self.chunks = chunks or ["hello", " world"]
+        self.removed_request = False
         self.start_calls = 0
         self.prompt_calls: list[str] = []
         self.abort_calls = 0

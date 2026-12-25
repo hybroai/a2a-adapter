@@ -42,10 +42,11 @@ _ONE_CONVERSATION = (
 )
 # Put before the next message to Pi or omp after a cancel, a timeout or a crash:
 # the stopped request is unanswered in the session they reopen, and without
-# this they answer it again.
+# this they answer it again. omp takes such a request out where it can (_REMOVED_NOTE).
 _STOPPED_NOTE = (
     "[Note from the server: the previous request in this conversation was stopped before it "
-    "was finished. Do not continue or repeat it unless the message below asks for that.]\n\n"
+    "was finished, and it is withdrawn. Do not carry it out, continue it or repeat it, unless "
+    "the message below asks for that. Answer the message below.]\n\n"
 )
 
 # ──── Process-tree management ────

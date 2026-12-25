@@ -24,6 +24,9 @@ The behaviour comes from the JSON scenario in ``$OMP_FAKE_SCENARIO``:
   ``{"settled": bool, "delay": s}``. Once empty, every answer is settled.
 - ``prompts``: actions per prompt message (``"*"`` matches any other one).
   Default: reply, one delta "ok", ``prompt_result`` completed, settled.
+- ``replies``: for any other command type, the reply's fields (``success``,
+  ``error``, ``data``), or a list of them used in order (the last one stays).
+  A type without an entry is an unknown command.
 - ``ignore_term``: ``true`` keeps running on SIGTERM.
 - ``on_abort``: actions run when an ``abort`` arrives. Default: the abort
   reply, ``prompt_result`` aborted (settled), ``session_settled``.
@@ -288,7 +291,11 @@ class _Fake:
         elif kind == "extension_ui_response":
             pass
         else:
-            self.emit([self.response(request_id, kind, success=False, error="unknown command")])
+            unknown = {"success": False, "error": "unknown command"}
+            reply = self.scenario.get("replies", {}).get(kind, unknown)
+            if isinstance(reply, list):
+                reply = reply.pop(0) if len(reply) > 1 else reply[0]
+            self.emit([self.response(request_id, kind, **reply)])
 
     def _get_state(self, request_id: Any) -> None:
         default_model = self.scenario.get(

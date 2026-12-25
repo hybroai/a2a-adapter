@@ -68,11 +68,26 @@ serve_agent(adapter, port=9015)
     that, when the abort cannot be written, or on a second cancel.
   - A turn timeout does the same, but omp gets at most 2 seconds after
     `--timeout` to end the turn. Shutdown kills omp without an abort.
-  - The next message then starts with a short note that the previous
-    request was stopped, so that omp does not answer that request again.
-    This also happens after a crash. A message that starts with `/`,
-    also a path, is sent unchanged, and the note waits for the next other
-    message. A server restart forgets it.
+  - If omp had not finished an answer and had not run a command, the stopped
+    request, with any text omp had begun to write, is taken out of the
+    conversation when omp opens the session again, so that omp does not do it
+    after all. This also happens after a crash (even one in the first
+    command), after a server restart, and for a request that the provider
+    refused, once omp is started again. The request stays in the session file,
+    on a side branch.
+  - To have it done after all, or continued, send the request again: omp no
+    longer sees it, and `/retry` finds nothing to retry. What a slash command
+    changed after a refused request, such as the model or plan mode, can be
+    lost with it at a later start of omp (not the model if `--model` is set).
+  - The next message starts with a short note about this. A message that
+    starts with `/`, also a path, is sent unchanged, and the note waits for
+    the next other message.
+  - A request stays when omp had run a command for it, also if that command was
+    canceled, or had finished a message in its answer. So does an image
+    without text, a request followed by `/compact` or `/clear`, and any
+    request that omp cannot take out (an older omp, or more than 1 MiB in one
+    reply, such as all user text of the session). The note then says that the
+    request was stopped and is withdrawn. A server restart forgets this note.
 - Processes run by omp's daemon (`omp ps`) are not stopped. Jobs are
   left running if omp exits on its own.
 - `--model` wins over the model a resumed session recorded. Give it as

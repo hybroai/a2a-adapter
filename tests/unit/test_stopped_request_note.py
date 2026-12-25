@@ -25,6 +25,7 @@ class ScriptedRpc:
         self.module = module
         self.sent = sent
         self.is_running = False
+        self.removed_request = False
 
     def error(self, name: str, *args, **kwargs) -> Exception:
         return getattr(self.module, self.names + name)(*args, **kwargs)

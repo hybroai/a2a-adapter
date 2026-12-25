@@ -80,8 +80,8 @@ conversation: `a2a-adapter pi --session-id a2a-pi-agent`. In Python,
 A cancel or a turn timeout stops the Pi process of that conversation and the
 commands it runs. Other conversations go on. The next message of the
 conversation starts Pi again on the same session. It begins with a short
-note that the previous request was stopped, so that Pi does not answer that
-request again. This also happens after a crash. A message that starts with
+note that the previous request was stopped and is withdrawn, so that Pi does
+not answer that request again. This also happens after a crash. A message that starts with
 `/`, also a path, is sent unchanged, and the note waits for the next other
 message. A server restart forgets it.
 
