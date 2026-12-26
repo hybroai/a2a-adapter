@@ -5,7 +5,8 @@ this module started as a copy of ``pi.py``. The parts still shared with it
 (spawning, the stderr tail, JSONL parsing, extension-UI answers, the group
 watch, close, and the start, close and unanswered-request note of a conversation)
 should stay in step: check a fix to one file against the other. Only omp can
-also take a stopped request out of its session (``_remove_stopped_requests``).
+also take a stopped or failed request out of its session
+(``remove_unanswered_requests``).
 
 The turn, abort and cancel core differs by design. The stdout reader
 dispatches every frame, in arrival order, into the state machine of the one
@@ -70,6 +71,7 @@ _SETTLE_POLL_INTERVAL = 0.2  # between get_state calls while waiting for omp to 
 _EXIT_DRAIN = 0.5  # how long frames omp wrote before exiting may still be dispatched
 _STDERR_WAIT = 1.0  # how long a startup failure waits for omp's stderr
 _TIMEOUT_ABORT_GRACE = 2.0  # most time the abort of a timed-out turn may take
+_REMOVAL_TIMEOUT = 5.0  # most time omp may take to remove a request that just failed
 _STDOUT_LIMIT = 10 * 1024 * 1024  # longest JSONL line read from omp
 _DEFAULT_IMAGE_INPUT_LIMIT = 64 * 1024 * 1024
 
@@ -294,12 +296,12 @@ def _run_outcome(messages: Any) -> BaseException | None:
     return None
 
 
-def _is_unanswered(request_id: str, data: dict[str, Any]) -> bool:
+def _is_unanswered(request_id: str, data: dict[str, Any], *, partial_counts: bool) -> bool:
     """Whether the session's branch ends in this request with no answer to it.
 
-    ``data`` is a ``get_entries`` reply for what came after the request. An
-    aborted or failed message, also its text, and a tool call without a result
-    are no answer: omp normally hides them from the model when it reopens.
+    ``data`` is a ``get_entries`` reply for what came after the request. A tool
+    call without a result is no answer, and neither is an aborted or failed
+    message; with ``partial_counts`` one that has text is.
     Raises AttributeError, KeyError or TypeError if the reply is damaged.
     """
     if not request_id or not isinstance(request_id, str):
@@ -322,8 +324,9 @@ def _is_unanswered(request_id: str, data: dict[str, Any]) -> bool:
         if message.get("role") != "assistant":
             return False
         if message.get("stopReason") in ("aborted", "error"):
-            continue
-        if message.get("stopReason") != "toolUse":
+            if not partial_counts:
+                continue
+        elif message.get("stopReason") != "toolUse":
             return False
         for block in message["content"]:
             if block.get("type") == "text" and (block.get("text") or "").strip():
@@ -382,7 +385,7 @@ class OmpRpcProcess:
 
         self.session_id: str | None = None
         self.resumed: bool | None = None
-        self.removed_request = False  # start() took a stopped request out of the session
+        self.removed_request = False  # start() took a request out of the session
 
         self._process: Process | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -537,7 +540,11 @@ class OmpRpcProcess:
                 )
             await self._settle_at_startup(deadline)
             if data.get("resumed"):
-                self.removed_request = await self._remove_stopped_requests(deadline)
+                # omp normally hides aborted and failed messages, also their text, from
+                # the model when it reopens: the request would stand there alone.
+                self.removed_request = await self.remove_unanswered_requests(
+                    deadline, partial_counts=False
+                )
         except OmpCommandTimeoutError as error:
             raise OmpStartupError(
                 f"omp did not finish starting within {self.startup_timeout} seconds"
@@ -594,12 +601,13 @@ class OmpRpcProcess:
             if (state.get("data") or {}).get("isSettled") is not False:
                 return
 
-    async def _remove_stopped_requests(self, deadline: float) -> bool:
-        """Take stopped, unanswered requests out of the end of the resumed conversation.
+    async def remove_unanswered_requests(self, deadline: float, *, partial_counts: bool) -> bool:
+        """Take stopped or failed requests without an answer out of the end of the conversation.
 
         The model would see them right before the next message and carry them
-        out. More than one can stand there: a request that the provider refused
-        leaves omp running. omp keeps them in its file, on a side branch.
+        out. More than one can stand there, if an earlier one could not be taken
+        out. omp keeps them in its file, on a side branch. True if omp took one
+        out; after an exception omp may still be doing it.
         """
         loop = asyncio.get_running_loop()
 
@@ -613,16 +621,16 @@ class OmpRpcProcess:
             for request in reversed(requests):
                 request_id = request.get("entryId")
                 after = await ask({"type": "get_entries", "since": request_id})
-                if not _is_unanswered(request_id, after):
+                if not _is_unanswered(request_id, after, partial_counts=partial_counts):
                     break
                 moved = await ask({"type": "navigate_tree", "entryId": request_id})
                 if moved.get("cancelled") is not False:
                     break
                 removed = True
         except OmpCommandError as error:  # an older omp, or a reply over its 1 MiB limit
-            logger.warning("omp could not check for a stopped request: %s", error)
+            logger.warning("omp could not take out an unanswered request: %s", error)
         except (AttributeError, KeyError, TypeError):  # leave a damaged session as it is
-            logger.warning("omp's reply about a stopped request is damaged", exc_info=True)
+            logger.warning("omp's reply about an unanswered request is damaged", exc_info=True)
         return removed
 
     # ──── Requests ────
@@ -1379,8 +1387,10 @@ class OmpAdapter(RpcPoolAdapter):
     - A failed turn raises ``OmpTurnError``: the client gets a generic error
       and its text (from omp and the provider) goes to the server log. At
       omp's cost cap the client gets the fixed ``OmpCostCapError`` message.
-      The next message that is no slash command starts with a fixed note that
-      the request failed: omp still sees it and would carry it out.
+      omp would still carry out the failed request with the next message. If it
+      had written no text and run no command for it, the request is taken out of
+      the conversation. The next message that is no slash command starts with a
+      fixed note that it was taken out, or that it failed.
     - A cancel sends one ``abort``, waits until omp has settled, then kills
       omp (SIGKILL) with every job it still runs, also one that an earlier
       turn left. The next request starts omp again on the newest session. A
@@ -1623,9 +1633,29 @@ class _OmpConversation:
                 if not finished and (ended or rpc.run_started):
                     if noted or not self._pending_note:
                         self._pending_note = _STOPPED_NOTE if ended else _FAILED_NOTE
+                    if not ended:
+                        # The gate is still held: the next message waits for it.
+                        await self._forget_failed_request(rpc)
                 if ended:
                     # Kills what omp left in its process group.
                     await self._close_rpc(rpc)
+
+    async def _forget_failed_request(self, rpc: OmpRpcProcess) -> None:
+        """Have omp take out the request of the turn that just failed, unless it was worked on.
+
+        If that is cut short, omp may still be moving the session. It is closed
+        then, and the next start takes the request out.
+        """
+        deadline = asyncio.get_running_loop().time() + _REMOVAL_TIMEOUT
+        try:
+            if await rpc.remove_unanswered_requests(deadline, partial_counts=True):
+                self._pending_note = _REMOVED_NOTE
+        except OmpRpcError as error:  # the client gets the failure of the turn, not this
+            logger.warning("Closing omp: it did not take out a failed request: %s", error)
+            await self._close_rpc(rpc)
+        except asyncio.CancelledError:
+            await self._close_rpc(rpc)
+            raise
 
     async def cancel(self, task_id: str) -> None:
         if self._turn_gate.cancel(task_id):

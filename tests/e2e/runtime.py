@@ -18,6 +18,7 @@ from pathlib import Path
 import httpx
 
 from a2a_adapter.base_adapter import _STOPPED_NOTE
+from a2a_adapter.integrations.omp import _REMOVED_NOTE
 from tests.omp_fake import FakeOmp
 
 from .cli_lifecycle import (
@@ -26,7 +27,7 @@ from .cli_lifecycle import (
     scenario_antigravity,
     scenario_pi,
 )
-from .contracts import expect_card, expect_refused, expect_reply, raw_part
+from .contracts import expect_card, expect_failure, expect_refused, expect_reply, raw_part
 from .gateways import scenario_dsh, scenario_dsh_headless, scenario_openclaw
 from .harness import (
     CARD_PATH,
@@ -285,6 +286,11 @@ async def scenario_omp(ws: Workspace) -> None:
                 {"until_abort": True},
             ],
             "crash": [{"reply": {}}, {"exit": 1}],
+            "refused": [
+                {"reply": {}},
+                {"frame": {"type": "agent_start"}},
+                {"result": {"status": "error", "error": {"message": "overloaded"}}},
+            ],
             "hang": [{"reply": {}}, {"spawn_detached": "child-hang"}, {"until_abort": True}],
             "hold": [
                 {"reply": {}},
@@ -294,7 +300,13 @@ async def scenario_omp(ws: Workspace) -> None:
                 {"result": {"status": "completed"}},
                 {"settled": True},
             ],
-        }
+        },
+        # The session ends in the message "refused": no answer comes after it.
+        "replies": {
+            "get_branch_messages": {"data": {"messages": [{"entryId": "u1", "text": "refused"}]}},
+            "get_entries": {"data": {"entries": [], "leafId": "u1"}},
+            "navigate_tree": {"data": {"cancelled": False}},
+        },
     }
     ws.track_pids(fake.dir / "child")
     ws.track_pids(fake.dir / "child-hang")
@@ -329,6 +341,17 @@ async def scenario_omp(ws: Workspace) -> None:
             prompts = [frame["message"] for frame in fake.received("prompt")]
             expect(prompts.count("crash") == 1, f"unexpected crash attempts: {prompts}")
             expect(len(fake.pids) == 3, f"expected a second restart, got {fake.pids}")
+
+        async with check("omp: a request that failed before it started is taken out"):
+            await expect_failure(client, "refused", context_id=context)
+            await expect_reply(client, "after refused", "ok", context_id=context)
+            await expect_reply(client, "after that", "ok", context_id=context)
+            moves = [frame["entryId"] for frame in fake.received("navigate_tree")]
+            expect(moves == ["u1"], f"taken out: {moves}")
+            prompts = [frame["message"] for frame in fake.received("prompt")]
+            want = ["refused", _REMOVED_NOTE + "after refused", "after that"]
+            expect(prompts[-3:] == want, f"the failed request was not named once: {prompts}")
+            expect(len(fake.pids) == 3, f"omp was restarted: {fake.pids}")
 
         async with check("omp: a timeout aborts the turn, then kills omp and its tool"):
             aborts = len(fake.received("abort"))

@@ -154,7 +154,8 @@ commands go out unchanged; the note then waits for the next other message, and s
 carried it has finished. It is kept in memory only: a server restart forgets it.
 A turn can also fail while the agent goes on running: its model could not be
 reached, or it gave no text. That request is unanswered too, so the next message
-gets `_FAILED_NOTE`, by the same rules; the process is not closed for it. The same
+gets `_FAILED_NOTE` (if omp takes it out, see below, `_REMOVED_NOTE`), by the same
+rules; the process is not closed for it. The same
 holds when omp answered but its last background run failed, since the end of the
 session then waits for an answer. While the agent goes on running, a prompt for
 which it sent no `agent_start` (never sent, refused, or stopped by omp for a
@@ -162,10 +163,18 @@ missing key or its cost cap) is not in the session and leaves no note.
 The note alone does not always stop the model. So when omp opens a saved session
 that ends in requests without an answer (no finished message with text, no command
 result; omp normally hides aborted and failed messages from the model),
-`_remove_stopped_requests` moves the end of the conversation to before them with
+`remove_unanswered_requests` moves the end of the conversation to before them with
 omp's `navigate_tree`, and the next message gets only `_REMOVED_NOTE`. That reads
 only the session, so it also works after a server restart. If omp cannot do it, the
 request stays, with the note it had. Pi's RPC has no such command.
+The same is done right after a turn failed while omp goes on running, before the
+turn gives up the conversation's gate, so the next message waits for it. There a
+failed message that has text counts as an answer: that request stays, with
+`_FAILED_NOTE`. omp has ended its own retries by then. If a cancel, a close or
+`_REMOVAL_TIMEOUT` (5 seconds) cuts the removal short, omp may still be moving the
+session, so it is closed, and the next start takes the request out. omp writes the
+new end of the conversation to its file only with the next entry: until then, too,
+the next start takes the request out again.
 
 Pi and omp run one process and one session per A2A conversation
 (`integrations/_rpc_pool.py`). `RpcPoolAdapter`, the base of both adapters, maps
@@ -202,7 +211,8 @@ have both finished, so unconsumed markers do not pile up. Adapters that keep
 their own per-task cancel markers (Pi, omp, DeepSeek Harness) override it.
 `timeout` bounds the whole run for both invoke and stream (a streaming CLI
 that keeps printing still stops at the deadline; omp then gets up to 2 more
-seconds to settle its `abort`). The stale-session retry
+seconds to settle its `abort`, and up to `_REMOVAL_TIMEOUT` to take out a request
+that failed). The stale-session retry
 gets a fresh budget for ordinary text turns. Image and file turns instead
 share one deadline across validation, acquisition/startup, model checks,
 execution and any permitted retry.

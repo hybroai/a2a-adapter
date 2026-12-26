@@ -50,6 +50,7 @@ _STOPPED_NOTE = (
 )
 # The same for a request that failed while the agent went on running, for example because
 # its model could not be reached: nobody withdrew it, and the client may ask to try again.
+# omp takes the request out if it had not started on it (_REMOVED_NOTE).
 _FAILED_NOTE = (
     "[Note from the server: the previous request in this conversation failed before it was "
     "finished. Do not carry it out, continue it or repeat it, unless the message below asks for "

@@ -2,6 +2,7 @@
 
 The request is still in their session without an answer, so they would carry it
 out with the next message. A real RPC process of each adapter plays a fake agent.
+The fake omp cannot take a request out, as an older one (see test_omp_stopped_request.py).
 """
 
 import asyncio

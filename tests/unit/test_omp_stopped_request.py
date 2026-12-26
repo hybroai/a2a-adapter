@@ -1,6 +1,7 @@
-"""What omp does with a stopped request when it opens the saved session again."""
+"""How a stopped or failed request without an answer is taken out of omp's session."""
 
 import asyncio
+import os
 import signal
 
 import httpx
@@ -8,11 +9,12 @@ import pytest
 
 from a2a_adapter import OmpAdapter, to_a2a
 from a2a_adapter.base_adapter import _FAILED_NOTE, _STOPPED_NOTE
+from a2a_adapter.integrations import omp
 from a2a_adapter.integrations._rpc_pool import digest_name
 from a2a_adapter.integrations.omp import _REMOVED_NOTE, OmpProcessLostError, OmpTurnError
 from tests.e2e.harness import call, message
 from tests.omp_fake import FakeOmp
-from tests.process_helpers import is_alive
+from tests.process_helpers import is_alive, only_conversation, wait_dead
 
 
 def entry(id, parent, **message):
@@ -381,3 +383,263 @@ async def test_tasks_cancel_of_a_running_request_takes_it_out(tmp_path, settles)
     assert len(fake.received("abort")) == 1
     assert [f["entryId"] for f in fake.received("navigate_tree")] == ["job"]
     assert texts(fake) == ["job", _REMOVED_NOTE + "next", "later"]
+
+
+# ──── A turn that failed while omp goes on running ────
+
+FAIL = [{"reply": {}}, {"frame": {"type": "agent_start"}}, {"result": {"status": "error"}}]
+NO_ANSWER = {"id": "of no request"}  # the reply belongs to no command: omp seems to hang
+
+
+def failing(entries, leaf, *messages, **replies):
+    """An omp that fails "job" and ``messages``; its session then ends in ``entries``."""
+    return {
+        **scenario(entries, leaf, **replies),
+        "open_session": {"resumed": False},
+        "prompts": dict.fromkeys(("job", *messages), FAIL),
+    }
+
+
+async def fail(ask, text, scenario, context_id="ctx"):
+    with pytest.raises(OmpTurnError):
+        await ask(text, context_id, scenario)
+
+
+def removed(fake):
+    return [frame["entryId"] for frame in fake.received("navigate_tree")]
+
+
+@pytest.mark.parametrize(
+    "entries, leaf",
+    [
+        ([], "job"),
+        ([said("e", "job", "error")], "e"),
+        ([said("e", "job", "error", THOUGHT, {"type": "text", "text": " "})], "e"),
+        ([said("e", "job", "error"), said("f", "e", "error"), entry("x", "f")], "x"),
+        ([FILE, said("e", "f", "error")], "e"),
+    ],
+    ids=["no entry", "error", "error after a thought", "failed again in a retry", "names a file"],
+)
+async def test_a_request_that_failed_before_it_started_is_taken_out(tmp_path, entries, leaf):
+    fake, adapter, ask = server(tmp_path)
+    play = failing(entries, leaf)
+    async with adapter:
+        await fail(ask, "job", play)
+        assert removed(fake) == ["job"]  # not only when the next message comes
+        for text in ("next", "later"):
+            await ask(text, "ctx", play)
+    assert removed(fake) == ["job"]
+    assert texts(fake) == ["job", _REMOVED_NOTE + "next", "later"]
+    assert len(fake.pids) == 1  # omp is not restarted for it
+
+
+@pytest.mark.parametrize(
+    "entries, leaf",
+    [
+        ([said("e", "job", "error", TEXT)], "e"),
+        ([said("e", "job", "error", TEXT), said("f", "e", "error")], "f"),
+        ([said("c", "job", "toolUse", CALL), RESULT, said("e", "r", "error")], "e"),
+        ([said("a", "job", "stop")], "a"),
+        ([said("a", "job", "stop", TEXT)], "a"),
+    ],
+    ids=[
+        "partial text",
+        "partial text, then a retry failed",
+        "a tool ran",
+        "empty answer",
+        "answered, then a background run failed",
+    ],
+)
+async def test_a_failed_request_that_was_worked_on_stays(tmp_path, entries, leaf):
+    fake, adapter, ask = server(tmp_path)
+    play = failing(entries, leaf)
+    async with adapter:
+        await fail(ask, "job", play)
+        for text in ("next", "later"):
+            await ask(text, "ctx", play)
+    assert removed(fake) == []
+    assert texts(fake) == ["job", _FAILED_NOTE + "next", "later"]
+    assert len(fake.pids) == 1
+
+
+async def test_each_of_two_failed_requests_is_taken_out(tmp_path):
+    """The second is saved where the first was: behind the last answer."""
+    fake, adapter, ask = server(tmp_path)
+    ids = [{"entryId": i, "text": i} for i in ("old", "job", "again")]
+    first, second = said("e", "job", "error"), said("f", "again", "error")
+    again = entry("again", "b", role="user", content=[TEXT])
+    replies = {
+        "get_branch_messages": [{"data": {"messages": ids[:2]}}, {"data": {"messages": ids}}],
+        "get_entries": [
+            tail([first], "e"),
+            ANSWERED,
+            tail([second], "f"),
+            tail([first, again, second], "b"),
+        ],
+    }
+    play = failing([], "job", _REMOVED_NOTE + "again", **replies)
+    async with adapter:
+        await fail(ask, "job", play)
+        await fail(ask, "again", play)
+        for text in ("next", "later"):
+            await ask(text, "ctx", play)
+    assert removed(fake) == ["job", "again"]
+    assert texts(fake) == ["job", _REMOVED_NOTE + "again", _REMOVED_NOTE + "next", "later"]
+
+
+async def test_an_earlier_request_that_was_partly_answered_stays(tmp_path):
+    fake, adapter, ask = server(tmp_path)
+    partly = said("e", "job", "error", TEXT)
+    again = entry("again", "e", role="user", content=[TEXT])
+    failed = said("f", "again", "error")
+    ids = [{"entryId": i, "text": i} for i in ("old", "job", "again")]
+    replies = {
+        "get_branch_messages": [{"data": {"messages": ids[:2]}}, {"data": {"messages": ids}}],
+        "get_entries": [
+            tail([partly], "e"),
+            tail([failed], "f"),
+            tail([partly, again, failed], "e"),
+        ],
+    }
+    play = failing([], "job", _FAILED_NOTE + "again", **replies)
+    async with adapter:
+        await fail(ask, "job", play)
+        await fail(ask, "again", play)
+        await ask("next", "ctx", play)
+    assert removed(fake) == ["again"]
+    assert texts(fake)[1:] == [_FAILED_NOTE + "again", _REMOVED_NOTE + "next"]
+
+
+async def test_two_failed_messages_at_the_start_are_taken_out(tmp_path):
+    """After the first the conversation is empty: its end is no entry."""
+    fake, adapter, ask = server(tmp_path)
+    ids = [{"entryId": i, "text": i} for i in ("job", "again")]
+    first, second = said("e", "job", "error"), said("f", "again", "error")
+    again = entry("again", None, role="user", content=[TEXT])
+    replies = {
+        "get_branch_messages": [{"data": {"messages": ids[:1]}}, {"data": {"messages": ids}}],
+        "get_entries": [
+            tail([first], "e"),
+            tail([second], "f"),
+            tail([first, again, second], None),
+        ],
+    }
+    play = failing([], "job", _REMOVED_NOTE + "again", **replies)
+    async with adapter:
+        await fail(ask, "job", play)
+        await fail(ask, "again", play)
+        await ask("next", "ctx", play)
+    assert removed(fake) == ["job", "again"]
+    assert texts(fake)[1:] == [_REMOVED_NOTE + "again", _REMOVED_NOTE + "next"]
+
+
+async def test_a_failed_slash_command_is_taken_out_too(tmp_path):
+    fake, adapter, ask = server(tmp_path)
+    play = failing([said("e", "job", "error")], "e", "/skill:x")
+    async with adapter:
+        await fail(ask, "/skill:x", play)
+        for text in ("/compact", "next"):
+            await ask(text, "ctx", play)
+    assert texts(fake) == ["/skill:x", "/compact", _REMOVED_NOTE + "next"]
+
+
+@pytest.mark.parametrize(
+    "replies",
+    [
+        {"get_branch_messages": {"success": False, "error": "unknown command"}},
+        {"get_entries": tail(["x"], "x")},
+        {"navigate_tree": {"success": False, "error": "busy"}},
+        {"navigate_tree": {"data": {"cancelled": True}}},
+    ],
+    ids=["an older omp", "damaged reply", "busy", "an extension refused"],
+)
+async def test_the_failed_note_when_omp_cannot_take_it_out(tmp_path, replies):
+    fake, adapter, ask = server(tmp_path)
+    play = failing([], "job", **replies)
+    async with adapter:
+        await fail(ask, "job", play)
+        for text in ("next", "later"):
+            await ask(text, "ctx", play)
+    assert texts(fake) == ["job", _FAILED_NOTE + "next", "later"]
+    assert len(fake.pids) == 1
+
+
+@pytest.mark.parametrize("dies", [False, True], ids=["no answer", "omp dies"])
+@pytest.mark.parametrize("kept", [False, True], ids=["taken out later", "never taken out"])
+async def test_an_omp_lost_in_the_removal_is_started_again(tmp_path, monkeypatch, dies, kept):
+    """It may still be moving the session: no prompt goes to it."""
+    monkeypatch.setattr(omp, "_REMOVAL_TIMEOUT", 30 if dies else 2)
+    fake, adapter, ask = server(tmp_path)
+    async with adapter:
+        play = failing([], "job", navigate_tree=NO_ANSWER)
+        failed = asyncio.create_task(fail(ask, "job", play))  # the client gets omp's failure
+        await fake.wait_received("navigate_tree")
+        if dies:
+            os.kill(fake.pid, signal.SIGKILL)
+        await failed
+        assert not is_alive(fake.pid)
+        refused = {"navigate_tree": {"success": False, "error": "busy"}} if kept else {}
+        await ask("next", "ctx", scenario([], "job", **refused))
+    assert texts(fake) == ["job", (_FAILED_NOTE if kept else _REMOVED_NOTE) + "next"]
+    assert len(fake.pids) == 2
+
+
+async def test_a_cancel_during_the_removal_leaves_a_working_conversation(tmp_path):
+    fake, adapter, ask = server(tmp_path)
+    fake.scenario = failing([], "job", navigate_tree=NO_ANSWER)
+    adapter.env_vars = fake.env
+    transport = httpx.ASGITransport(app=to_a2a(adapter))
+    async with adapter, httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        params = message("job", context_id="ctx")
+        params["configuration"] = {"returnImmediately": True}
+        task_id = (await call(client, "SendMessage", params))["task"]["id"]
+        await fake.wait_received("navigate_tree")
+        canceled = await call(client, "CancelTask", {"id": task_id})
+        assert canceled["status"]["state"] == "TASK_STATE_CANCELED"
+        assert await wait_dead(fake.pid)  # the SDK interrupts the run just after cancel()
+        fake.scenario = scenario([], "job")
+        adapter.env_vars = fake.env
+        for text in ("next", "later"):
+            await call(client, "SendMessage", message(text, context_id="ctx"))
+    assert texts(fake) == ["job", _REMOVED_NOTE + "next", "later"]
+
+
+async def test_a_close_during_the_removal_ends_it(tmp_path):
+    fake, adapter, ask = server(tmp_path)
+    play = failing([], "job", navigate_tree=NO_ANSWER)
+    failed = asyncio.create_task(fail(ask, "job", play))
+    await fake.wait_received("navigate_tree")
+    async with asyncio.timeout(3):  # less than the removal may take
+        await adapter.close()
+        await failed
+    assert not is_alive(fake.pid)
+
+
+async def test_the_next_message_waits_for_the_removal(tmp_path):
+    fake, adapter, ask = server(tmp_path)
+    play = failing([], "job")
+    async with adapter:
+        await asyncio.gather(fail(ask, "job", play), ask("next", "ctx", play))
+    order = [frame["type"] for frame in fake.received()]
+    assert order[-1] == "prompt" and order[-3:-1] == ["navigate_tree", "get_entries"]
+    assert texts(fake) == ["job", _REMOVED_NOTE + "next"]
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["idle close", "server restart"])
+async def test_a_failed_request_does_not_come_back_with_a_new_omp(tmp_path, restart):
+    """omp saves the removal only with its next entry: until then its file ends in the request."""
+    fake, adapter, ask = server(tmp_path)
+    entries = [said("e", "job", "error")], "e"
+    async with adapter:
+        await fail(ask, "job", failing(*entries))
+        if not restart:
+            adapter._start_closing(only_conversation(adapter))
+            await asyncio.wait(adapter._closers)
+            await ask("next", "ctx", scenario(*entries))
+    if restart:
+        fake, adapter, ask = server(tmp_path)
+        async with adapter:
+            await ask("next", "ctx", scenario(*entries))
+    assert removed(fake) == ["job", "job"]
+    assert texts(fake) == ["job", _REMOVED_NOTE + "next"]
+    assert len(fake.pids) == 2
