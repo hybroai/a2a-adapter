@@ -68,7 +68,10 @@ serve_agent(adapter, port=9015)
     or run a command, for example because its model could not be reached, the
     failed request is taken out of the conversation at once, so that omp does
     not do it with the next message. "Try again" and `/retry` then do not work:
-    send the request again. The next message starts with a short note about this.
+    send the request again. The next message starts with a short note about this,
+    so that "retry my last request" makes omp ask for it instead of doing an
+    earlier job again. Only if the server was killed with SIGKILL in between,
+    the note can be missing.
   - Otherwise, or if omp cannot take it out, omp still sees the failed request.
     The next message then starts with a short note that it failed, and omp
     does not run it unasked. To have it done, send it again or ask omp to try

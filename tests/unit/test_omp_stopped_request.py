@@ -462,6 +462,12 @@ async def test_a_failed_request_that_was_worked_on_stays(tmp_path, entries, leaf
     assert len(fake.pids) == 1
 
 
+def test_the_note_says_which_request_was_taken_out():
+    """Else "retry my last request" runs an earlier, finished job again (seen with a real omp)."""
+    assert "the latest request in this conversation" in _REMOVED_NOTE
+    assert "it means that request and not one that is still shown" in _REMOVED_NOTE
+
+
 async def test_each_of_two_failed_requests_is_taken_out(tmp_path):
     """The second is saved where the first was: behind the last answer."""
     fake, adapter, ask = server(tmp_path)
@@ -627,7 +633,7 @@ async def test_the_next_message_waits_for_the_removal(tmp_path):
 
 @pytest.mark.parametrize("restart", [False, True], ids=["idle close", "server restart"])
 async def test_a_failed_request_does_not_come_back_with_a_new_omp(tmp_path, restart):
-    """omp saves the removal only with its next entry: until then its file ends in the request."""
+    """omp was killed before it saved the removal: its file still ends in the request."""
     fake, adapter, ask = server(tmp_path)
     entries = [said("e", "job", "error")], "e"
     async with adapter:

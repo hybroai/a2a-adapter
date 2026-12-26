@@ -172,9 +172,12 @@ turn gives up the conversation's gate, so the next message waits for it. There a
 failed message that has text counts as an answer: that request stays, with
 `_FAILED_NOTE`. omp has ended its own retries by then. If a cancel, a close or
 `_REMOVAL_TIMEOUT` (5 seconds) cuts the removal short, omp may still be moving the
-session, so it is closed, and the next start takes the request out. omp writes the
-new end of the conversation to its file only with the next entry: until then, too,
-the next start takes the request out again.
+session, so it is closed, and the next start takes the request out. omp does not
+write the new end of the conversation to its file at once. If the adapter kills omp
+before the next entry, the file still ends in the request, and the next start takes
+it out again. If omp ends by itself (its server was killed with SIGKILL), it has
+saved the shorter conversation: a new server then finds nothing to take out, and the
+next message gets no note.
 
 Pi and omp run one process and one session per A2A conversation
 (`integrations/_rpc_pool.py`). `RpcPoolAdapter`, the base of both adapters, maps

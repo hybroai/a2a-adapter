@@ -76,15 +76,18 @@ _STDOUT_LIMIT = 10 * 1024 * 1024  # longest JSONL line read from omp
 _DEFAULT_IMAGE_INPUT_LIMIT = 64 * 1024 * 1024
 
 # Used instead of _STOPPED_NOTE and _FAILED_NOTE when the request was taken out of the
-# session; "stopped" then also stands for a request that failed.
-# "Any other": a stopped request that stayed lost its own note if that note stood in the
-# message taken out.
+# session. Without "not one that is still shown", "retry my last request" ran an earlier,
+# finished job again.
+# "Any other": a stopped or failed request that stayed lost its own note if that note stood
+# in the message taken out.
 _REMOVED_NOTE = (
-    "[Note from the server: an earlier request in this conversation was stopped before it was "
-    "finished. It is no longer shown here, and part of it may already have been done. Any other "
-    "stopped request that is still shown is withdrawn too: do not carry it out, continue it or "
-    "repeat it, unless the message below asks for that. Answer the message below. If it refers to "
-    "a request that you cannot see, ask for it to be sent again.]\n\n"
+    "[Note from the server: the latest request in this conversation failed or was stopped before "
+    "it was finished. It is no longer shown here, and part of it may already have been done. If "
+    "the message below asks to retry, repeat or continue something without naming it, it means "
+    "that request and not one that is still shown: run nothing, say that you cannot see it, and "
+    "ask for it to be sent again. Any other stopped or failed request that is still shown is "
+    "withdrawn: do not carry it out, unless the message below names it. Otherwise just answer the "
+    "message below.]\n\n"
 )
 
 
