@@ -259,6 +259,19 @@ class TestBuildCommand:
 
 
 class TestParseInvokeOutput:
+    @pytest.mark.parametrize("char", ["\u2028", "\u2029", "\x85"])
+    @pytest.mark.parametrize("end", ["\n", "\r\n"])
+    def test_unicode_line_breaks_do_not_cut_a_record(self, adapter, char, end):
+        def stdout(*events):
+            return "".join(json.dumps(event, ensure_ascii=False) + end for event in events)
+
+        answer = f"total is 42{char}done"
+        out = stdout(_init(), _delta("Result: "), _delta(answer), _result(""))
+        assert adapter._parse_invoke_output(out, "k").text == f"Result: {answer}"
+
+        failed = stdout(_init(), _result(status="ERROR", error=answer))
+        assert adapter._extract_error(failed) == answer
+
     def test_joins_agent_text_deltas_and_reads_conversation_id(self, adapter):
         out = _stdout(_init(), _delta("Hello "), _delta("world"), _result("Hello world"))
         result = adapter._parse_invoke_output(out, "k")

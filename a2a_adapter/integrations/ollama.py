@@ -24,6 +24,16 @@ from ..base_adapter import AdapterMetadata, BaseA2AAdapter
 logger = logging.getLogger(__name__)
 
 
+async def _lines(resp: httpx.Response) -> AsyncIterator[str]:
+    """Lines cut only at "\\n": ``aiter_lines()`` also cuts at U+2028 and others."""
+    rest = ""
+    async for text in resp.aiter_text():
+        *lines, rest = (rest + text).split("\n")
+        for line in lines:
+            yield line
+    yield rest
+
+
 class OllamaClient:
     """HTTP client for the Ollama API.
 
@@ -109,7 +119,7 @@ class OllamaClient:
                     # Unread here, the body is gone once the block exits.
                     await resp.aread()
                     raise
-                async for line in resp.aiter_lines():
+                async for line in _lines(resp):
                     if not line.strip():
                         continue
                     try:

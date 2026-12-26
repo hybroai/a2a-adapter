@@ -62,6 +62,15 @@ class TreeCliAdapter(BaseA2AAdapter):
         return StreamEvent(text=line)
 
 
+async def spawn_and_wait_for_exit(*args, **kwargs) -> asyncio.subprocess.Process:
+    """``create_subprocess_exec`` on a slow machine: the CLI has exited when it returns."""
+    proc = await asyncio.create_subprocess_exec(*args, **kwargs)
+    async with asyncio.timeout(5):
+        while proc.returncode is None:  # not wait(): that also waits for the pipes
+            await asyncio.sleep(0.01)
+    return proc
+
+
 def pidfile(tmp_path: Path) -> Path:
     return tmp_path / "pids"
 

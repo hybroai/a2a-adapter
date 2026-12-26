@@ -64,6 +64,19 @@ serve_agent(adapter, port=9015)
 - When an omp turn fails, the client gets a generic error. At omp's cost
   cap, that message is the fixed "cost cap" text. omp's message, which
   can hold provider URLs, goes to the server log.
+  - omp goes on running. If the turn failed before omp had written any text
+    or run a command, for example because its model could not be reached, the
+    failed request is taken out of the conversation at once, so that omp does
+    not do it with the next message. "Try again" and `/retry` then do not work:
+    send the request again. The next message starts with a short note about this,
+    so that "retry my last request" makes omp ask for it instead of doing an
+    earlier job again. Only if the server was killed with SIGKILL in between,
+    the note can be missing.
+  - Otherwise, or if omp cannot take it out, omp still sees the failed request.
+    The next message then starts with a short note that it failed, and omp
+    does not run it unasked. To have it done, send it again or ask omp to try
+    again. Once omp was started again, the rules for a stopped request below
+    apply.
 - A cancel aborts the turn, then stops the omp of that conversation with
   every job it still runs, also one that an earlier turn left running. Other
   conversations go on. The next message starts omp again on the same session.
@@ -76,13 +89,13 @@ serve_agent(adapter, port=9015)
     request, with any text omp had begun to write, is taken out of the
     conversation when omp opens the session again, so that omp does not do it
     after all. This also happens after a crash (even one in the first
-    command), after a server restart, and for a request that the provider
-    refused, once omp is started again. The request stays in the session file,
-    on a side branch.
+    command) and after a server restart. The request stays in the session
+    file, on a side branch.
   - To have it done after all, or continued, send the request again: omp no
     longer sees it, and `/retry` finds nothing to retry. What a slash command
-    changed after a refused request, such as the model or plan mode, can be
-    lost with it at a later start of omp (not the model if `--model` is set).
+    changed after a failed request that stayed, such as the model or plan mode,
+    can be lost with it at a later start of omp (not the model if `--model` is
+    set).
   - The next message starts with a short note about this. A message that
     starts with `/`, also a path, is sent unchanged, and the note waits for
     the next other message.
@@ -91,7 +104,8 @@ serve_agent(adapter, port=9015)
     without text, a request followed by `/compact` or `/clear`, and any
     request that omp cannot take out (an older omp, or more than 1 MiB in one
     reply, such as all user text of the session). The note then says that the
-    request was stopped and is withdrawn. A server restart forgets this note.
+    request was stopped and is withdrawn, or that it failed. A server restart
+    forgets this note.
 - Processes run by omp's daemon (`omp ps`) are not stopped. Jobs are
   left running if omp exits on its own.
 - `--model` wins over the model a resumed session recorded. Give it as

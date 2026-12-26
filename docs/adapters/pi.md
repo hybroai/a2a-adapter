@@ -7,6 +7,11 @@ Streaming is supported. Example:
 The result is Pi's last message; earlier ones are sent as progress. See
 [How the reply is sent](../server.md#how-the-reply-is-sent).
 
+Pi repeats a failed model request by itself. If it still gets no answer, the
+task fails, also when Pi had already said something. The client gets a generic
+error. Pi's own message, which can hold provider URLs, goes to the server log;
+with image input on it is left out there too.
+
 ## CLI
 
 ```bash
@@ -87,6 +92,11 @@ note that the previous request was stopped and is withdrawn, so that Pi does
 not answer that request again. This also happens after a crash. A message that starts with
 `/`, also a path, is sent unchanged, and the note waits for the next other
 message. A server restart forgets it.
+
+A message can also fail while Pi goes on running, for example because its model
+cannot be reached. The next message then begins with a note that the previous
+request failed, by the same rules, so that Pi does not run it unasked. To have
+it done, send it again or ask Pi to try again.
 
 A process keeps running if the command that started it has already exited
 (for example `npm run dev &`).

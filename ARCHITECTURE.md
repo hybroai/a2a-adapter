@@ -123,7 +123,8 @@ class BaseA2AAdapter(ABC):
 CLI adapters built on the subprocess runtime (`_run_subprocess` /
 `_run_subprocess_streaming`) start the CLI in its own session on POSIX, so
 cancel, timeout, `close()` and shutdown kill the CLI's whole process group
-(shells, MCP servers, tool processes), not only the direct child. A process
+(shells, MCP servers, tool processes), not only the direct child, also when the
+CLI itself has already exited and left children in the group. A process
 that moves itself into a new session escapes the group, unless the adapter
 sets `_kill_detached_descendants` (Claude Code, Codex and Antigravity do, since
 those CLIs start each tool command outside their own group): on a kill it then
@@ -152,18 +153,37 @@ after the restart. So after a cancel, timeout or crash both adapters put a fixed
 note (`_STOPPED_NOTE`) before the next message of that conversation. Slash
 commands go out unchanged; the note then waits for the next other message, and stays until a turn that
 carried it has finished. It is kept in memory only: a server restart forgets it.
+A turn can also fail while the agent goes on running: its model could not be
+reached, or it gave no text. That request is unanswered too, so the next message
+gets `_FAILED_NOTE` (if omp takes it out, see below, `_REMOVED_NOTE`), by the same
+rules; the process is not closed for it. The same
+holds when omp answered but its last background run failed, since the end of the
+session then waits for an answer. While the agent goes on running, a prompt for
+which it sent no `agent_start` (never sent, refused, or stopped by omp for a
+missing key or its cost cap) is not in the session and leaves no note.
 The note alone does not always stop the model. So when omp opens a saved session
 that ends in requests without an answer (no finished message with text, no command
 result; omp normally hides aborted and failed messages from the model),
-`_remove_stopped_requests` moves the end of the conversation to before them with
-omp's `navigate_tree`, and the next message gets `_REMOVED_NOTE` instead. That reads
+`remove_unanswered_requests` moves the end of the conversation to before them with
+omp's `navigate_tree`, and the next message gets only `_REMOVED_NOTE`. That reads
 only the session, so it also works after a server restart. If omp cannot do it, the
-request stays, with `_STOPPED_NOTE`. Pi's RPC has no such command.
+request stays, with the note it had. Pi's RPC has no such command.
+The same is done right after a turn failed while omp goes on running, before the
+turn gives up the conversation's gate, so the next message waits for it. There a
+failed message that has text counts as an answer: that request stays, with
+`_FAILED_NOTE`. omp has ended its own retries by then. If a cancel, a close or
+`_REMOVAL_TIMEOUT` (5 seconds) cuts the removal short, omp may still be moving the
+session, so it is closed, and the next start takes the request out. omp does not
+write the new end of the conversation to its file at once. If the adapter kills omp
+before the next entry, the file still ends in the request, and the next start takes
+it out again. If omp ends by itself (its server was killed with SIGKILL), it has
+saved the shorter conversation: a new server then finds nothing to take out, and the
+next message gets no note.
 
 Pi and omp run one process and one session per A2A conversation
 (`integrations/_rpc_pool.py`). `RpcPoolAdapter`, the base of both adapters, maps
 a context to a conversation object (`_PiConversation`, `_OmpConversation`), which
-owns the process, the turn gate and the stopped-request note:
+owns the process, the turn gate and the unanswered-request note:
 
 - The session name is a digest of the `contextId` (`digest_name`): Pi's
   `--session-id`, or a folder in omp's `session_dir`. So no list is stored, and a
@@ -182,13 +202,21 @@ owns the process, the turn gate and the stopped-request note:
   the least recently used ones without a turn or process are dropped. That loses
   their note, never their session.
 
+Pi repeats a failed model request by itself. So an assistant message that ended
+with an error (`stopReason` in `message_end`) fails the task, also when text was
+already sent, unless Pi says something after it and that message ends well.
+Pi's `errorMessage` is part of the error, which only the server log shows by
+default; image mode drops it. Pi keeps running, and the adapter does not send
+the prompt again.
+
 A cancel that finds no running CLI queues a per-task marker; the executor
 calls `_release_task(task_id)` once the task's `execute()` and `cancel()`
 have both finished, so unconsumed markers do not pile up. Adapters that keep
 their own per-task cancel markers (Pi, omp, DeepSeek Harness) override it.
 `timeout` bounds the whole run for both invoke and stream (a streaming CLI
 that keeps printing still stops at the deadline; omp then gets up to 2 more
-seconds to settle its `abort`). The stale-session retry
+seconds to settle its `abort`, and up to `_REMOVAL_TIMEOUT` to take out a request
+that failed). The stale-session retry
 gets a fresh budget for ordinary text turns. Image and file turns instead
 share one deadline across validation, acquisition/startup, model checks,
 execution and any permitted retry.

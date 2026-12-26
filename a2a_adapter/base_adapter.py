@@ -48,6 +48,14 @@ _STOPPED_NOTE = (
     "was finished, and it is withdrawn. Do not carry it out, continue it or repeat it, unless "
     "the message below asks for that. Answer the message below.]\n\n"
 )
+# The same for a request that failed while the agent went on running, for example because
+# its model could not be reached: nobody withdrew it, and the client may ask to try again.
+# omp takes the request out if it had not started on it (_REMOVED_NOTE).
+_FAILED_NOTE = (
+    "[Note from the server: the previous request in this conversation failed before it was "
+    "finished. Do not carry it out, continue it or repeat it, unless the message below asks for "
+    "that. Answer the message below.]\n\n"
+)
 
 # ──── Process-tree management ────
 #
@@ -97,16 +105,24 @@ def _register_own_group(proc: Process) -> None:
     """Record ``proc`` as a process-group leader we may ``killpg``.
 
     Only a real ``asyncio.subprocess.Process`` that leads its own group
-    (``pgid == pid``) is recorded.
+    (``pgid == pid``) is recorded, or one that has already exited and left
+    members in its group. While any member lives, neither the group ID nor
+    the PID can be reused.
     """
     global _atexit_registered
     if os.name != "posix" or not isinstance(proc, Process):
         return
     try:
-        if os.getpgid(proc.pid) != proc.pid:
+        # Reaped and yet found: another process has the PID, so our group is gone.
+        if os.getpgid(proc.pid) != proc.pid or proc.returncode is not None:
             return
-    except (ProcessLookupError, PermissionError):
+    except PermissionError:
         return
+    except ProcessLookupError:  # exited (on macOS also when not yet reaped)
+        try:
+            os.killpg(proc.pid, 0)
+        except OSError:  # empty, or the ID is someone else's
+            return
     _OWN_GROUPS.add(proc)
     if not _atexit_registered:
         atexit.register(_kill_own_groups_at_exit)

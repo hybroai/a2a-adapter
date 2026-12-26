@@ -97,7 +97,7 @@ class RpcPoolAdapter(BaseA2AAdapter):
         return self._conversations[name]
 
     def _forget_old_conversations(self) -> None:
-        """Over the cap only the stopped-request note is lost: the name finds the session."""
+        """Over the cap only the unanswered-request note is lost: the name finds the session."""
         excess = len(self._conversations) - self._MAX_SESSIONS
         if excess > 0:
             unused = (n for n, c in self._conversations.items() if not c.turns and c._rpc is None)

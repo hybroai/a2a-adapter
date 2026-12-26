@@ -12,8 +12,9 @@ from a2a_adapter.integrations.pi import (
     PiProcessLostError,
     PiRpcError,
     PiRpcProcess,
+    PiTurnAbortedError,
 )
-from tests.omp_fake import MESSAGES, START, frames, new_messages
+from tests.omp_fake import MESSAGES, SETTLED, START, ended, frames, new_messages, pi_failure
 
 
 class QueueReader:
@@ -1065,6 +1066,76 @@ async def test_a_blank_line_separates_the_agents_messages(tmp_path, events, piec
 
 def test_an_image_turn_keeps_who_began_a_message():
     assert PiRpcProcess._safe_event(START)["message"]["role"] == "assistant"
+
+
+# ── How the turn ended ───────────────────────────────────────
+
+_LOST = "Connection error.: Proxy response (502)"
+_COMMAND = [START, "I'll run it.", ended("toolUse")]
+_ANSWER = [START, "done", ended("stop")]
+
+
+async def _run_turn(tmp_path, *turns: list) -> list[tuple[str, Exception | None]]:
+    """The text and the error of each turn, all on one Pi process."""
+    script: list[dict] = []
+    process = _prompt_process(script)
+    rpc = _rpc(tmp_path)
+    results = []
+    with patch("a2a_adapter.integrations.pi.create_subprocess_exec", return_value=process):
+        await rpc.start()
+        for turn in turns:
+            script[:] = [*frames(turn), SETTLED]
+            text, error = "", None
+            try:
+                async for piece in rpc.prompt("go"):
+                    text += piece
+            except PiRpcError as raised:
+                error = raised
+            results.append((text, error))
+        assert rpc.is_running
+        await rpc.close()
+    return results
+
+
+@pytest.mark.parametrize(
+    ("events", "text"),
+    [
+        (
+            [*_COMMAND, *pi_failure(_LOST, retry=True), *pi_failure(_LOST)],
+            "I'll run it.",
+        ),
+        ([*pi_failure(_LOST, "one\ntwo\nse")], "one\ntwo\nse"),
+        ([*pi_failure(_LOST)], ""),
+        ([*pi_failure(_LOST, "ha", retry=True), START, " \n", ended("stop")], "ha"),
+        ([*pi_failure(_LOST, retry=True), START, "\n\n", ended("stop")], "\n\n"),
+    ],
+    ids=["after-a-command", "in-the-answer", "before-any-text", "empty-retry", "blank-retry"],
+)
+async def test_a_failure_with_no_answer_after_it_fails_the_turn(tmp_path, events, text):
+    failed, after = await _run_turn(tmp_path, events, _ANSWER)
+    assert failed[0] == text
+    assert _LOST in str(failed[1])
+    assert after == ("done", None)
+
+
+async def test_a_turn_that_a_retry_saved_completes(tmp_path):
+    events = [*_COMMAND, *pi_failure(_LOST, "do", retry=True), *_ANSWER]
+    events.append({"type": "auto_retry_end", "success": True, "attempt": 1})
+    assert await _run_turn(tmp_path, events) == [("I'll run it.\n\ndo\n\ndone", None)]
+
+
+async def test_a_turn_whose_last_message_was_aborted_is_an_abort(tmp_path):
+    events = [START, "par", ended("aborted", "Request was aborted")]
+    [(text, error)] = await _run_turn(tmp_path, events)
+    assert text == "par"
+    assert isinstance(error, PiTurnAbortedError)
+
+
+async def test_other_messages_do_not_hide_the_failure(tmp_path):
+    """Only an assistant message ends with a stop reason; the others are no answer."""
+    others = [{"type": "message_end", "message": m} for m in ({"role": "custom"}, None)]
+    [(_, error)] = await _run_turn(tmp_path, [*_COMMAND, *pi_failure(_LOST), *others])
+    assert _LOST in str(error)
 
 
 # ── Turn timeout ─────────────────────────────────────────────

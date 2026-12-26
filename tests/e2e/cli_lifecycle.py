@@ -10,9 +10,17 @@ import sys
 import uuid
 from pathlib import Path
 
-from a2a_adapter.base_adapter import _STOPPED_NOTE
+from a2a_adapter.base_adapter import _FAILED_NOTE, _STOPPED_NOTE
 from a2a_adapter.integrations._rpc_pool import digest_name
-from tests.omp_fake import FAKE_SCRIPT, FakeOmp
+from tests.omp_fake import (
+    FAKE_SCRIPT,
+    SETTLED,
+    START,
+    FakeOmp,
+    ended,
+    frames,
+    pi_failure,
+)
 
 from .contracts import (
     expect_card,
@@ -32,11 +40,15 @@ from .harness import (
     cli_args,
     client_for,
     expect,
+    final_status,
     is_alive,
     send,
     status_text,
     stream,
+    streamed_text,
 )
+
+_LOST_MODEL = "Connection error.: http://user:secret@proxy.test"
 
 
 def rpc_executable(ws: Workspace, fake: FakeOmp) -> Path:
@@ -112,6 +124,10 @@ def _fake_pi(ws: Workspace) -> FakeOmp:
     # The JSONL commands and deltas are shared. Pi has no unsolicited ready frame
     # and ends turns with agent_settled rather than omp's prompt_result.
     settled = {"frame": {"type": "agent_settled"}}
+    begun = [START, "I'll run it.", ended("toolUse"), *pi_failure(_LOST_MODEL, "al", retry=True)]
+    lost = [*begun, *pi_failure(_LOST_MODEL), SETTLED]
+    saved = [*begun, START, "all clear", ended("stop"), SETTLED]
+    lost_turn = [{"reply": {}}, *({"frame": frame} for frame in frames(lost))]
     return FakeOmp(
         ws.root / "pi",
         {
@@ -125,6 +141,9 @@ def _fake_pi(ws: Workspace) -> FakeOmp:
                     {"hang": True},
                 ],
                 "crash": [{"reply": {}}, {"exit": 3}],
+                "lost": lost_turn,
+                _FAILED_NOTE + "lost": lost_turn,
+                "saved": [{"reply": {}}, *({"frame": frame} for frame in frames(saved))],
                 "hold": [{"reply": {}}, {"delta": "held "}, {"until_file": "go"}, {"delta": "on"}]
                 + [settled],
                 # Never quiet for a full timeout, but the whole turn must time out.
@@ -180,6 +199,25 @@ async def scenario_pi(ws: Workspace) -> None:
             prompts = [frame["message"] for frame in fake.received("prompt")]
             expect(prompts.count("crash") == 1, f"unexpected crash attempts: {prompts}")
             expect(len(fake.pids) == starts + 1, f"expected one restart: {fake.pids}")
+
+        async with check("pi: a turn that lost its model fails once; a retry of Pi's saves it"):
+            pid = fake.pid
+            await expect_failure(client, "lost", context_id=context)
+            events: list = []
+            await stream(client, "lost", events, context_id=context)
+            status = final_status(events)
+            expect(status["state"] == "TASK_STATE_FAILED", f"state {status}")
+            expect(_LOST_MODEL not in str(events), f"the client got Pi's error: {events}")
+            text = streamed_text(events)  # of the last message that had any
+            expect(text == "al", f"the sent text did not stay: {text!r}")
+            expect(_LOST_MODEL in server.log_path.read_text(), "the log does not say why")
+            for text in ("after lost", "saved", "after saved"):
+                await expect_reply(client, text, "all clear", context_id=context)
+            prompts = [frame["message"] for frame in fake.received("prompt")]
+            want = ["lost", _FAILED_NOTE + "lost", _FAILED_NOTE + "after lost"]
+            want += ["saved", "after saved"]
+            expect(prompts[-5:] == want, f"the failed request was not named once: {prompts}")
+            expect(fake.pid == pid, "Pi was restarted")
 
         async with check("pi: a busy turn times out and retires the process"):
             pid = fake.pid

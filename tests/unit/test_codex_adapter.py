@@ -15,7 +15,7 @@ import sys
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from a2a_adapter.integrations.codex import CodexAdapter
+from a2a_adapter.integrations.codex import CodexAdapter, _missing_thread
 from a2a_adapter.base_adapter import CommandResult, ParseResult, default_state_dir
 from a2a_adapter.exceptions import CancelledByAdapterError
 from a2a_adapter.loader import load_adapter
@@ -431,6 +431,28 @@ class TestPromptNeverParsedAsArgs:
 
 
 class TestParseResult:
+    @pytest.mark.parametrize("char", ["\u2028", "\u2029", "\x85"])
+    @pytest.mark.parametrize("end", ["\n", "\r\n"])
+    def test_unicode_line_breaks_do_not_cut_a_record(self, adapter, char, end):
+        def stdout(*events):
+            return "".join(json.dumps(event, ensure_ascii=False) + end for event in events)
+
+        answer = f"total is 42{char}done"
+        result = adapter._parse_invoke_output(
+            stdout(
+                _thread_started_event("t"),
+                _item_completed_event("I will run it."),
+                _item_completed_event(answer),
+            ),
+            "ctx-1",
+        )
+        assert result.text.messages == ("I will run it.", answer)
+
+        assert adapter._extract_error(stdout(_turn_failed_event(answer))) == answer
+
+        missing = f"no rollout found for thread id old{char}"
+        assert _missing_thread(stdout(_turn_failed_event(missing)), "", "old")
+
     def test_thread_started_extracts_thread_id(self, adapter):
         stdout = "\n".join(
             [

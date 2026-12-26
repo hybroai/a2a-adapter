@@ -27,7 +27,13 @@ async def adapter(request, tmp_path):
         yield "last"
 
     rpc = SimpleNamespace(
-        is_running=True, removed_request=False, start=AsyncMock(), close=AsyncMock(), prompt=prompt
+        is_running=True,
+        removed_request=False,
+        run_started=True,
+        start=AsyncMock(),
+        close=AsyncMock(),
+        prompt=prompt,
+        remove_unanswered_requests=AsyncMock(return_value=False),
     )
     async with request.param(
         str(tmp_path), cli_args=["--no-extensions"], image_input=True, _rpc_factory=lambda: rpc

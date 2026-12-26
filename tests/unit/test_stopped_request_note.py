@@ -25,7 +25,7 @@ class ScriptedRpc:
         self.module = module
         self.sent = sent
         self.is_running = False
-        self.removed_request = False
+        self.removed_request = self.run_started = False
 
     def error(self, name: str, *args, **kwargs) -> Exception:
         return getattr(self.module, self.names + name)(*args, **kwargs)
@@ -44,6 +44,7 @@ class ScriptedRpc:
     async def prompt(self, message: str, **kwargs):
         self.sent.append(message)
         text = message.removeprefix(_STOPPED_NOTE)
+        self.run_started = not text.startswith("refused")
         try:
             yield "text"
         except (asyncio.CancelledError, GeneratorExit):
@@ -59,8 +60,8 @@ class ScriptedRpc:
         if text.startswith("crash"):
             self.is_running = False
             raise self.error("ProcessLostError", "exited", accepted=True)
-        if text.startswith("error"):  # the agent reports it and keeps running
-            raise self.error("RpcError", "provider error")
+        if text.startswith("refused"):  # never accepted; the agent keeps running
+            raise self.error("CommandError", "rejected")
         if text.startswith("exit"):  # the answer is complete, then the agent exits
             self.is_running = False
 
@@ -129,7 +130,7 @@ async def run(adapter, text: str) -> None:
         await adapter.cancel(context=context)
         with pytest.raises(CancelledByAdapterError):
             await stream.__anext__()
-    elif text.startswith(("timeout", "crash", "error")):
+    elif text.startswith(("timeout", "crash", "refused")):
         with pytest.raises(RuntimeError):
             await stream.__anext__()
     else:
@@ -184,10 +185,10 @@ async def test_no_note_after_a_finished_answer(adapter, sent):
     assert sent == ["exit", "second"]
 
 
-async def test_no_note_after_an_error_that_did_not_stop_the_agent(adapter, sent):
-    for text in ("error", "second"):
+async def test_no_note_after_a_message_that_the_agent_refused(adapter, sent):
+    for text in ("refused", "second"):
         await run(adapter, text)
-    assert sent == ["error", "second"]
+    assert sent == ["refused", "second"]
 
 
 async def test_a_slash_command_stays_as_it_is_and_the_note_waits(adapter, sent):
@@ -203,9 +204,9 @@ async def test_a_second_stopped_message_gives_one_note(adapter, sent):
 
 
 async def test_the_note_is_kept_until_an_answer_was_finished(adapter, sent):
-    for text in ("cancel", "error", "second", "third"):
+    for text in ("cancel", "refused", "second", "third"):
         await run(adapter, text)
-    assert sent == ["cancel", _STOPPED_NOTE + "error", _STOPPED_NOTE + "second", "third"]
+    assert sent == ["cancel", _STOPPED_NOTE + "refused", _STOPPED_NOTE + "second", "third"]
 
 
 async def test_a_message_with_an_image_carries_the_note(adapter, sent, monkeypatch):

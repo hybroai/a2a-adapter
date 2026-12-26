@@ -106,14 +106,14 @@ class TestClientStream:
     @pytest.mark.asyncio
     async def test_chat_stream_success(self, client):
         lines = [
-            json.dumps({"message": {"content": "Hello"}, "done": False}),
-            json.dumps({"message": {"content": " world"}, "done": False}),
+            json.dumps({"message": {"content": "Hello"}, "done": False}) + "\n",
+            json.dumps({"message": {"content": " world"}, "done": False}) + "\n",
             json.dumps({"message": {"content": ""}, "done": True}),
         ]
 
         mock_response = AsyncMock()
         mock_response.raise_for_status = MagicMock()
-        mock_response.aiter_lines = MagicMock(return_value=_async_iter(lines))
+        mock_response.aiter_text = MagicMock(return_value=_async_iter(lines))
         mock_response.__aenter__ = AsyncMock(return_value=mock_response)
         mock_response.__aexit__ = AsyncMock(return_value=False)
 
@@ -333,6 +333,23 @@ class TestChatStreamErrors:
     async def test_non_dict_lines_are_skipped(self, line):
         client = _streaming_client(_ndjson(_TOKEN, line, _DONE))
         assert await self._collect(client) == ["partial"]
+
+    @pytest.mark.parametrize("char", ["\u2028", "\u2029", "\x85"])
+    @pytest.mark.parametrize("size", [1, 1000])
+    async def test_unicode_line_breaks_do_not_cut_a_record(self, char, size):
+        records = [{"message": {"content": f"a{char}b"}, "done": False}, _DONE]
+        # No newline after the last record; size 1 also cuts inside a character.
+        body = "\r\n".join(json.dumps(r, ensure_ascii=False) for r in records).encode()
+
+        async def network():
+            for start in range(0, len(body), size):
+                yield body[start : start + size]
+
+        client = OllamaClient(model="llama3.2")
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, content=network()))
+        )
+        assert await self._collect(client) == [f"a{char}b"]
 
     async def test_a_null_message_is_skipped(self):
         client = _streaming_client(_ndjson({"message": None}, _TOKEN, _DONE))

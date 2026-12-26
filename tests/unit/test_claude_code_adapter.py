@@ -396,6 +396,24 @@ class TestPromptViaStdin:
 
 
 class TestParseInvokeOutput:
+    @pytest.mark.parametrize("char", ["\u2028", "\u2029", "\x85"])
+    @pytest.mark.parametrize("end", ["\n", "\r\n"])
+    def test_unicode_line_breaks_do_not_cut_a_record(self, adapter, char, end):
+        def stdout(*events):
+            return "".join(json.dumps(event, ensure_ascii=False) + end for event in events)
+
+        answer = f"total is 42{char}done"
+        result = adapter._parse_invoke_output(
+            stdout(_assistant_event("I will run it."), _assistant_event(answer)), "ctx-1"
+        )
+        assert result.text == f"I will run it.\n\n{answer}"
+
+        failed = {"type": "result", "is_error": True, "result": answer}
+        assert adapter._extract_error(stdout(failed)) == answer
+
+        missing = f"No conversation found with session ID: old{char}"
+        assert adapter._is_stale_session_error(stdout(_error_event(missing)), "")
+
     def test_assistant_events(self, adapter):
         stdout = "\n".join(
             [
@@ -1807,6 +1825,7 @@ class TestStaleSessionRetry:
             _tool_progress_event(),
             _tool_use_summary_event(),
             _subagent_event("64"),
+            _assistant_event("Working\u2028on it"),
         ],
         ids=[
             "assistant_text",
@@ -1815,6 +1834,7 @@ class TestStaleSessionRetry:
             "tool_progress",
             "tool_use_summary",
             "subagent_text",
+            "text_with_a_unicode_line_break",
         ],
     )
     async def test_invoke_no_retry_after_work_on_zero_exit_stale_result(self, adapter, work_event):
@@ -1835,7 +1855,7 @@ class TestStaleSessionRetry:
             if len(calls) == 1:
                 stdout = "\n".join(
                     [
-                        json.dumps(work_event),
+                        json.dumps(work_event, ensure_ascii=False),
                         json.dumps(
                             {
                                 "type": "result",

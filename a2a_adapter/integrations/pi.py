@@ -22,6 +22,7 @@ from .._image_input import (
 )
 from ..base_adapter import (
     AdapterMetadata,
+    _FAILED_NOTE,
     _ONE_CONVERSATION,
     _STOPPED_NOTE,
     _MessageTexts,
@@ -107,6 +108,17 @@ class _ProcessExitedError(PiRpcError):
     """Internal process-exit signal used by pending requests and event readers."""
 
 
+def _message_error(message: dict[str, Any]) -> PiRpcError | None:
+    """The error an assistant message ended with; None when it is complete."""
+    reason = message.get("stopReason")
+    if reason == "aborted":
+        return PiTurnAbortedError("Pi turn was aborted")
+    if reason == "error":
+        detail = str(message.get("errorMessage") or "").strip()
+        return PiRpcError(f"Pi turn failed: {detail}" if detail else "Pi turn failed")
+    return None
+
+
 class _ImageTurn:
     def __init__(self, expected: int, deadline: float | None) -> None:
         self.expected = expected
@@ -174,6 +186,7 @@ class PiRpcProcess:
         self._closing = False
         self._close_task: asyncio.Task[None] | None = None
         self._turn_active = False
+        self.run_started = False  # the last prompt is in the session: Pi began to work on it
         self._stderr_tail: deque[bytes] = deque(maxlen=64)
 
     @property
@@ -334,6 +347,7 @@ class PiRpcProcess:
         image_state = _ImageTurn(len(images), deadline) if image_turn else None
         loop = asyncio.get_running_loop()
         self._turn_active = True
+        self.run_started = False
         self._image_turn = image_state
         accepted = False
         turn_error: PiRpcError | None = None
@@ -416,23 +430,25 @@ class PiRpcProcess:
                         raise self._process_lost(event, accepted=accepted) from event
 
                     event_type = event.get("type")
-                    if event_type == "message_update":
+                    if event_type == "agent_start":
+                        self.run_started = True
+                    elif event_type == "message_update":
                         delta = event.get("assistantMessageEvent", {})
-                        delta_type = delta.get("type")
-                        if delta_type == "text_delta":
+                        if delta.get("type") == "text_delta":
                             text = delta.get("delta", "")
                             if text and (piece := texts.add(str(text))):
+                                if piece.strip():
+                                    turn_error = None
                                 yield piece
-                        elif delta_type == "error":
-                            reason = str(delta.get("reason", "error"))
-                            if reason == "aborted":
-                                turn_error = PiTurnAbortedError("Pi turn was aborted")
-                            else:
-                                turn_error = PiRpcError(f"Pi assistant stream failed: {reason}")
                     elif event_type == "message_start":
                         begun = event.get("message")
                         if isinstance(begun, dict) and begun.get("role") == "assistant":
                             texts.start()
+                    elif event_type == "message_end":
+                        # Pi retries by itself: an error stands until it says more.
+                        done = event.get("message")
+                        if isinstance(done, dict) and done.get("role") == "assistant":
+                            turn_error = _message_error(done) or turn_error
                     elif event_type == "agent_settled":
                         if turn_error:
                             raise turn_error
@@ -620,8 +636,6 @@ class PiRpcProcess:
                 safe: dict[str, Any] = {"type": event.get("type")}
                 if event.get("type") == "text_delta":
                     safe["delta"] = event.get("delta", "")
-                elif event.get("type") == "error":
-                    safe["reason"] = "aborted" if event.get("reason") == "aborted" else "error"
                 return {"type": kind, "assistantMessageEvent": safe}
             return {"type": kind}
         if kind == "message_start":
@@ -641,6 +655,11 @@ class PiRpcProcess:
                     "type": kind,
                     "message": {"role": message.get("role"), "image_count": count},
                 }
+        if kind == "message_end":
+            message = value.get("message")
+            if isinstance(message, dict):
+                kept = {key: message.get(key) for key in ("role", "stopReason")}
+                return {"type": kind, "message": kept}
         return {"type": kind} if isinstance(kind, str) else {}
 
     async def _read_stderr(self) -> None:
@@ -801,7 +820,8 @@ class PiAdapter(RpcPoolAdapter):
     A cancel or a turn timeout stops the conversation's process; the next request
     starts Pi again on the same session. Its message then starts with a fixed note
     that the previous request was stopped (also after a crash), unless it is a slash
-    command: Pi would answer that request again.
+    command: Pi would answer that request again. After a turn that failed while Pi went
+    on running, the note says that the previous request failed.
 
     ``session_id`` fixes one session, for one conversation: other contexts are
     refused. ``enforce_single_context=False`` lets all contexts share one session.
@@ -914,7 +934,7 @@ class PiAdapter(RpcPoolAdapter):
 
 
 class _PiConversation:
-    """One A2A conversation: its Pi process, its turns and its stopped-request note.
+    """One A2A conversation: its Pi process, its turns and its unanswered-request note.
 
     Turns are serialized: a process runs one at a time. ``PiAdapter`` says which
     session this is, when a turn may run and when an idle process is closed.
@@ -931,7 +951,7 @@ class _PiConversation:
         self._checking_task_id: str | None = None
         self._checking_request: asyncio.Task | None = None
         self._bound_context_id: str | None = None
-        self._note_stopped = False  # the next message must name the stopped request
+        self._pending_note = ""  # tells the next message of an unanswered request
 
     async def stream(
         self, user_input: str, context_id: str | None, context: Any
@@ -985,9 +1005,9 @@ class _PiConversation:
                     raise CancelledByAdapterError(f"Task {task_id} was cancelled")
 
             # A slash command must stay first in its message: the note waits.
-            noted = self._note_stopped and not starts_with_slash_command(user_input)
+            noted = not starts_with_slash_command(user_input)
             if noted:
-                user_input = _STOPPED_NOTE + user_input
+                user_input = self._pending_note + user_input
             inner = (
                 rpc.prompt(
                     user_input,
@@ -1003,9 +1023,9 @@ class _PiConversation:
                     async for chunk in inner:
                         produced = True
                         yield chunk
-                    finished = True
-                    if noted:
-                        self._note_stopped = False
+                    finished = produced
+                    if finished and noted:
+                        self._pending_note = ""
                 except (PiCommandTimeoutError, PiTurnTimeoutError):
                     if image_blocks:
                         raise AgentTimeoutError(
@@ -1039,9 +1059,13 @@ class _PiConversation:
             finally:
                 self._active_task_id = None
                 self._adapter._cancelled_tasks.discard(task_id)
-                if lost or not rpc.is_running:
-                    if not finished:
-                        self._note_stopped = True
+                ended = lost or not rpc.is_running
+                # Its request is unanswered in the session. A slash command leaves a
+                # waiting note as it is.
+                if not finished and (ended or rpc.run_started):
+                    if noted or not self._pending_note:
+                        self._pending_note = _STOPPED_NOTE if ended else _FAILED_NOTE
+                if ended:
                     # Kills what Pi left in its process group.
                     await self._close_rpc(rpc)
             if not produced:
