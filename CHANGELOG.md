@@ -8,6 +8,65 @@ Conventional Commits. Earlier entries follow
 [Keep a Changelog](https://keepachangelog.com/). This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0](https://github.com/hybroai/a2a-adapter/compare/v0.4.11...v0.5.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* **executor:** the result of Claude Code, Codex, DeepSeek Harness, Pi and omp is only the agent's last message. Read earlier messages from the working status messages or the task's history, and let an artifact update without append replace the text before it.
+* **omp,pi:** Pi and omp conversations start with new sessions after the upgrade. `a2a-adapter pi --session-id a2a-pi-agent` continues the old Pi session for one conversation. The old omp session stays on disk; only `OmpAdapter(enforce_single_context=False)` opens it. Python calls without a context_id no longer share one session.
+
+### Features
+
+* **executor:** return only the agent's last message as the result ([96a029b](https://github.com/hybroai/a2a-adapter/commit/96a029b3f066371355e011c27878ece20e841c88))
+* **omp,pi:** one agent session per A2A conversation ([72815c4](https://github.com/hybroai/a2a-adapter/commit/72815c4525131ddf70866065690ffa0645d072df))
+
+
+### Bug Fixes
+
+* **antigravity:** tell the client why a message is too long ([8f3df64](https://github.com/hybroai/a2a-adapter/commit/8f3df644f8c6971a67e7a271e96425db7073a3c8))
+* **claude,codex:** keep the session of a stopped first message ([eaca5d6](https://github.com/hybroai/a2a-adapter/commit/eaca5d6566e5ad7afdeea968037aa1b068b53b6c))
+* **claude:** do not send a subagent's text as the agent's ([329fcc6](https://github.com/hybroai/a2a-adapter/commit/329fcc62d1a240be477ddcaf164a95683477ccb4))
+* **cli:** stop commands claude, codex and pi run outside their process group ([f9ee4ec](https://github.com/hybroai/a2a-adapter/commit/f9ee4ec70f73f4ee8d8bcd0efc7b8d7adac7371c))
+* **codex,claude,antigravity,ollama:** split agent output only at newlines ([5d2dbcd](https://github.com/hybroai/a2a-adapter/commit/5d2dbcde8d61b488d34d29f64426fa780b38923a))
+* **codex:** do not run a started text turn again ([86fc2b6](https://github.com/hybroai/a2a-adapter/commit/86fc2b63f7652f62f1817060b881d67a9e599115))
+* **deps:** require a2a-sdk 1.4 ([e7dd323](https://github.com/hybroai/a2a-adapter/commit/e7dd323da27bb8ad49f49b91592951acfb905dfc))
+* **executor:** keep the user's message in task history ([b84f20b](https://github.com/hybroai/a2a-adapter/commit/b84f20ba0511b41606ad54acda3fe2cf8453c124))
+* **executor:** send each streamed piece at once ([2b224ff](https://github.com/hybroai/a2a-adapter/commit/2b224ff9cca9cbf86f5febc2b5e9ca19981e1fdb))
+* keep cancels, timeouts and follow-up messages correct with real agents ([112e23f](https://github.com/hybroai/a2a-adapter/commit/112e23fa252452a309504798844b99336de088b7))
+* **omp,pi:** do not answer a stopped request again ([a8df56a](https://github.com/hybroai/a2a-adapter/commit/a8df56a93293dc285355591069c5ca4f01fc1bd9))
+* **omp,pi:** do not run a failed request with the next message ([1c71c23](https://github.com/hybroai/a2a-adapter/commit/1c71c23b0dfd8d50720aeac4845e455e2fe186f5))
+* **omp,pi:** do not run a stopped request with the next message ([aea2f53](https://github.com/hybroai/a2a-adapter/commit/aea2f5326ad673ae96647f49883500f9d5421563))
+* **omp,pi:** put a blank line between the agent's messages ([ebc651f](https://github.com/hybroai/a2a-adapter/commit/ebc651fad14eafc487b1a96b52bdc1e8a3f4b55b))
+* **omp,pi:** wait for a closing process before starting the next ([2e30a58](https://github.com/hybroai/a2a-adapter/commit/2e30a58f7acf53832478b64bec3663b8b9fad755))
+* **omp:** abort a timed-out turn before killing omp ([42ad4ce](https://github.com/hybroai/a2a-adapter/commit/42ad4cef3a8deeb7afb8aea6e016601fbf6bdd57))
+* **omp:** do not hang on a damaged session ([e77d53a](https://github.com/hybroai/a2a-adapter/commit/e77d53a51162798c17738363a7211eed59b9a176))
+* **omp:** forget a request that failed before it started ([cda2e05](https://github.com/hybroai/a2a-adapter/commit/cda2e05c4cb9a51a79ea736d7cd94631b4449ce4))
+* **omp:** say that the removed request was the latest one ([9fb41f6](https://github.com/hybroai/a2a-adapter/commit/9fb41f6906eb3de0d62bb1beee9036c6df971f96))
+* **omp:** stop omp and its background jobs on every cancel ([77c96fc](https://github.com/hybroai/a2a-adapter/commit/77c96fc4cf5bafedde26cdce98b428b119a849b1))
+* **pi,omp:** tell the client why a second conversation is refused ([55400b9](https://github.com/hybroai/a2a-adapter/commit/55400b9d14b6926e14fd7a54efe6133114bcba1e))
+* **pi:** fail a turn that ended with a model error ([f5e15df](https://github.com/hybroai/a2a-adapter/commit/f5e15df40dee47102450b1097336d1f4d2a7fb7c))
+* **pi:** stop processes that a command moved to another group ([12783fe](https://github.com/hybroai/a2a-adapter/commit/12783fe294bdf74e3a677653ad20a3824e1cfe75))
+* **runtime:** kill the group of a CLI that exits at once ([5a33cc7](https://github.com/hybroai/a2a-adapter/commit/5a33cc7b0ec15adbc36938b06c2b2f9c9487e04d))
+* **server:** answer method not found for 0.3 names sent as A2A 1.x ([22e7247](https://github.com/hybroai/a2a-adapter/commit/22e724738f53b8a55a0fb46181041641fcc26803))
+* **server:** let running streams finish on SIGTERM ([f819658](https://github.com/hybroai/a2a-adapter/commit/f81965854315b9bb6008ce2dc67a8a32265693d9))
+* **server:** refuse a message to a task that is still running ([a175c1f](https://github.com/hybroai/a2a-adapter/commit/a175c1fb22fdb6b9370ad1de188abe93c67f6ed3))
+* **server:** refuse an inline push config when push is off ([f3d7dec](https://github.com/hybroai/a2a-adapter/commit/f3d7decd4d2d3312a38a8e4a3ac44fe675b05806))
+* **server:** refuse unsupported attachments before a task exists ([8a52f54](https://github.com/hybroai/a2a-adapter/commit/8a52f545d80512ee689810f066dd886fcc43038c))
+* **server:** send no reply to JSON-RPC notifications ([ceff870](https://github.com/hybroai/a2a-adapter/commit/ceff870e5e312f9d4b621bc132618f6a77b05ab1))
+* stop failed requests from running again, and other agent output fixes ([e4504e7](https://github.com/hybroai/a2a-adapter/commit/e4504e7941de98d3745df96c9df7d01761be1f14))
+
+
+### Performance Improvements
+
+* **adapter:** stop reading lines once the session is saved ([adb26fa](https://github.com/hybroai/a2a-adapter/commit/adb26faee38f41d5aa0c0cd2e069004b59021d0a))
+
+
+### Documentation
+
+* a request without a contextId starts a new session ([f0fee20](https://github.com/hybroai/a2a-adapter/commit/f0fee20264f8ff8c916171a06e3f812aaef450f8))
+* **omp,pi:** correct memory, slash commands and shutdown ([701be12](https://github.com/hybroai/a2a-adapter/commit/701be12215ad2b3b8626f6d62b2533c768b1472c))
+
 ## [0.4.11](https://github.com/hybroai/a2a-adapter/compare/v0.4.10...v0.4.11) (2026-12-24)
 
 
