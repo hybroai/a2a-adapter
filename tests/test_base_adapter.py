@@ -716,8 +716,11 @@ class TestProcessTreeKill:
             assert await adapter.invoke("hi") == "ok"
         assert spawn.call_args.kwargs.get("start_new_session") is True
 
+    @pytest.mark.parametrize("at_once", [False, True], ids=["later", "before the spawn returns"])
     @pytest.mark.parametrize("streaming", [False, True])
-    async def test_cancel_after_leader_exited_kills_grandchild(self, tmp_path, streaming):
+    async def test_cancel_after_leader_exited_kills_grandchild(
+        self, tmp_path, monkeypatch, streaming, at_once
+    ):
         from a2a_adapter.exceptions import CancelledByAdapterError
         from tests.process_helpers import (
             LEADER_EXITS_SCRIPT,
@@ -725,10 +728,15 @@ class TestProcessTreeKill:
             TreeCliAdapter,
             cancel_and_wait,
             kill_pids,
+            spawn_and_wait_for_exit,
             wait_dead,
             wait_for_pids,
         )
 
+        if at_once:
+            monkeypatch.setattr(
+                "a2a_adapter.base_adapter.create_subprocess_exec", spawn_and_wait_for_exit
+            )
         script = STREAMING_LEADER_EXITS_SCRIPT if streaming else LEADER_EXITS_SCRIPT
         adapter = TreeCliAdapter(tmp_path, script=script, timeout=60)
         context = SimpleNamespace(task_id="t-exited")
@@ -741,12 +749,11 @@ class TestProcessTreeKill:
         task = asyncio.create_task(run())
         try:
             _, grandchild = await wait_for_pids(tmp_path)
-            proc = adapter._active_processes["t-exited"]
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + 5
-            while proc.returncode is None:
-                assert loop.time() < deadline, "leader did not exit"
-                await asyncio.sleep(0.02)
+            async with asyncio.timeout(5):
+                while (proc := adapter._active_processes.get("t-exited")) is None or (
+                    proc.returncode is None
+                ):
+                    await asyncio.sleep(0.02)
             await adapter.cancel(context=context)
             with pytest.raises(CancelledByAdapterError):
                 await asyncio.wait_for(task, 5)
@@ -754,6 +761,25 @@ class TestProcessTreeKill:
         finally:
             kill_pids(tmp_path)
             await cancel_and_wait(task)
+
+    @pytest.mark.parametrize("case", ["empty", "PID reused", "another user's"])
+    async def test_group_of_an_exited_cli_that_is_not_ours_is_not_recorded(self, monkeypatch, case):
+        from a2a_adapter import base_adapter
+        from tests.process_helpers import spawn_and_wait_for_exit
+
+        if case == "PID reused":  # a new process has the PID and leads a group of its own
+            monkeypatch.setattr(base_adapter.os, "getpgid", lambda pid: pid)
+        if case != "empty":
+
+            def killpg(pgid, sig):
+                assert sig == 0, "signalled a group that is not ours"
+                if case == "another user's":
+                    raise PermissionError
+
+            monkeypatch.setattr(base_adapter.os, "killpg", killpg)
+        proc = await base_adapter._spawn_cli(spawn_and_wait_for_exit, "true")
+        assert not base_adapter._owns_group(proc)
+        base_adapter._kill_process_tree(proc)
 
     @pytest.mark.parametrize("streaming", [False, True])
     async def test_clean_exit_never_killpgs(self, tmp_path, monkeypatch, streaming):
@@ -773,7 +799,8 @@ class TestProcessTreeKill:
         adapter.kill_children_now()
         await adapter.close()
         base_adapter._kill_own_groups_at_exit()
-        killpg.assert_not_called()
+        # Signal 0 only asks whether the group of a CLI that exited at once has a member.
+        assert all(sig == 0 for (_, sig), _ in killpg.call_args_list)
 
     async def test_cancelled_stream_leaves_no_killed_marker(self, tmp_path):
         from tests.process_helpers import (

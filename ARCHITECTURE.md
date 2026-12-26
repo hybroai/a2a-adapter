@@ -123,7 +123,8 @@ class BaseA2AAdapter(ABC):
 CLI adapters built on the subprocess runtime (`_run_subprocess` /
 `_run_subprocess_streaming`) start the CLI in its own session on POSIX, so
 cancel, timeout, `close()` and shutdown kill the CLI's whole process group
-(shells, MCP servers, tool processes), not only the direct child. A process
+(shells, MCP servers, tool processes), not only the direct child, also when the
+CLI itself has already exited and left children in the group. A process
 that moves itself into a new session escapes the group, unless the adapter
 sets `_kill_detached_descendants` (Claude Code, Codex and Antigravity do, since
 those CLIs start each tool command outside their own group): on a kill it then
