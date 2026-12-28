@@ -579,7 +579,7 @@ class TestFileTurns:
         (paths,) = received.paths
         folder = Path(paths[0]).parent
         assert folder.parent == received.workdir
-        assert paths == [f"{folder}/0.md", f"{folder}/1.txt"]
+        assert paths == [str(folder / "0.md"), str(folder / "1.txt")]
         assert received.contents == [[b"# x", SECRET.encode()]]
         assert sdk.run_calls == [
             (
@@ -607,9 +607,14 @@ class TestFileTurns:
             ctx = _file_context(_file(b"a,b", "text/csv"), Part(text="Match?"), image)
             await both.invoke("", context=ctx)
             await both.invoke("", context=_image_context())
-        assert received.contents == [[b"a,b"], []]
+            # Only a turn without files gets the hint about images.
+            for failing, hint in [(ctx, FILES_FAILED), (_image_context(), "attachment store")]:
+                sdk.run_error = FakeJsonRpcError(-32603, "broken")
+                with pytest.raises(UserFacingError, match=re.escape(hint)):
+                    await both.invoke("", context=failing)
+        assert received.contents == [[b"a,b"], [], [b"a,b"], []]
         listed = prompt_with_files("Match?", received.paths[0])
-        assert [prompt for _, prompt in sdk.run_calls] == [
+        assert [prompt for _, prompt in sdk.run_calls[:2]] == [
             [{"type": "text", "text": listed}, block],
             [block],  # only an image: no text needed and no file list
         ]
@@ -709,6 +714,40 @@ class TestFileTurns:
             else:
                 error = AgentTimeoutError
             with pytest.raises(error):
+                await running
+        assert after_close == [True], "the files were removed while the runtime was closing"
+        assert received.left() == []
+
+    @pytest.mark.parametrize("stop", ["cancel", "close", "abandon", "timeout"])
+    async def test_files_outlive_a_failed_runtime_stopped_while_closing(
+        self, files, sdk, received, monkeypatch, stop
+    ):
+        harness = await files._ensure_harness()
+        sdk.run_error = FakeTransportClosedError("runtime broke")
+        entered, original, after_close = threading.Event(), harness.close, []
+
+        def slow_close():
+            entered.set()
+            time.sleep(0.5)
+            original()
+            after_close.append(bool(received.left()))
+
+        monkeypatch.setattr(harness, "close", slow_close)
+        if stop == "timeout":
+            files.timeout = 0.2
+        ctx = _file_context()
+        errors = {"cancel": CancelledByAdapterError, "close": RuntimeError}
+        errors |= {"abandon": asyncio.CancelledError, "timeout": AgentTimeoutError}
+        async with asyncio.timeout(10):
+            running = asyncio.create_task(files.invoke("", "x", context=ctx))
+            assert await asyncio.to_thread(entered.wait, 5)
+            if stop == "cancel":
+                await files.cancel(context=ctx)
+            elif stop == "close":
+                await files.close()
+            elif stop == "abandon":
+                running.cancel()
+            with pytest.raises(errors[stop]):
                 await running
         assert after_close == [True], "the files were removed while the runtime was closing"
         assert received.left() == []

@@ -40,7 +40,6 @@ from ..base_adapter import (
     AgentMessages,
     BaseA2AAdapter,
     _cancel_and_wait,
-    _finish_cleanup,
     default_state_dir,
 )
 from ..exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
@@ -377,7 +376,7 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
             return
         async with staged_files(files, self.working_dir) as names:
             # Absolute, since a session can have moved to another working directory.
-            paths = [os.path.join(self.working_dir, name) for name in names]
+            paths = [os.path.normpath(os.path.join(self.working_dir, name)) for name in names]
             last = next(block for block in reversed(blocks) if block["type"] == "text")
             last["text"] = prompt_with_files(last["text"], paths)
             yield blocks
@@ -398,6 +397,7 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         owner = asyncio.current_task()
         assert owner is not None
         self._attachment_turns[task_id] = owner
+        files: list[tuple[str, bytes]] = []
         try:
             async with asyncio.timeout_at(deadline), self._turn_lock:
                 self._check_deadline(deadline)
@@ -437,7 +437,7 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
             # SDK protocol errors can include raw content blocks and stderr.
             raise UserFacingError(
                 "DeepSeek Harness could not process the attached files."
-                if self._file_types
+                if files or not self._image_policy.enabled
                 else "DeepSeek Harness could not process images. Check the attachment store "
                 "and vision model configuration."
             ) from None
@@ -581,13 +581,17 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         return DeepSeekHarness(**options)
 
     async def _drop_harness(self, harness: Any) -> None:
-        """Retire ``harness`` if it is still current; a stale one is left alone."""
+        """Retire ``harness`` if it is still current; a stale one is left alone.
+
+        A cancelled caller still waits for the close: the runtime may be using
+        the files that the turn removes next.
+        """
         async with self._startup_lock:
             if harness is not self._harness:
                 return
             self._harness = None
             self._session_handles = {}
-        await self._close_harness(harness)
+        await await_image_worker(asyncio.create_task(self._close_harness(harness)))
 
     async def _close_harness(self, harness: Any) -> None:
         self._retired.add(harness)
@@ -678,7 +682,7 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         except asyncio.CancelledError:
             # The caller went away. Closing the runtime releases the worker.
             future.add_done_callback(_consume_result)
-            await _finish_cleanup(asyncio.create_task(self._drop_harness(harness)))
+            await self._drop_harness(harness)
             raise
         if not done:
             future.add_done_callback(_consume_result)

@@ -153,4 +153,4 @@ async def test_rc2_session_prompts(tmp_path, runtime):
     assert text_prompt["contentBlocks"] == [{"type": "text", "text": "  text only\n"}]
     (listed,) = file_prompt["contentBlocks"]
     assert listed["type"] == "text" and listed["text"].startswith("Read\n\n")
-    assert listed["text"].endswith("/0.md") and str(tmp_path) in listed["text"]
+    assert listed["text"].endswith(f"{os.sep}0.md") and str(tmp_path) in listed["text"]
