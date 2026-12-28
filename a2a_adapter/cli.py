@@ -8,10 +8,11 @@ import json
 import os
 import shlex
 import sys
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 
 from ._file_input import FILE_SUFFIXES
+from ._image_input import PDF_TYPES
 from .integrations.antigravity import AntigravityAdapter
 from .integrations.claude_code import ClaudeCodeAdapter
 from .integrations.codex import CodexAdapter
@@ -289,12 +290,14 @@ def _image_options(args: argparse.Namespace) -> dict:
     return {"image_input": args.image_input, "image_mime_types": args.image_mime_types}
 
 
-def _add_file_options(parser: argparse.ArgumentParser) -> None:
+def _add_file_options(
+    parser: argparse.ArgumentParser, accepts: str, types: Collection[str]
+) -> None:
     parser.add_argument(
         "--file-input",
         action="store_true",
         help=(
-            "Accept inline text files next to a text prompt; enable only for clients you trust, "
+            f"Accept {accepts}; enable only for clients you trust, "
             "since a file can hold instructions the agent follows"
         ),
     )
@@ -303,10 +306,7 @@ def _add_file_options(parser: argparse.ArgumentParser) -> None:
         dest="file_mime_types",
         action="append",
         metavar="MIME",
-        help=(
-            f"Restrict --file-input to this MIME type (repeatable; default: "
-            f"{', '.join(FILE_SUFFIXES)})"
-        ),
+        help=f"Restrict --file-input to this MIME type (repeatable; default: {', '.join(types)})",
     )
 
 
@@ -337,12 +337,13 @@ def _build_parser() -> argparse.ArgumentParser:
     claude_parser = subparsers.add_parser("claude", help="Serve Claude over A2A", add_help=False)
     _add_server_options(claude_parser)
     _add_image_options(claude_parser)
+    _add_file_options(claude_parser, "inline PDFs", PDF_TYPES)
 
     antigravity_parser = subparsers.add_parser(
         "antigravity", help="Serve the Antigravity CLI (agy) over A2A", add_help=False
     )
     _add_server_options(antigravity_parser)
-    _add_file_options(antigravity_parser)
+    _add_file_options(antigravity_parser, "inline text files next to a text prompt", FILE_SUFFIXES)
 
     omp_parser = subparsers.add_parser("omp", help="Serve omp (oh-my-pi) over A2A", add_help=False)
     _add_server_options(omp_parser)
@@ -576,6 +577,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 description=description,
                 skills=skills,
                 **_image_options(args),
+                **_file_options(args),
             )
         except ValueError as error:
             parser.error(str(error))

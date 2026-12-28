@@ -70,13 +70,21 @@ These fail the whole request, rather than running just its text:
 - Animated images
 - Invalid or unsupported files
 
+A Claude Code task also fails when Claude refuses a file that passed these
+checks: "Claude Code could not process an attached file." The conversation can
+go on.
+
 While image input is off, a message with any file is refused before a task
 exists. See [server.md](server.md#attachments).
+
+Claude Code also takes PDFs, with an option of its own:
+[adapters/claude-code.md](adapters/claude-code.md#pdf-files).
 
 ## Limits
 
 Send at most 10 images, 3 MiB each and 16 MiB total before base64, up to
-8,000 pixels per side and 16 million pixels per image.
+8,000 pixels per side and 16 million pixels per image. PDFs sent to Claude
+Code count towards the 10 and the 16 MiB.
 
 Pi and omp image JSON frames use a 64 MiB project input cap. Pi raises
 its stdout reader limit to 128 MiB for image mode. These are safety

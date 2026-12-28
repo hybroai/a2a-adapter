@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import signal
@@ -61,6 +62,17 @@ from .http_agents import scenario_n8n, scenario_ollama
 
 SECRET_STDERR = "FAKE-AGENT-SECRET-STDERR"
 AGENT_TIMEOUT = 1.5
+PDF_MARKER = "private-pdf-text-5c1b07"
+
+
+def pdf_part() -> tuple[dict, list[str]]:
+    """The A2A part and the digest expected at the native boundary."""
+    data = f"%PDF-1.7\n% {PDF_MARKER}\n%%EOF\n".encode()
+    return raw_part(data, "application/pdf"), [
+        "document",
+        "application/pdf",
+        hashlib.sha256(data).hexdigest(),
+    ]
 
 
 async def scenario_claude(ws: Workspace) -> None:
@@ -156,6 +168,76 @@ async def scenario_claude(ws: Workspace) -> None:
                 running.cancel()
                 with contextlib.suppress(BaseException):
                     await running
+
+
+async def scenario_claude_pdf(ws: Workspace) -> None:
+    """Claude Code with only PDFs on. Runs without the images extra."""
+    pdf, block = pdf_part()
+    log = ws.fake_state / "claude-pdf.jsonl"
+    log.touch()
+
+    def text_block(text: str) -> list[str]:
+        return ["text", hashlib.sha256(text.encode()).hexdigest()]
+
+    def expect_input(resume: str | None, *blocks: list[str]) -> None:
+        received = [json.loads(line) for line in log.read_text().splitlines()]
+        log.write_text("")
+        expect(received == [{"resume": resume, "blocks": list(blocks)}], f"input: {received}")
+
+    args = cli_args("claude", ws, "--file-input", "--expose-error-details", debug=True)
+    env = {"FAKE_CLAUDE_INPUT_LOG": str(log)}
+    async with Server(ws, args, env) as server, client_for(server) as client:
+        async with check("claude: PDFs reach the agent byte for byte, new and resumed"):
+            card = await expect_card(client, streaming=True)
+            modes = card["defaultInputModes"]
+            expect(modes == ["text", "application/pdf"], f"input modes: {modes}")
+            first = await send(client, [{"text": "read"}, pdf])
+            expect(first["status"]["state"] == "TASK_STATE_COMPLETED", f"{first['status']}")
+            expect(pdf["raw"] not in json.dumps(first), "the task holds the PDF")
+            expect_input(None, text_block("read"), block)
+            session, context = session_of(artifact_text(first)), first["contextId"]
+            events: list = []
+            await stream(client, [pdf], events, context_id=context)
+            expect("turn=2" in streamed_text(events), f"no resume: {streamed_text(events)!r}")
+            expect_input(session, block)
+
+        async with check("claude: a PDF that Claude refuses fails the task, not the conversation"):
+            for resume, streaming_call in ((session, False), (session, True)):
+                parts = [{"text": "mode:refuse"}, pdf]
+                if streaming_call:
+                    events = []
+                    await stream(client, parts, events, context_id=context)
+                    status, sent = final_status(events), json.dumps([e for _, e in events])
+                else:
+                    task = await send(client, parts, context_id=context)
+                    status, sent = task["status"], json.dumps(task)
+                expect(status["state"] == "TASK_STATE_FAILED", f"state {status}")
+                error = "Agent execution failed: Claude Code could not process an attached file."
+                expect(status_text(status) == error, f"unexpected error: {status_text(status)!r}")
+                expect("without the file" not in sent, "the answer without the file was sent")
+                expect_input(resume, text_block("mode:refuse"), block)
+            after = await send(client, [pdf], context_id=context)
+            expect(
+                after["status"]["state"] == "TASK_STATE_COMPLETED",
+                f"a good PDF after a refused one failed: {after['status']}",
+            )
+            expect(session in artifact_text(after), f"new session: {artifact_text(after)!r}")
+            expect_input(session, block)
+
+        async with check("claude: cancel a PDF turn; a crash shows no agent output"):
+            tag = "pdf-cancel"
+            await cancel_mid_stream(ws, client, [{"text": f"mode:child tag:{tag}"}, pdf], tag=tag)
+            log.write_text("")
+            failed = await send(client, [{"text": "mode:crash"}, pdf])
+            expect(failed["status"]["state"] == "TASK_STATE_FAILED", "crash reported as success")
+            error = status_text(failed["status"])
+            expect(SECRET_STDERR not in error and pdf["raw"] not in error, "unsafe error details")
+
+    async with check("claude: the debug log holds no PDF data or stderr"):
+        output = server.log_path.read_text(errors="replace")
+        expect(bool(output), "no server output captured")
+        for marker in (PDF_MARKER, pdf["raw"][16:48], SECRET_STDERR):
+            expect(marker not in output, "sensitive data in server output")
 
 
 async def scenario_sigterm(ws: Workspace) -> None:
@@ -542,6 +624,7 @@ def serve_input_required(port: int, name: str) -> None:
 
 SCENARIOS = {
     "claude": scenario_claude,
+    "claude-pdf": scenario_claude_pdf,
     "codex": scenario_codex,
     "omp": scenario_omp,
     "pi": scenario_pi,

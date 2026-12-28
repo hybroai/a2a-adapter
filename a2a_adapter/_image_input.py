@@ -1,4 +1,4 @@
-"""Validate one turn's inline A2A images without changing their bytes."""
+"""Validate one turn's inline A2A images and PDFs without changing their bytes."""
 
 from __future__ import annotations
 
@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 _FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP", "image/gif": "GIF"}
 NO_ATTACHMENTS = "Attachment input is not enabled."
 _INVALID_IMAGE = "Invalid, truncated, or incorrectly labeled image."
+PDF_TYPES = {"application/pdf": ".pdf"}
+_MAX_PDF_BYTES = 10 * 1024 * 1024
 _DECODING = ContextVar("a2a_decoding_image", default=False)
 
 
@@ -135,8 +137,17 @@ class InlineImage:
 
 
 @dataclass(frozen=True, slots=True)
+class InlinePdf:
+    data: bytes = field(repr=False)
+    media_type: ClassVar[str] = "application/pdf"
+
+    def base64_data(self) -> str:
+        return base64.b64encode(self.data).decode("ascii")
+
+
+@dataclass(frozen=True, slots=True)
 class ImageInput:
-    parts: tuple[str | InlineImage, ...] = field(repr=False)
+    parts: tuple[str | InlineImage | InlinePdf, ...] = field(repr=False)
 
 
 def has_attachments(context: RequestContext | None) -> bool:
@@ -151,16 +162,21 @@ def has_attachments(context: RequestContext | None) -> bool:
 
 
 def extract_image_input(
-    context: RequestContext | None, policy: ImageInputPolicy
+    context: RequestContext | None, policy: ImageInputPolicy, *, pdf: bool = False
 ) -> ImageInput | None:
-    """Run in the adapter's bounded worker. No attachments means use the old text path."""
+    """Run in the adapter's bounded worker. No attachments means use the old text path.
+
+    With ``pdf``, PDFs are accepted too, also when images are off. Both kinds
+    share the policy's limits on count and total size.
+    """
     if not has_attachments(context):
         return None
-    if not policy.enabled:
+    if not policy.enabled and not pdf:
         raise UserFacingError(NO_ATTACHMENTS)
 
     assert context is not None and context.message is not None
-    parts: list[str | InlineImage] = []
+    kind = "file" if pdf else "image"
+    parts: list[str | InlineImage | InlinePdf] = []
     count = total = 0
     for part in context.message.parts:
         if part.HasField("text"):
@@ -168,24 +184,32 @@ def extract_image_input(
                 parts.append(text)
             continue
         if part.HasField("url"):
-            raise UserFacingError("URL attachments are not supported. Send inline images instead.")
+            raise UserFacingError(
+                f"URL attachments are not supported. Send inline {kind}s instead."
+            )
         if not part.HasField("raw"):
-            raise UserFacingError("Only text and inline image parts can be combined with images.")
+            raise UserFacingError(
+                f"Only text and inline {kind} parts can be combined with {kind}s."
+            )
         count += 1
         if count > policy.max_images:
-            raise UserFacingError(f"Send at most {policy.max_images} images per message.")
+            raise UserFacingError(f"Send at most {policy.max_images} {kind}s per message.")
         data = part.raw
         if not data:
-            raise UserFacingError("Inline image data must not be empty.")
-        if len(data) > policy.max_image_bytes:
-            raise UserFacingError(f"Each image is limited to {policy.max_image_bytes} bytes.")
+            raise UserFacingError(f"Inline {kind} data must not be empty.")
+        mime = part.media_type.lower()
+        is_pdf = pdf and mime.partition(";")[0].strip() in PDF_TYPES
+        if not is_pdf and mime not in policy.mime_types:
+            raise UserFacingError(f"Missing or unsupported {kind} MIME type.")
+        name, limit = ("PDF", _MAX_PDF_BYTES) if is_pdf else ("image", policy.max_image_bytes)
+        if len(data) > limit:
+            raise UserFacingError(f"Each {name} is limited to {limit} bytes.")
         total += len(data)
         if total > policy.max_total_bytes:
-            raise UserFacingError(f"Images together are limited to {policy.max_total_bytes} bytes.")
-        mime = part.media_type.lower()
-        if mime not in policy.mime_types:
-            raise UserFacingError("Missing or unsupported image MIME type.")
-        parts.append(InlineImage(data, mime))
+            raise UserFacingError(
+                f"{kind.capitalize()}s together are limited to {policy.max_total_bytes} bytes."
+            )
+        parts.append(InlinePdf(data) if is_pdf else InlineImage(data, mime))
 
     # Reject the entire envelope before spending CPU or allocating pixel buffers.
     token = _DECODING.set(True)
@@ -194,9 +218,16 @@ def extract_image_input(
             if isinstance(item, InlineImage):
                 if error := _decode_error(item, policy):
                     raise UserFacingError(error)
+            elif isinstance(item, InlinePdf) and not _looks_like_pdf(item.data):
+                raise UserFacingError("Invalid, truncated, or incorrectly labeled PDF.")
     finally:
         _DECODING.reset(token)
     return ImageInput(tuple(parts))
+
+
+def _looks_like_pdf(data: bytes) -> bool:
+    """Only the header and trailer, where PDF readers look for them. Claude checks the rest."""
+    return b"%PDF-" in data[:1024] and b"%%EOF" in data[-1024:]
 
 
 def image_content_blocks(image_input: ImageInput) -> tuple[dict[str, str], ...]:

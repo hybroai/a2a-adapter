@@ -162,6 +162,41 @@ async def test_enabled_antigravity_tells_the_client_why(serve, monkeypatch, tmp_
     assert spawns == [] and list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    ("parts", "error"),
+    [
+        ([TEXT, URL], "URL attachments are not supported. Send inline files instead."),
+        ([TEXT, RAW], "Invalid, truncated, or incorrectly labeled PDF."),
+        ([TEXT, raw_part(b"a,b", "text/csv")], "Missing or unsupported file MIME type."),
+        (
+            [raw_part(b"%PDF-1.7" + b" " * (10 * 1024 * 1024) + b"%%EOF", "application/pdf")],
+            "Each PDF is limited to 10485760 bytes.",
+        ),
+        # Nothing wrong with it: it gets as far as starting Claude Code.
+        ([raw_part(b"%PDF-1.7\n%%EOF", "application/pdf")], None),
+    ],
+    ids=["url", "truncated", "type", "oversized", "valid"],
+)
+async def test_claude_with_only_pdfs_on(serve, monkeypatch, tmp_path, parts, error):
+    spawns = []
+
+    async def spawn(*argv, **kwargs):
+        spawns.append(argv)
+        raise OSError("no agent here")
+
+    monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", spawn)
+    adapter = ClaudeCodeAdapter(
+        str(tmp_path), session_store_path=f"{tmp_path}/sessions.json", file_input=True
+    )
+    client = await serve(adapter)
+    for streaming in (False, True):
+        status = await _final(client, parts, streaming)
+        assert status["state"] == "TASK_STATE_FAILED"
+        if error is not None:
+            assert status_text(status) == f"Agent execution failed: {error}"
+    assert len(spawns) == (0 if error else 2)
+
+
 def test_every_builtin_adapter_is_covered():
     """A new built-in must refuse files unless an option turns them on: add it above."""
     assert set(UNSUPPORTED) == set(_BUILTIN_MAP)

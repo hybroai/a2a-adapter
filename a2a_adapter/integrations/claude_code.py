@@ -17,7 +17,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from .._image_input import (
+    NO_ATTACHMENTS,
+    PDF_TYPES,
     ImageInputPolicy,
+    InlinePdf,
+    allowed_types,
     await_image_worker,
     extract_image_input,
     has_attachments,
@@ -47,7 +51,9 @@ class _StreamRun:
     """What one streamed claude run has printed so far."""
 
     started: bool = False
-    image_session_id: str | None = None
+    has_attachments: bool = False
+    file_refused: bool = False
+    attachment_session_id: str | None = None
 
 
 # The stream() run whose step is executing. _handle_stream_line() only sees one
@@ -62,6 +68,11 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
     Args:
         image_input: Accept inline images on a vision-capable Claude Code route.
         image_mime_types: Optional subset of supported static image formats.
+        file_input: Accept inline PDFs. Needs Claude Code 2.1.284 or later.
+            Only enable it for clients you trust: a PDF can hold instructions
+            the agent follows.
+        file_mime_types: Optional subset of the supported file types; today
+            only ``application/pdf``.
         skip_permissions: Enable ``--dangerously-skip-permissions`` flag.
             Allows Claude Code to execute tools without confirmation.
             When ``None`` (default), falls back to the
@@ -98,16 +109,20 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         *,
         image_input: bool = False,
         image_mime_types: Sequence[str] | None = None,
+        file_input: bool = False,
+        file_mime_types: Sequence[str] | None = None,
     ) -> None:
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
         if "--" in (cli_args or []):
             raise ValueError("cli_args must not contain '--'")
         self._image_policy = ImageInputPolicy(image_input, image_mime_types)
-        if image_input:
+        self._file_types = allowed_types("file", file_input, file_mime_types, PDF_TYPES)
+        if image_input or file_input:
+            option = "image_input" if image_input else "file_input"
             for arg in cli_args or ():
                 if arg.partition("=")[0] in ("--input-format", "--replay-user-messages"):
-                    raise ValueError("image_input manages input format and forbids user replay")
+                    raise ValueError(f"{option} manages input format and forbids user replay")
             self._decode_lock = asyncio.Lock()
         super().__init__(
             working_dir=working_dir,
@@ -139,6 +154,10 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 "Only use in trusted, sandboxed environments."
             )
 
+    @property
+    def _rejects_attachments(self) -> bool:
+        return not (self._image_policy.enabled or self._file_types)
+
     # ──── Public Interface ────
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs) -> str:
@@ -163,12 +182,14 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         task_id = context.task_id if context else transient_key
         lock = self._get_context_lock(transient_key)
         if has_attachments(context):
-            images = self._owned_stream(
+            chunks = self._owned_stream(
                 task_id,
-                lambda deadline: self._image_turn(context, context_id, task_id, lock, deadline),
+                lambda deadline: self._attachment_turn(
+                    context, context_id, task_id, lock, deadline
+                ),
             )
-            async with aclosing(images):
-                async for chunk in images:
+            async with aclosing(chunks):
+                async for chunk in chunks:
                     yield chunk
             return
         async with lock:
@@ -190,9 +211,9 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             finally:
                 await inner.aclose()
 
-    def _image_message(self, context) -> str:
+    def _attachment_message(self, context) -> str:
         """Serialize the current message once, including on a stale-session retry."""
-        request = extract_image_input(context, self._image_policy)
+        request = extract_image_input(context, self._image_policy, pdf=bool(self._file_types))
         assert request is not None
         content = []
         for part in request.parts:
@@ -202,7 +223,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             else:
                 content.append(
                     {
-                        "type": "image",
+                        "type": "document" if isinstance(part, InlinePdf) else "image",
                         "source": {
                             "type": "base64",
                             "media_type": part.media_type,
@@ -217,7 +238,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         }
         return json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
 
-    async def _image_turn(
+    async def _attachment_turn(
         self,
         context,
         context_id: str | None,
@@ -225,18 +246,18 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         lock: asyncio.Lock,
         deadline: float,
     ) -> AsyncGenerator[str, None]:
-        if not self._image_policy.mime_types:
-            raise UserFacingError("Attachment input is not enabled.")
+        if not (self._image_policy.enabled or self._file_types):
+            raise UserFacingError(NO_ATTACHMENTS)
         async with lock:
             async with self._decode_lock:
-                worker = asyncio.create_task(asyncio.to_thread(self._image_message, context))
+                worker = asyncio.create_task(asyncio.to_thread(self._attachment_message, context))
                 message = await await_image_worker(worker)
 
-            run = _StreamRun()
+            run = _StreamRun(has_attachments=True)
 
             def build() -> CommandResult:
                 command = self._build_command(message, context_id)
-                run.image_session_id = self._sessions.get(context_id)
+                run.attachment_session_id = self._sessions.get(context_id)
                 command.args.extend(["--input-format", "stream-json"])
                 return command
 
@@ -247,20 +268,25 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 )
                 async with aclosing(inner):
                     async for chunk in inner:
-                        yield chunk
+                        # Claude goes on without a refused file: do not send that answer.
+                        if not run.file_refused:
+                            yield chunk
             except (CancelledByAdapterError, UserFacingError):
                 raise
             except Exception:
-                # Claude diagnostics can quote stdin, including base64 image blocks.
-                raise RuntimeError("Claude Code image request failed") from None
+                if not run.file_refused:
+                    # Claude diagnostics can quote stdin, including base64 attachments.
+                    raise RuntimeError("Claude Code attachment request failed") from None
             finally:
                 _stream_run.reset(token)
+            if run.file_refused:
+                raise UserFacingError("Claude Code could not process an attached file.")
 
     def get_metadata(self) -> AdapterMetadata:
         return AdapterMetadata(
             name=self._name or "Claude Code",
             description=self._description or "Claude Code coding agent",
-            input_modes=["text", *self._image_policy.mime_types],
+            input_modes=["text", *self._image_policy.mime_types, *self._file_types],
             streaming=True,
             skills=self._skills,
             provider=self._provider,
@@ -334,12 +360,12 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         try:
             obj = json.loads(line)
         except json.JSONDecodeError:
-            if run is not None and run.image_session_id:
+            if run is not None and run.attachment_session_id:
                 run.started = True  # Unknown transcript: never replay this input.
             return None
 
         obj_type = obj.get("type")
-        if run is not None and run.image_session_id:
+        if run is not None and run.attachment_session_id:
             # Only a known startup event may precede an unambiguous missing session.
             if not (
                 (obj_type == "system" and obj.get("subtype") == "init")
@@ -361,6 +387,17 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         if run is not None and self._event_shows_started_work(obj):
             run.started = True
         if obj_type == "assistant":
+            if (
+                run is not None
+                and run.has_attachments
+                and obj.get("error") == "invalid_request"
+                and not obj.get("parent_tool_use_id")
+            ):
+                # The API refused a file. Claude goes on without it and reports success, so
+                # _attachment_turn fails the turn, but only once Claude has ended: stopped
+                # earlier, it keeps the file in the session and the next file fails too.
+                run.file_refused = True
+                return None
             chunks = self._extract_text(obj)
             if chunks:
                 return StreamEvent(text="".join(chunks), new_message=True)
@@ -421,10 +458,10 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
 
     def _is_stale_session_error(self, stdout_text: str, stderr_text: str) -> bool:
         run = _stream_run.get()
-        if run is not None and run.image_session_id:
+        if run is not None and run.attachment_session_id:
             if run.started:
                 return False
-            expected = f"no conversation found with session id: {run.image_session_id}".lower()
+            expected = f"no conversation found with session id: {run.attachment_session_id}".lower()
             return any(
                 error.strip().lower().removeprefix("error: ") == expected
                 for error in (*self._error_records(stdout_text), stderr_text)

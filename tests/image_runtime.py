@@ -30,7 +30,7 @@ from .e2e.harness import (
     status_text,
     stream,
 )
-from .e2e.runtime import AGENT_TIMEOUT, SECRET_STDERR, run_scenarios, session_of
+from .e2e.runtime import AGENT_TIMEOUT, SECRET_STDERR, pdf_part, run_scenarios, session_of
 from .omp_fake import FakeOmp
 
 PNG_MARKER = "private-png-metadata-7e8852"
@@ -165,6 +165,16 @@ async def scenario_claude(ws: Workspace) -> None:
                 error = status_text(rejected["status"])
                 expect(bool(error) and url not in error and png["raw"] not in error, "unsafe error")
             _expect_inputs(log)
+
+    async with Server(ws, [*args, "--file-input"], env) as mixed, client_for(mixed) as client:
+        async with check("claude: text, images and PDFs in one message keep their order"):
+            pdf, pdf_block = pdf_part()
+            card = await expect_card(client, streaming=True)
+            expect(card["defaultInputModes"] == [*modes, "application/pdf"], "wrong mixed modes")
+            task = await send(client, [pdf, {"text": "compare"}, png, pdf])
+            expect(task["status"]["state"] == "TASK_STATE_COMPLETED", "mixed turn failed")
+            blocks = [pdf_block, _text_block("compare"), png_block, pdf_block]
+            _expect_inputs(log, {"resume": None, "blocks": blocks})
 
     async with check("claude: debug and subprocess logs contain no image data or stderr"):
         markers = [PNG_MARKER, SECRET_STDERR, png["raw"][56:88], jpeg["raw"][:40]]
