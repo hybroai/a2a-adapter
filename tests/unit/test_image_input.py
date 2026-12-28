@@ -21,9 +21,10 @@ from PIL import Image, ImageFile, PngImagePlugin, WebPImagePlugin
 
 from a2a_adapter._image_input import (
     _MAX_PDF_BYTES,
+    _MAX_TEXT_FILE_BYTES,
     ImageInputPolicy,
     InlineImage,
-    InlinePdf,
+    InlineFile,
     extract_image_input,
     has_attachments,
 )
@@ -47,6 +48,9 @@ def _picture(fmt="PNG", size=(2, 3), *, animated=False):
 
 def _raw(data, mime="image/png"):
     return Part(raw=data, media_type=mime, filename="private-name.png")
+
+
+PDF = ("application/pdf",)
 
 
 def _pdf(size=0):
@@ -197,8 +201,13 @@ def test_pdfs_and_images_keep_their_order_and_bytes(policy):
         _raw(png),
         _raw(loose, "application/pdf"),
     )
-    result = extract_image_input(ctx, policy, pdf=True)
-    assert result.parts == (InlinePdf(pdf), "A", InlineImage(png, "image/png"), InlinePdf(loose))
+    result = extract_image_input(ctx, policy, file_types=PDF)
+    assert result.parts == (
+        InlineFile(pdf, *PDF),
+        "A",
+        InlineImage(png, "image/png"),
+        InlineFile(loose, *PDF),
+    )
     assert "%PDF" not in repr(result) + repr(result.parts[0])
 
 
@@ -206,9 +215,10 @@ def test_pdfs_need_neither_images_nor_pillow(monkeypatch):
     monkeypatch.setitem(sys.modules, "PIL", None)
     off = ImageInputPolicy()
     pdf = _raw(_pdf(), "application/pdf")
-    assert extract_image_input(_context(pdf), off, pdf=True).parts == (InlinePdf(pdf.raw),)
+    result = extract_image_input(_context(pdf), off, file_types=PDF)
+    assert result.parts == (InlineFile(pdf.raw, *PDF),)
     with pytest.raises(UserFacingError, match="unsupported file MIME"):
-        extract_image_input(_context(pdf, _raw(b"\x89PNG")), off, pdf=True)
+        extract_image_input(_context(pdf, _raw(b"\x89PNG")), off, file_types=PDF)
 
 
 @pytest.mark.parametrize(
@@ -230,23 +240,42 @@ def test_pdfs_need_neither_images_nor_pillow(monkeypatch):
 def test_one_bad_part_rejects_a_turn_with_pdfs(bad, error, policy):
     ctx = _context(_raw(_pdf(), "application/pdf"), Part(text="private-prompt"), bad)
     with pytest.raises(UserFacingError, match=error) as caught:
-        extract_image_input(ctx, policy, pdf=True)
+        extract_image_input(ctx, policy, file_types=PDF)
     assert "private" not in str(caught.value)
+
+
+def test_text_files_next_to_images(policy):
+    types = ("text/csv", "text/markdown")
+    png, largest = _raw(_picture()), _raw(b"a" * _MAX_TEXT_FILE_BYTES, "text/csv; charset=utf-8")
+    result = extract_image_input(_context(largest, png), policy, file_types=types)
+    assert result.parts == (
+        InlineFile(largest.raw, "text/csv"),
+        InlineImage(png.raw, "image/png"),
+    )
+    for bad, error in [
+        (_raw(largest.raw + b"a", "text/csv"), f"Each file .* {_MAX_TEXT_FILE_BYTES} "),
+        (_raw(b"\xff", "text/csv"), "valid UTF-8"),
+        (_raw(b"a\0", "text/markdown"), "valid UTF-8"),
+        (_raw(_pdf(), *PDF), "unsupported file MIME"),
+        (_raw(b"plain", "text/plain"), "unsupported file MIME"),
+    ]:
+        with pytest.raises(UserFacingError, match=error):
+            extract_image_input(_context(png, bad), policy, file_types=types)
 
 
 def test_pdfs_share_the_count_and_the_total_with_images(policy, monkeypatch):
     png, pdf = _raw(_picture()), _raw(_pdf(), "application/pdf")
     largest = _raw(_pdf(_MAX_PDF_BYTES), "application/pdf")
-    assert extract_image_input(_context(largest), policy, pdf=True).parts == (
-        InlinePdf(largest.raw),
+    assert extract_image_input(_context(largest), policy, file_types=PDF).parts == (
+        InlineFile(largest.raw, *PDF),
     )
     for limit, exact in (("max_images", 2), ("max_total_bytes", len(png.raw) + len(pdf.raw))):
         with monkeypatch.context() as patch:
             patch.setattr(ImageInputPolicy, limit, exact)
-            assert len(extract_image_input(_context(png, pdf), policy, pdf=True).parts) == 2
+            assert len(extract_image_input(_context(png, pdf), policy, file_types=PDF).parts) == 2
             patch.setattr(ImageInputPolicy, limit, exact - 1)
             with pytest.raises(UserFacingError, match=str(exact - 1)):
-                extract_image_input(_context(png, pdf), policy, pdf=True)
+                extract_image_input(_context(png, pdf), policy, file_types=PDF)
 
 
 def test_rejects_mislabeled_images_and_bad_chunk_crc(policy):

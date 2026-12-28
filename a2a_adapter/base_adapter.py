@@ -714,13 +714,14 @@ class BaseA2AAdapter(ABC):
         """Whether a message with raw or url parts is refused before a task exists.
 
         The built-in adapters that pass the agent only the text set it as a class
-        attribute (n8n, Antigravity and Claude Code: unless an option for files is
-        on); here it covers the adapters with image input, while that is off. A custom
-        adapter can read the parts from kwargs["context"].message, and a subclass
-        of a built-in that does so sets it to False as a class attribute.
+        attribute (n8n and Antigravity: unless their option for files is on); here
+        it covers the adapters with image input, while that and their option for
+        files (``_file_types``) are off. A custom adapter can read the parts from
+        kwargs["context"].message, and a subclass of a built-in that does so sets
+        it to False as a class attribute.
         """
         policy = getattr(self, "_image_policy", None)
-        return policy is not None and not policy.enabled
+        return policy is not None and not (policy.enabled or getattr(self, "_file_types", ()))
 
     def __init__(
         self,

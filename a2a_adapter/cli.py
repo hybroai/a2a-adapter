@@ -333,6 +333,7 @@ def _build_parser() -> argparse.ArgumentParser:
     codex_parser = subparsers.add_parser("codex", help="Serve Codex over A2A", add_help=False)
     _add_server_options(codex_parser)
     _add_image_options(codex_parser)
+    _add_file_options(codex_parser, "inline text files next to a text prompt", FILE_SUFFIXES)
 
     claude_parser = subparsers.add_parser("claude", help="Serve Claude over A2A", add_help=False)
     _add_server_options(claude_parser)
@@ -562,6 +563,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 description=description,
                 skills=skills,
                 **_image_options(args),
+                **_file_options(args),
             )
         except ValueError as error:
             parser.error(str(error))

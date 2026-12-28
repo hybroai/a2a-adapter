@@ -10,8 +10,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from typing import TYPE_CHECKING, TypeVar
 
-from ._image_input import await_image_worker
-from .exceptions import UserFacingError
+from ._image_input import ImageInputPolicy, InlineFile, await_image_worker, extract_image_input
 
 if TYPE_CHECKING:
     from a2a.server.agent_execution import RequestContext
@@ -28,54 +27,14 @@ FILE_SUFFIXES = {
     "text/x-diff": ".diff",
     "text/x-patch": ".patch",
 }
-# The same limits as for images.
-_MAX_FILES = 10
-_MAX_FILE_BYTES = 3 * 1024 * 1024
-_MAX_TOTAL_BYTES = 16 * 1024 * 1024
-
 _T = TypeVar("_T")
 
 
 def read_files(context: RequestContext, allowed: Sequence[str]) -> list[tuple[str, bytes]]:
     """Return the message's files as ``(media type, bytes)``; one bad part fails them all."""
-    assert context.message is not None
-    files: list[tuple[str, bytes]] = []
-    total = 0
-    for part in context.message.parts:
-        if part.HasField("text"):
-            continue
-        if part.HasField("url"):
-            raise UserFacingError("URL attachments are not supported. Send inline files instead.")
-        if not part.HasField("raw"):
-            raise UserFacingError("Only text and inline file parts can be combined with files.")
-        if len(files) == _MAX_FILES:
-            raise UserFacingError(f"Send at most {_MAX_FILES} files per message.")
-        data = part.raw
-        if not data:
-            raise UserFacingError("Inline file data must not be empty.")
-        if len(data) > _MAX_FILE_BYTES:
-            raise UserFacingError(f"Each file is limited to {_MAX_FILE_BYTES} bytes.")
-        total += len(data)
-        if total > _MAX_TOTAL_BYTES:
-            raise UserFacingError(f"Files together are limited to {_MAX_TOTAL_BYTES} bytes.")
-        media_type = part.media_type.partition(";")[0].strip().lower()
-        if media_type not in allowed:
-            raise UserFacingError("Missing or unsupported file MIME type.")
-        files.append((media_type, data))
-
-    # Only now, so nothing is decoded until every size is known to be fine.
-    for _, data in files:
-        if not _is_text(data):
-            raise UserFacingError("Files must be valid UTF-8 text without NUL bytes.")
-    return files
-
-
-def _is_text(data: bytes) -> bool:
-    try:
-        data.decode("utf-8")
-    except UnicodeDecodeError:
-        return False
-    return b"\0" not in data
+    message = extract_image_input(context, ImageInputPolicy(), file_types=allowed)
+    assert message is not None
+    return [(p.media_type, p.data) for p in message.parts if isinstance(p, InlineFile)]
 
 
 def prompt_with_files(text: str, paths: Sequence[str]) -> str:

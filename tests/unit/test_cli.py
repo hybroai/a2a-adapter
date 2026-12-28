@@ -288,9 +288,10 @@ def test_pi_omp_cli_image_modes_require_disabled_extensions(tmp_path, agent, cap
         ),
     ],
 )
-def test_antigravity_cli_file_modes(tmp_path, flags, modes):
+@pytest.mark.parametrize("agent", ["antigravity", "codex"])
+def test_text_file_modes(tmp_path, agent, flags, modes):
     with patch("a2a_adapter.cli.serve_agent") as serve:
-        main(["antigravity", "--cwd", str(tmp_path), *flags, "--", "--model", "example"])
+        main([agent, "--cwd", str(tmp_path), *flags, "--", "--model", "example"])
     adapter = serve.call_args.args[0]
     assert adapter.get_metadata().input_modes == modes
     assert adapter.cli_args == ["--model", "example"]
@@ -304,11 +305,10 @@ def test_antigravity_cli_file_modes(tmp_path, flags, modes):
         (["--file-input", "--file-mime-type="], "only supported file types."),
     ],
 )
-def test_antigravity_cli_reports_file_config_errors_before_serving(
-    tmp_path, flags, message, capsys
-):
+@pytest.mark.parametrize("agent", ["antigravity", "codex"])
+def test_text_file_config_errors_before_serving(tmp_path, agent, flags, message, capsys):
     with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
-        main(["antigravity", "--cwd", str(tmp_path), *flags])
+        main([agent, "--cwd", str(tmp_path), *flags])
     serve.assert_not_called()
     error = capsys.readouterr().err
     assert message in error and "Traceback" not in error
@@ -353,7 +353,14 @@ def test_claude_cli_reports_file_config_errors_before_serving(tmp_path, flags, m
     assert message in error and "Traceback" not in error
 
 
-@pytest.mark.parametrize("agent", ["codex", "pi", "omp", "openclaw", "dsh"])
+def test_codex_cli_keeps_files_and_codex_in_one_directory(tmp_path, capsys):
+    with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
+        main(["codex", "--cwd", str(tmp_path), "--file-input", "--", "--worktree"])
+    serve.assert_not_called()
+    assert "local exec in working_dir" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("agent", ["pi", "omp", "openclaw", "dsh"])
 @pytest.mark.parametrize("flag", ["--file-input", "--file-mime-type=text/csv"])
 def test_other_agents_reject_file_flags(tmp_path, agent, flag, capsys):
     with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):

@@ -559,6 +559,19 @@ async def scenario_codex(ws: Workspace) -> None:
             await cancel_mid_run(ws, client, [{"text": control}, png], tag=tag)
             await expect_turn(control, [png_block], None)
 
+    async with Server(ws, [*args, "--file-input", *native], env) as mixed, client_for(mixed) as c:
+        async with check("codex: images and text files in one message"):
+            text = "# private-note-text-3d92\n"
+            note = raw_part(text.encode(), "text/markdown")
+            task = await send(c, [note, {"text": "both"}, png])
+            expect(task["status"]["state"] == "TASK_STATE_COMPLETED", "mixed turn failed")
+            (attempt,) = _take_inputs(log)
+            expect(attempt["stdin"] == _digest("both"), "wrong text")
+            expect(attempt["images"] == [png_block], "wrong image")
+            expect(attempt["files"] == [[".md", _digest(text)]], "wrong text file")
+            expect(not any(tmp.iterdir()), "images left behind")
+            expect(not list(ws.cwd.glob(".a2a-files-*")), "text files left behind")
+
     restricted = [*args, "--image-mime-type", "image/png", "--timeout", str(AGENT_TIMEOUT)]
     async with Server(ws, [*restricted, *native], env) as limited, client_for(limited) as client:
         async with check("codex: MIME subset restricts both the card and actual dispatch"):
@@ -578,8 +591,9 @@ async def scenario_codex(ws: Workspace) -> None:
             expect(not alive, f"processes still alive after timeout: {alive}")
             await expect_turn(control, [png_block], None)
 
-    async with check("codex: debug and agent logs contain no image data or private paths"):
-        for path in (server.log_path, limited.log_path):
+    async with check("codex: debug and agent logs contain no file data or private paths"):
+        markers += [text.strip(), note["raw"], ".a2a-files-"]
+        for path in (server.log_path, limited.log_path, mixed.log_path):
             output = path.read_text(errors="replace")
             expect(bool(output), "no server output captured")
             for marker in markers:

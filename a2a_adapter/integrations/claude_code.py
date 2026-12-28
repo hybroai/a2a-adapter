@@ -20,7 +20,7 @@ from .._image_input import (
     NO_ATTACHMENTS,
     PDF_TYPES,
     ImageInputPolicy,
-    InlinePdf,
+    InlineFile,
     allowed_types,
     await_image_worker,
     extract_image_input,
@@ -154,10 +154,6 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 "Only use in trusted, sandboxed environments."
             )
 
-    @property
-    def _rejects_attachments(self) -> bool:
-        return not (self._image_policy.enabled or self._file_types)
-
     # ──── Public Interface ────
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs) -> str:
@@ -213,7 +209,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
 
     def _attachment_message(self, context) -> str:
         """Serialize the current message once, including on a stale-session retry."""
-        request = extract_image_input(context, self._image_policy, pdf=bool(self._file_types))
+        request = extract_image_input(context, self._image_policy, file_types=self._file_types)
         assert request is not None
         content = []
         for part in request.parts:
@@ -223,7 +219,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             else:
                 content.append(
                     {
-                        "type": "document" if isinstance(part, InlinePdf) else "image",
+                        "type": "document" if isinstance(part, InlineFile) else "image",
                         "source": {
                             "type": "base64",
                             "media_type": part.media_type,
