@@ -563,7 +563,8 @@ async def scenario_codex(ws: Workspace) -> None:
         async with check("codex: images and text files in one message"):
             text = "# private-note-text-3d92\n"
             note = raw_part(text.encode(), "text/markdown")
-            await send(c, [note, {"text": "both"}, png])
+            task = await send(c, [note, {"text": "both"}, png])
+            expect(task["status"]["state"] == "TASK_STATE_COMPLETED", "mixed turn failed")
             (attempt,) = _take_inputs(log)
             expect(attempt["stdin"] == _digest("both"), "wrong text")
             expect(attempt["images"] == [png_block], "wrong image")
