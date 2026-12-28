@@ -47,7 +47,7 @@ class _StreamRun:
     """What one streamed claude run has printed so far."""
 
     started: bool = False
-    image_session_id: str | None = None
+    attachment_session_id: str | None = None
 
 
 # The stream() run whose step is executing. _handle_stream_line() only sees one
@@ -163,12 +163,14 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         task_id = context.task_id if context else transient_key
         lock = self._get_context_lock(transient_key)
         if has_attachments(context):
-            images = self._owned_stream(
+            chunks = self._owned_stream(
                 task_id,
-                lambda deadline: self._image_turn(context, context_id, task_id, lock, deadline),
+                lambda deadline: self._attachment_turn(
+                    context, context_id, task_id, lock, deadline
+                ),
             )
-            async with aclosing(images):
-                async for chunk in images:
+            async with aclosing(chunks):
+                async for chunk in chunks:
                     yield chunk
             return
         async with lock:
@@ -190,7 +192,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             finally:
                 await inner.aclose()
 
-    def _image_message(self, context) -> str:
+    def _attachment_message(self, context) -> str:
         """Serialize the current message once, including on a stale-session retry."""
         request = extract_image_input(context, self._image_policy)
         assert request is not None
@@ -217,7 +219,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         }
         return json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
 
-    async def _image_turn(
+    async def _attachment_turn(
         self,
         context,
         context_id: str | None,
@@ -229,14 +231,14 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             raise UserFacingError("Attachment input is not enabled.")
         async with lock:
             async with self._decode_lock:
-                worker = asyncio.create_task(asyncio.to_thread(self._image_message, context))
+                worker = asyncio.create_task(asyncio.to_thread(self._attachment_message, context))
                 message = await await_image_worker(worker)
 
             run = _StreamRun()
 
             def build() -> CommandResult:
                 command = self._build_command(message, context_id)
-                run.image_session_id = self._sessions.get(context_id)
+                run.attachment_session_id = self._sessions.get(context_id)
                 command.args.extend(["--input-format", "stream-json"])
                 return command
 
@@ -251,8 +253,8 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             except (CancelledByAdapterError, UserFacingError):
                 raise
             except Exception:
-                # Claude diagnostics can quote stdin, including base64 image blocks.
-                raise RuntimeError("Claude Code image request failed") from None
+                # Claude diagnostics can quote stdin, including base64 attachments.
+                raise RuntimeError("Claude Code attachment request failed") from None
             finally:
                 _stream_run.reset(token)
 
@@ -334,12 +336,12 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         try:
             obj = json.loads(line)
         except json.JSONDecodeError:
-            if run is not None and run.image_session_id:
+            if run is not None and run.attachment_session_id:
                 run.started = True  # Unknown transcript: never replay this input.
             return None
 
         obj_type = obj.get("type")
-        if run is not None and run.image_session_id:
+        if run is not None and run.attachment_session_id:
             # Only a known startup event may precede an unambiguous missing session.
             if not (
                 (obj_type == "system" and obj.get("subtype") == "init")
@@ -421,10 +423,10 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
 
     def _is_stale_session_error(self, stdout_text: str, stderr_text: str) -> bool:
         run = _stream_run.get()
-        if run is not None and run.image_session_id:
+        if run is not None and run.attachment_session_id:
             if run.started:
                 return False
-            expected = f"no conversation found with session id: {run.image_session_id}".lower()
+            expected = f"no conversation found with session id: {run.attachment_session_id}".lower()
             return any(
                 error.strip().lower().removeprefix("error: ") == expected
                 for error in (*self._error_records(stdout_text), stderr_text)

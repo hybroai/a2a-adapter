@@ -304,14 +304,14 @@ async def test_close_waits_for_decoder_without_spawning(adapter, spawn, monkeypa
     loop = asyncio.get_running_loop()
     entered = asyncio.Event()
     release = threading.Event()
-    original = adapter._image_message
+    original = adapter._attachment_message
 
     def decode(ctx):
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(5)
         return original(ctx)
 
-    monkeypatch.setattr(adapter, "_image_message", decode)
+    monkeypatch.setattr(adapter, "_attachment_message", decode)
     async with asyncio.timeout(5):
         task = asyncio.create_task(adapter.invoke("", context=request(picture())))
         await entered.wait()
