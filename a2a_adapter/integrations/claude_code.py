@@ -47,6 +47,7 @@ class _StreamRun:
     """What one streamed claude run has printed so far."""
 
     started: bool = False
+    has_attachments: bool = False
     attachment_session_id: str | None = None
 
 
@@ -234,7 +235,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 worker = asyncio.create_task(asyncio.to_thread(self._attachment_message, context))
                 message = await await_image_worker(worker)
 
-            run = _StreamRun()
+            run = _StreamRun(has_attachments=True)
 
             def build() -> CommandResult:
                 command = self._build_command(message, context_id)
@@ -363,6 +364,14 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         if run is not None and self._event_shows_started_work(obj):
             run.started = True
         if obj_type == "assistant":
+            if (
+                run is not None
+                and run.has_attachments
+                and obj.get("error") == "invalid_request"
+                and not obj.get("parent_tool_use_id")
+            ):
+                # The API refused a file. Claude would go on without it and report success.
+                raise UserFacingError("Claude Code could not process an attached file.")
             chunks = self._extract_text(obj)
             if chunks:
                 return StreamEvent(text="".join(chunks), new_message=True)

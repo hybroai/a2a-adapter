@@ -70,6 +70,10 @@ These fail the whole request, rather than running just its text:
 - Animated images
 - Invalid or unsupported files
 
+A Claude Code task also fails when Claude refuses a file that passed these
+checks: "Claude Code could not process an attached file." The conversation can
+go on.
+
 While image input is off, a message with any file is refused before a task
 exists. See [server.md](server.md#attachments).
 

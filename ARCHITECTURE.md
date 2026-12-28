@@ -250,6 +250,14 @@ are withheld for image turns because stderr or an error event can echo
 the attachment. Request diagnostics must also protect raw parts before
 the executor sees them, including on requests rejected by the SDK.
 
+When the API refuses a file, Claude Code (2.1.358, live check) removes it from
+the session, goes on without it and ends with `is_error: false`. The only sign
+is an `assistant` event with `error: "invalid_request"`. In a turn with
+attachments that event stops Claude and fails the task, because the agent would
+otherwise work without a file the client sent. The session is kept. A
+subagent's event does not count, nor does one in a text-only turn, where the
+file is from an earlier message.
+
 ### Codex inline images
 
 The [Codex 0.162.1 CLI](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/exec/src/cli.rs)

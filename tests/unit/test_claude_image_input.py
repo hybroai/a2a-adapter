@@ -37,6 +37,26 @@ def assistant(text):
     return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
 
 
+# What claude 2.1.358 prints when the API refuses a file (here a PDF with a password).
+# It then goes on without the file and ends with a success.
+REFUSED = {
+    "type": "assistant",
+    "message": {
+        "model": "<synthetic>",
+        "content": [
+            {
+                "type": "text",
+                "text": "API Error: a document in the conversation could not be processed and "
+                "was removed. Re-read the file with a different approach if you still need it.",
+            }
+        ],
+    },
+    "parent_tool_use_id": None,
+    "error": "invalid_request",
+}
+INIT = {"type": "system", "subtype": "init", "session_id": "new"}
+DONE = {"type": "result", "is_error": False, "session_id": "new"}
+
 STALE = "No conversation found with session ID: old"
 
 
@@ -160,6 +180,38 @@ async def test_image_failure_does_not_replay_or_echo(adapter, spawn, failure, ca
     assert encoded not in str(error.value) + caplog.text
     assert adapter._sessions["ctx"] == "old"
     spawn.assert_awaited_once()
+
+
+@pytest.mark.parametrize("method", ["invoke", "stream"])
+async def test_a_refused_file_fails_the_turn_and_keeps_the_session(adapter, spawn, method):
+    refused = process(INIT, REFUSED, assistant("I can't read it."), DONE, code=None)
+    spawn.side_effect = [refused, process(assistant("next"), DONE)]
+    ctx = request(Part(text="What does it say?"), picture())
+    said = []
+    with pytest.raises(UserFacingError, match="^Claude Code could not process an attached file.$"):
+        if method == "invoke":
+            await adapter.invoke("", "ctx", context=ctx)
+        else:
+            async for chunk in adapter.stream("", "ctx", context=ctx):
+                said.append(chunk)
+    assert said == []
+    refused.kill.assert_called_once()
+    refused.wait.assert_awaited()
+
+    assert [chunk async for chunk in adapter.stream("next", "ctx")] == ["next"]
+    args = spawn.await_args_list[1].args
+    assert spawn.await_count == 2 and args[args.index("--resume") + 1] == "new"
+
+
+async def test_a_refused_file_elsewhere_does_not_fail_the_turn(adapter, spawn):
+    # A subagent's own trouble, and a file from an earlier turn of the conversation.
+    subagent = dict(REFUSED, parent_tool_use_id="toolu_1")
+    spawn.side_effect = [
+        process(INIT, subagent, assistant("ok"), DONE),
+        process(INIT, REFUSED, assistant("ok"), DONE),
+    ]
+    assert await adapter.invoke("", context=request(picture())) == "ok"
+    assert "".join([chunk async for chunk in adapter.stream("plain text")]).endswith("ok")
 
 
 async def test_picture_then_plain_text_no_leak(adapter, spawn):
