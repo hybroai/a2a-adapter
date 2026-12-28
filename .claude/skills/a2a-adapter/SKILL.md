@@ -27,6 +27,7 @@ Expose an installed local agent without writing Python:
 ```bash
 a2a-adapter claude --port 9010
 a2a-adapter claude --image-input --image-mime-type image/png  # vision route, PNG only
+a2a-adapter claude --file-input                               # inline PDFs
 a2a-adapter codex --image-input --image-mime-type image/png   # local vision route, text required
 a2a-adapter pi --image-input -- --no-extensions
 a2a-adapter omp --image-input -- --no-extensions
@@ -63,6 +64,7 @@ serve_agent(adapter, host="127.0.0.1", port=9000) # Start A2A server
 | LangGraph workflow | `LangGraphAdapter(graph=graph)` |
 | CrewAI crew | `CrewAIAdapter(crew=crew)` |
 | Claude Code CLI | `ClaudeCodeAdapter(working_dir=...)` |
+| Claude Code with inline PDFs | `ClaudeCodeAdapter(working_dir=..., file_input=True)` and trusted clients |
 | Codex CLI | `CodexAdapter(working_dir=...)` |
 | Codex with inline images | `CodexAdapter(working_dir=..., image_input=True)` with `[images]`, a local vision-capable Codex and a nonblank text prompt |
 | Antigravity CLI (agy) | `AntigravityAdapter(working_dir=...)` |

@@ -18,6 +18,7 @@ The prompt picks the behaviour: ``mode:<name> tag:<tag> <text>``.
   linger  print "started", close stdout, keep running (stderr stays open)
   drip    print "tick N" every 0.2 s forever (never quiet long enough for a per-line timeout)
   crash   write a secret marker to stderr and exit 3
+  refuse  report a refused file, answer without it and succeed (as claude 2.1.358 does)
 
 Every run records its PIDs (its own, plus its children's) in
 ``$FAKE_AGENT_STATE/pids/<tag>.json`` before it blocks, so the driver can
@@ -141,12 +142,14 @@ def _claude_prompt(argv: list[str], prompt: str, resume: str | None, log: Path) 
             if block["type"] == "text":
                 texts.append(block["text"])
                 blocks.append(["text", hashlib.sha256(block["text"].encode()).hexdigest()])
-            elif block["type"] == "image":
-                source = block["source"]
+            elif block["type"] in ("image", "document"):
+                kind, source = block["type"], block["source"]
                 if source["type"] != "base64" or any(source["data"] in arg for arg in argv):
-                    raise ValueError("Expected inline image data only on stdin")
+                    raise ValueError("Expected inline file data only on stdin")
+                if (kind == "document") != (source["media_type"] == "application/pdf"):
+                    raise ValueError("Expected PDFs, and only those, in document blocks")
                 data = base64.b64decode(source["data"], validate=True)
-                blocks.append(["image", source["media_type"], hashlib.sha256(data).hexdigest()])
+                blocks.append([kind, source["media_type"], hashlib.sha256(data).hexdigest()])
             else:
                 raise ValueError("Unexpected Claude block")
         receipt = {"blocks": blocks}
@@ -245,6 +248,20 @@ def main() -> int:
         # Do not echo the image fixture even if a regression sends JSON as plain text.
         echo = "received" if log else text
         dialect.say(f"echo={echo} session={session} turn={turn} auth_env={auth_env}")
+    elif mode == "refuse":
+        error = "API Error: a document in the conversation could not be processed and was removed."
+        dialect.emit(
+            {
+                "type": "assistant",
+                "message": {
+                    "model": "<synthetic>",
+                    "content": [{"type": "text", "text": error}],
+                },
+                "parent_tool_use_id": None,
+                "error": "invalid_request",
+            }
+        )
+        dialect.say("answer without the file")
     elif mode == "slow":
         for i in range(1, 6):
             dialect.say(f"chunk {i}")

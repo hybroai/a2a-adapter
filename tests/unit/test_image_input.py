@@ -20,8 +20,10 @@ from google.protobuf.struct_pb2 import Value
 from PIL import Image, ImageFile, PngImagePlugin, WebPImagePlugin
 
 from a2a_adapter._image_input import (
+    _MAX_PDF_BYTES,
     ImageInputPolicy,
     InlineImage,
+    InlinePdf,
     extract_image_input,
     has_attachments,
 )
@@ -45,6 +47,11 @@ def _picture(fmt="PNG", size=(2, 3), *, animated=False):
 
 def _raw(data, mime="image/png"):
     return Part(raw=data, media_type=mime, filename="private-name.png")
+
+
+def _pdf(size=0):
+    head, tail = b"%PDF-1.7\n", b"\n%%EOF\n"
+    return head + b" " * (size - len(head) - len(tail)) + tail
 
 
 @pytest.fixture
@@ -178,6 +185,67 @@ def test_invalid_second_attachment_rejects_the_whole_turn_without_echoing(bad, p
         extract_image_input(ctx, policy)
     assert "private" not in str(caught.value)
     assert caught.value.__context__ is None
+
+
+def test_pdfs_and_images_keep_their_order_and_bytes(policy):
+    png, pdf = _picture(), _pdf()
+    # Some writers put bytes before the header and after the trailer; readers allow it.
+    loose = b"\xef\xbb\xbf" + pdf + b"\0" * 20
+    ctx = _context(
+        _raw(pdf, "Application/PDF; version=1.7"),
+        Part(text="A"),
+        _raw(png),
+        _raw(loose, "application/pdf"),
+    )
+    result = extract_image_input(ctx, policy, pdf=True)
+    assert result.parts == (InlinePdf(pdf), "A", InlineImage(png, "image/png"), InlinePdf(loose))
+    assert "%PDF" not in repr(result) + repr(result.parts[0])
+
+
+def test_pdfs_need_neither_images_nor_pillow(monkeypatch):
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    off = ImageInputPolicy()
+    pdf = _raw(_pdf(), "application/pdf")
+    assert extract_image_input(_context(pdf), off, pdf=True).parts == (InlinePdf(pdf.raw),)
+    with pytest.raises(UserFacingError, match="unsupported file MIME"):
+        extract_image_input(_context(pdf, _raw(b"\x89PNG")), off, pdf=True)
+
+
+@pytest.mark.parametrize(
+    ("bad", "error"),
+    [
+        (Part(url="https://private-host/a.pdf", media_type="application/pdf"), "inline files"),
+        (Part(data=Value(string_value="private-data")), "Only text and inline file parts"),
+        (_raw(b"", "application/pdf"), "Inline file data must not be empty"),
+        (_raw(_pdf(), ""), "unsupported file MIME"),
+        (_raw(_pdf(), "application/private-type"), "unsupported file MIME"),
+        (_raw(b"private-body\n%%EOF", "application/pdf"), "truncated"),
+        (_raw(b"%PDF-1.7\nprivate-body", "application/pdf"), "truncated"),
+        (_raw(b" " * 1024 + _pdf(), "application/pdf"), "truncated"),
+        (_raw(_pdf() + b" " * 1024, "application/pdf"), "truncated"),
+        (_raw(_pdf(_MAX_PDF_BYTES + 1), "application/pdf"), f"Each PDF is .* {_MAX_PDF_BYTES} "),
+    ],
+)
+def test_one_bad_part_rejects_a_turn_with_pdfs(bad, error, policy):
+    ctx = _context(_raw(_pdf(), "application/pdf"), Part(text="private-prompt"), bad)
+    with pytest.raises(UserFacingError, match=error) as caught:
+        extract_image_input(ctx, policy, pdf=True)
+    assert "private" not in str(caught.value)
+
+
+def test_pdfs_share_the_count_and_the_total_with_images(policy, monkeypatch):
+    png, pdf = _raw(_picture()), _raw(_pdf(), "application/pdf")
+    largest = _raw(_pdf(_MAX_PDF_BYTES), "application/pdf")
+    assert extract_image_input(_context(largest), policy, pdf=True).parts == (
+        InlinePdf(largest.raw),
+    )
+    for limit, exact in (("max_images", 2), ("max_total_bytes", len(png.raw) + len(pdf.raw))):
+        with monkeypatch.context() as patch:
+            patch.setattr(ImageInputPolicy, limit, exact)
+            assert len(extract_image_input(_context(png, pdf), policy, pdf=True).parts) == 2
+            patch.setattr(ImageInputPolicy, limit, exact - 1)
+            with pytest.raises(UserFacingError, match=str(exact - 1)):
+                extract_image_input(_context(png, pdf), policy, pdf=True)
 
 
 def test_rejects_mislabeled_images_and_bad_chunk_crc(policy):

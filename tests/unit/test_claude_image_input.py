@@ -1,8 +1,9 @@
-"""Claude's stream-json input, process ownership and replay boundaries."""
+"""Claude's stream-json input of images and PDFs, process ownership and replay boundaries."""
 
 import asyncio
 import base64
 import json
+import sys
 import threading
 from io import BytesIO
 from types import SimpleNamespace
@@ -27,6 +28,10 @@ def picture(color="red"):
     buf = BytesIO()
     Image.new("RGB", (2, 3), color).save(buf, format="PNG")
     return Part(raw=buf.getvalue(), media_type="image/png")
+
+
+def document(body=b""):
+    return Part(raw=b"%PDF-1.7\n" + body + b"\n%%EOF\n", media_type="application/pdf")
 
 
 def request(*parts, task="task"):
@@ -88,6 +93,17 @@ def adapter(tmp_path):
     )
 
 
+@pytest.fixture(params=["image", "pdf"])
+def attached(request, tmp_path):
+    """An adapter with one kind of attachment on, and such an attachment."""
+    options, part = {
+        "image": ({"image_input": True}, picture()),
+        "pdf": ({"file_input": True}, document()),
+    }[request.param]
+    store = str(tmp_path / "sessions.json")
+    return ClaudeCodeAdapter(str(tmp_path), session_store_path=store, **options), part
+
+
 def test_config_and_loader(tmp_path):
     config = {"adapter": "claude-code", "working_dir": str(tmp_path)}
     model = load_adapter(dict(config, image_input=True, image_mime_types=["image/png"]))
@@ -103,6 +119,81 @@ def test_config_and_loader(tmp_path):
         assert text_only.cli_args == args
 
 
+def test_file_config_and_loader(tmp_path):
+    config = {"adapter": "claude-code", "working_dir": str(tmp_path)}
+    for options, modes in [
+        ({}, ["text"]),
+        ({"file_input": True}, ["text", "application/pdf"]),
+        (
+            {
+                "file_input": True,
+                "file_mime_types": ["Application/PDF"],
+                "image_input": True,
+                "image_mime_types": ["image/png"],
+            },
+            ["text", "image/png", "application/pdf"],
+        ),
+    ]:
+        assert list(build_agent_card(load_adapter(config | options)).default_input_modes) == modes
+    for options in [
+        {"file_input": "false"},
+        {"file_mime_types": ["application/pdf"]},
+        {"file_input": True, "file_mime_types": []},
+        {"file_input": True, "file_mime_types": ["text/plain"]},
+    ]:
+        with pytest.raises(ValueError, match="file_"):
+            load_adapter(config | options)
+    for args in [["--input-format", "text"], ["--replay-user-messages"]]:
+        with pytest.raises(ValueError, match="file_input manages input format"):
+            load_adapter(config | {"file_input": True, "cli_args": args})
+
+
+@pytest.mark.parametrize("method", ["invoke", "stream"])
+async def test_text_images_and_pdfs_go_to_stdin_in_order(tmp_path, spawn, method):
+    adapter = ClaudeCodeAdapter(
+        str(tmp_path),
+        image_input=True,
+        file_input=True,
+        session_store_path=str(tmp_path / "sessions.json"),
+    )
+    proc = process(assistant("ok"), DONE)
+    spawn.return_value = proc
+    first, image, second = document(b"1"), picture(), document(b"2")
+    ctx = request(first, Part(text="Compare\n中"), image, second)
+    result = getattr(adapter, method)("not appended", "ctx", context=ctx)
+    assert (await result if method == "invoke" else [s async for s in result]) in ("ok", ["ok"])
+
+    def block(kind, part):
+        source = {
+            "type": "base64",
+            "media_type": part.media_type,
+            "data": base64.b64encode(part.raw).decode(),
+        }
+        return {"type": kind, "source": source}
+
+    payload = proc.stdin.write.call_args.args[0]
+    assert payload.count(b"\n") == 1 and payload.endswith(b"\n")
+    assert json.loads(payload)["message"]["content"] == [
+        block("document", first),
+        {"type": "text", "text": "Compare\n中"},
+        block("image", image),
+        block("document", second),
+    ]
+    args = spawn.await_args.args
+    assert args[args.index("--input-format") + 1] == "stream-json"
+    assert not any(base64.b64encode(first.raw).decode() in arg for arg in args)
+
+
+async def test_a_pdf_alone_works_without_pillow(tmp_path, spawn, monkeypatch):
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    adapter = ClaudeCodeAdapter(str(tmp_path), file_input=True)
+    proc = process(assistant("ok"), DONE)
+    spawn.return_value = proc
+    assert await adapter.invoke("", context=request(document())) == "ok"
+    content = json.loads(proc.stdin.write.call_args.args[0])["message"]["content"]
+    assert [block["type"] for block in content] == ["document"]
+
+
 async def test_invalid_attachments_do_not_execute_text(adapter, tmp_path, spawn):
     for target, bad in [
         (ClaudeCodeAdapter(str(tmp_path)), picture()),
@@ -110,12 +201,24 @@ async def test_invalid_attachments_do_not_execute_text(adapter, tmp_path, spawn)
         (adapter, Part(url="https://invalid.example/secret")),
         (adapter, Part(raw=b"", media_type="image/png")),
         (adapter, Part(data=_data())),
+        (adapter, document()),
+        (ClaudeCodeAdapter(str(tmp_path), file_input=True), picture()),
     ]:
         ctx = request(Part(text="do not run"), picture(), bad)
         with pytest.raises(UserFacingError) as error:
             await target.invoke("do not run", "ctx", context=ctx)
         assert "secret" not in str(error.value)
     spawn.assert_not_called()
+
+
+async def test_a_stale_session_is_retried_once_with_the_same_file(attached, spawn):
+    adapter, part = attached
+    adapter._sessions["ctx"] = "old"
+    first, second = process(code=1, stderr=STALE), process(assistant("ok"), DONE)
+    spawn.side_effect = [first, second]
+    assert await adapter.invoke("", "ctx", context=request(part)) == "ok"
+    assert spawn.await_count == 2 and adapter._sessions["ctx"] == "new"
+    assert first.stdin.write.call_args == second.stdin.write.call_args
 
 
 @pytest.mark.parametrize("method", ["invoke", "stream"])
@@ -163,9 +266,9 @@ async def test_ordered_stdin_survives_one_explicit_retry(adapter, spawn, method,
 
 
 @pytest.mark.parametrize("failure", ["silent", "started", "accepted", "echo", "wrong-id"])
-async def test_image_failure_does_not_replay_or_echo(adapter, spawn, failure, caplog):
+async def test_failure_does_not_replay_or_echo(attached, spawn, failure, caplog):
+    adapter, raw = attached
     adapter._sessions["ctx"] = "old"
-    raw = picture()
     encoded = base64.b64encode(raw.raw).decode()
     proc = {
         "silent": process(code=1),
@@ -183,10 +286,11 @@ async def test_image_failure_does_not_replay_or_echo(adapter, spawn, failure, ca
 
 
 @pytest.mark.parametrize("method", ["invoke", "stream"])
-async def test_a_refused_file_fails_the_turn_and_keeps_the_session(adapter, spawn, method):
+async def test_a_refused_file_fails_the_turn_and_keeps_the_session(attached, spawn, method):
+    adapter, part = attached
     refused = process(INIT, REFUSED, assistant("I can't read it."), DONE, code=None)
     spawn.side_effect = [refused, process(assistant("next"), DONE)]
-    ctx = request(Part(text="What does it say?"), picture())
+    ctx = request(Part(text="What does it say?"), part)
     said = []
     with pytest.raises(UserFacingError, match="^Claude Code could not process an attached file.$"):
         if method == "invoke":
@@ -214,22 +318,24 @@ async def test_a_refused_file_elsewhere_does_not_fail_the_turn(adapter, spawn):
     assert "".join([chunk async for chunk in adapter.stream("plain text")]).endswith("ok")
 
 
-async def test_picture_then_plain_text_no_leak(adapter, spawn):
+async def test_attachment_then_plain_text_no_leak(attached, spawn):
+    adapter, part = attached
     first, second = process(assistant("ok")), process(assistant("text"))
     spawn.side_effect = [first, second]
-    assert await adapter.invoke("", context=request(picture())) == "ok"
-    payload = json.loads(first.stdin.write.call_args.args[0])
-    assert [block["type"] for block in payload["message"]["content"]] == ["image"]
+    assert await adapter.invoke("", context=request(part)) == "ok"
+    (block,) = json.loads(first.stdin.write.call_args.args[0])["message"]["content"]
+    assert base64.b64decode(block["source"]["data"]) == part.raw
     assert [s async for s in adapter.stream("next")] == ["text"]
     assert "--input-format" not in spawn.await_args_list[-1].args
     second.stdin.write.assert_called_once_with(b"next")
 
 
 @pytest.mark.parametrize("action", ["cancel", "close", "disconnect"])
-async def test_stop_paused_consumer(adapter, spawn, action):
+async def test_stop_paused_consumer(attached, spawn, action):
+    adapter, part = attached
     proc = process(assistant("first"), assistant("late"), code=None)
     spawn.return_value = proc
-    ctx = request(picture())
+    ctx = request(part)
     stream = adapter.stream("", "ctx", context=ctx)
     async with asyncio.timeout(5):
         assert await anext(stream) == "first"
@@ -326,7 +432,8 @@ async def test_stop_just_as_a_failed_run_is_reaped_is_reported(adapter, spawn, a
 
 
 @pytest.mark.parametrize("action", ["cancel", "close"])
-async def test_stop_during_spawn_reaps_late_process_before_stdin(adapter, spawn, action):
+async def test_stop_during_spawn_reaps_late_process_before_stdin(attached, spawn, action):
+    adapter, part = attached
     entered, release = asyncio.Event(), asyncio.Event()
     proc = process(code=None)
 
@@ -336,7 +443,7 @@ async def test_stop_during_spawn_reaps_late_process_before_stdin(adapter, spawn,
         return proc
 
     spawn.side_effect = delayed
-    ctx = request(picture())
+    ctx = request(part)
     async with asyncio.timeout(5):
         task = asyncio.create_task(adapter.invoke("", context=ctx))
         await entered.wait()
@@ -352,7 +459,8 @@ async def test_stop_during_spawn_reaps_late_process_before_stdin(adapter, spawn,
     proc.wait.assert_awaited_once()
 
 
-async def test_close_waits_for_decoder_without_spawning(adapter, spawn, monkeypatch):
+async def test_close_waits_for_decoder_without_spawning(attached, spawn, monkeypatch):
+    adapter, part = attached
     loop = asyncio.get_running_loop()
     entered = asyncio.Event()
     release = threading.Event()
@@ -365,7 +473,7 @@ async def test_close_waits_for_decoder_without_spawning(adapter, spawn, monkeypa
 
     monkeypatch.setattr(adapter, "_attachment_message", decode)
     async with asyncio.timeout(5):
-        task = asyncio.create_task(adapter.invoke("", context=request(picture())))
+        task = asyncio.create_task(adapter.invoke("", context=request(part)))
         await entered.wait()
         loop.call_soon(release.set)
         await adapter.close()

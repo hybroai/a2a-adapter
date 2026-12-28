@@ -314,7 +314,46 @@ def test_antigravity_cli_reports_file_config_errors_before_serving(
     assert message in error and "Traceback" not in error
 
 
-@pytest.mark.parametrize("agent", ["claude", "codex", "pi", "omp", "openclaw", "dsh"])
+@pytest.mark.parametrize(
+    ("flags", "modes"),
+    [
+        (["--file-input"], ["text", "application/pdf"]),
+        (
+            [
+                "--file-input",
+                "--file-mime-type=application/pdf",
+                "--image-input",
+                "--image-mime-type=image/png",
+            ],
+            ["text", "image/png", "application/pdf"],
+        ),
+    ],
+)
+def test_claude_cli_file_modes(tmp_path, flags, modes):
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["claude", "--cwd", str(tmp_path), *flags, "--", "--model", "example"])
+    adapter = serve.call_args.args[0]
+    assert adapter.get_metadata().input_modes == modes
+    assert adapter.cli_args == ["--model", "example"]
+
+
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (["--file-mime-type=application/pdf"], "file_mime_types requires file_input=True."),
+        (["--file-input", "--file-mime-type=text/csv"], "only supported file types."),
+        (["--file-input", "--", "--input-format", "text"], "file_input manages input format"),
+    ],
+)
+def test_claude_cli_reports_file_config_errors_before_serving(tmp_path, flags, message, capsys):
+    with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
+        main(["claude", "--cwd", str(tmp_path), *flags])
+    serve.assert_not_called()
+    error = capsys.readouterr().err
+    assert message in error and "Traceback" not in error
+
+
+@pytest.mark.parametrize("agent", ["codex", "pi", "omp", "openclaw", "dsh"])
 @pytest.mark.parametrize("flag", ["--file-input", "--file-mime-type=text/csv"])
 def test_other_agents_reject_file_flags(tmp_path, agent, flag, capsys):
     with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):

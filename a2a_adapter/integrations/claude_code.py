@@ -17,7 +17,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from .._image_input import (
+    NO_ATTACHMENTS,
+    PDF_TYPES,
     ImageInputPolicy,
+    InlinePdf,
+    allowed_types,
     await_image_worker,
     extract_image_input,
     has_attachments,
@@ -63,6 +67,11 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
     Args:
         image_input: Accept inline images on a vision-capable Claude Code route.
         image_mime_types: Optional subset of supported static image formats.
+        file_input: Accept inline PDFs. Needs Claude Code 2.1.284 or later.
+            Only enable it for clients you trust: a PDF can hold instructions
+            the agent follows.
+        file_mime_types: Optional subset of the supported file types; today
+            only ``application/pdf``.
         skip_permissions: Enable ``--dangerously-skip-permissions`` flag.
             Allows Claude Code to execute tools without confirmation.
             When ``None`` (default), falls back to the
@@ -99,16 +108,20 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         *,
         image_input: bool = False,
         image_mime_types: Sequence[str] | None = None,
+        file_input: bool = False,
+        file_mime_types: Sequence[str] | None = None,
     ) -> None:
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
         if "--" in (cli_args or []):
             raise ValueError("cli_args must not contain '--'")
         self._image_policy = ImageInputPolicy(image_input, image_mime_types)
-        if image_input:
+        self._file_types = allowed_types("file", file_input, file_mime_types, PDF_TYPES)
+        if image_input or file_input:
+            option = "image_input" if image_input else "file_input"
             for arg in cli_args or ():
                 if arg.partition("=")[0] in ("--input-format", "--replay-user-messages"):
-                    raise ValueError("image_input manages input format and forbids user replay")
+                    raise ValueError(f"{option} manages input format and forbids user replay")
             self._decode_lock = asyncio.Lock()
         super().__init__(
             working_dir=working_dir,
@@ -139,6 +152,10 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 "Claude Code will execute tools without permission prompts. "
                 "Only use in trusted, sandboxed environments."
             )
+
+    @property
+    def _rejects_attachments(self) -> bool:
+        return not (self._image_policy.enabled or self._file_types)
 
     # ──── Public Interface ────
 
@@ -195,7 +212,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
 
     def _attachment_message(self, context) -> str:
         """Serialize the current message once, including on a stale-session retry."""
-        request = extract_image_input(context, self._image_policy)
+        request = extract_image_input(context, self._image_policy, pdf=bool(self._file_types))
         assert request is not None
         content = []
         for part in request.parts:
@@ -205,7 +222,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             else:
                 content.append(
                     {
-                        "type": "image",
+                        "type": "document" if isinstance(part, InlinePdf) else "image",
                         "source": {
                             "type": "base64",
                             "media_type": part.media_type,
@@ -228,8 +245,8 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         lock: asyncio.Lock,
         deadline: float,
     ) -> AsyncGenerator[str, None]:
-        if not self._image_policy.mime_types:
-            raise UserFacingError("Attachment input is not enabled.")
+        if not (self._image_policy.enabled or self._file_types):
+            raise UserFacingError(NO_ATTACHMENTS)
         async with lock:
             async with self._decode_lock:
                 worker = asyncio.create_task(asyncio.to_thread(self._attachment_message, context))
@@ -263,7 +280,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         return AdapterMetadata(
             name=self._name or "Claude Code",
             description=self._description or "Claude Code coding agent",
-            input_modes=["text", *self._image_policy.mime_types],
+            input_modes=["text", *self._image_policy.mime_types, *self._file_types],
             streaming=True,
             skills=self._skills,
             provider=self._provider,

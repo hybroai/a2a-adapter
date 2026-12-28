@@ -225,18 +225,28 @@ tuple is set, `_run_subprocess` returns those parts as `list[Part]` and
 ignores `text`. The executor then writes them to the response artifact in
 order. `OpenClawAdapter` with `media_output=True` uses this for media URLs.
 
-### Claude Code inline images
+### Claude Code inline images and PDFs
 
 `ClaudeCodeAdapter` reads the original `context.message.parts` only when
-attachments are present. The optional `images` extra supplies Pillow; the
+attachments are present. `image_input` and `file_input` turn on images and PDFs
+separately. The optional `images` extra supplies Pillow for images; the
 shared policy checks MIME, count, bytes, dimensions and static image data
 before the first CLI call. The same MIME set drives the default Agent Card.
 A prebuilt card or skill may advertise fewer image types, not more; narrowing
 the advertisement does not change the adapter's own checks.
 
-Both `invoke` and `stream` use one streaming subprocess path for images.
+For PDFs, `extract_image_input(..., pdf=True)` checks the type, the size, and
+the header and trailer; pages, passwords and content are left to Claude. Images
+and PDFs share one count and one total size. A PDF goes out as a base64
+`document` block, which the
+[Agent SDK reference](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusermessage)
+allows in a user message. Claude Code 2.1.358 read one, also in a resumed
+session (live check). Before 2.1.284, a malformed document block made every
+later turn of the session fail.
+
+Both `invoke` and `stream` use one streaming subprocess path for attachments.
 It sends one ordered user message on stdin with `--input-format stream-json`,
-then EOF. No image file or prompt argument is created. The wire reference is
+then EOF. No file or prompt argument is created. The wire reference is
 the [Python Agent SDK bundling Claude Code 2.1.347](https://github.com/anthropics/claude-agent-sdk-python/blob/33f3d43a285ee8ac8b1605a9074fb6d7a2970a03/src/claude_agent_sdk/_cli_version.py)
 and its [user-message transport](https://github.com/anthropics/claude-agent-sdk-python/blob/33f3d43a285ee8ac8b1605a9074fb6d7a2970a03/src/claude_agent_sdk/client.py#L307-L326).
 The offline fixture checks that contract, not a live CLI or model.
@@ -246,7 +256,7 @@ and waits for demand after each chunk. Cancel, timeout and close can stop it
 even while a caller holds a yielded chunk. A retry rebuilds the command
 with the same stdin only for an explicit missing resumed session before
 any work; a silent failure does not qualify. Claude's raw failure details
-are withheld for image turns because stderr or an error event can echo
+are withheld for these turns because stderr or an error event can echo
 the attachment. Request diagnostics must also protect raw parts before
 the executor sees them, including on requests rejected by the SDK.
 
@@ -455,7 +465,7 @@ counts as work started, so invoke and stream cannot drift apart.
 Bridge between `BaseA2AAdapter` and A2A SDK's `AgentExecutor`:
 
 - Extracts `user_input` from `RequestContext.get_user_input()`
-- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, `AntigravityAdapter` unless `file_input` is on, and every adapter with an `_image_policy` that is off. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
+- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, `AntigravityAdapter` unless `file_input` is on, `ClaudeCodeAdapter` unless `image_input` or `file_input` is on, and every other adapter with an `_image_policy` that is off. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
 - Puts a copy of the user's message into the `history` of the new task it enqueues, with the content or link of each file emptied (the name and type stay; a link can hold a signature). The SDK adds the rest: a follow-up message as it was sent, with its files, and each earlier status message when the next status arrives. So `history` holds, in order, the user's message, the agent's progress messages, and after a question the question and the reply; the last answer or open question is only in `status.message`. A message that reuses a `messageId` already in the history is not added
 - Calls `adapter.invoke()` or `adapter.stream()`
 - Converts results to A2A events via `TaskUpdater`

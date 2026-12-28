@@ -169,7 +169,8 @@ from a2a_adapter import (
     DeepSeekHarnessAdapter, DeepSeekHarnessHeadlessAdapter,
 )
 
-claude = ClaudeCodeAdapter(working_dir="/path/to/project")  # claude_path, cli_args, skip_permissions
+claude = ClaudeCodeAdapter(working_dir="/path/to/project")  # claude_path, cli_args, skip_permissions,
+                                                            # file_input, file_mime_types
 codex = CodexAdapter(working_dir="/path/to/project")        # codex_path, cli_args, bypass_approvals,
                                                             # skip_git_check (needed outside a git repo), env_vars
 agy = AntigravityAdapter(working_dir="/path/to/project")    # agy_path, cli_args, skip_permissions, env_vars,
@@ -248,6 +249,18 @@ fail before a turn; while disabled, a message with any file is refused
 each and 16 MiB combined in raw bytes, 8,000 pixels per side, 16 million
 pixels per image. A provider may reject smaller requests. Configure proxy
 limits separately. Do not assume native session or A2A task history is ephemeral.
+
+**Claude Code PDF input**: `ClaudeCodeAdapter(working_dir=".", file_input=True)`
+or `a2a-adapter claude --file-input`. Send inline
+`Part(raw=..., media_type="application/pdf")`, with or without text; for direct
+calls pass `context=ctx`. It needs Claude Code 2.1.284 or later, not the
+`images` extra. With `image_input` also on, text, images and PDFs keep their
+order. Limits: 10 files, 10 MiB per PDF, 16 MiB in total, images included. URLs,
+other types and truncated files fail the message before a turn. If Claude
+refuses an image or a PDF (for example one with a password), the task fails with
+"Claude Code could not process an attached file." and the conversation can go
+on. Enable it only for trusted clients, since a PDF can hold instructions the
+agent follows.
 
 Pi runs one process and one session per A2A `contextId` (stored under `.../pi/<hash>/sessions`): a new context, or none, starts a new session, and a known one continues its session, also after a server restart. At most 8 turns run at once and more wait; at most 4 idle processes stay open, for up to 10 minutes. With `session_id` the server has that one session and serves one conversation: tasks from any other context fail (the client is told that the agent is already in use by another conversation). `enforce_single_context=False` lets every context share one session (`a2a-pi-agent`). After an upgrade from 0.4 or earlier, `session_id="a2a-pi-agent"` continues the old session.
 
@@ -364,6 +377,7 @@ Run it from the project directory the agent should work in. Options before `--` 
 
 Agent-specific options:
 - **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
+- **`claude`:** `--file-input` (accept inline PDFs), `--file-mime-type` (restrict it to a type; today only `application/pdf`).
 - **`antigravity`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
 - **`pi`:** `--session-id` (one fixed session for one conversation; default: a session per conversation), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
 - **`omp`:** `--model`, `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`), `--session-dir`; `A2A_OMP_COMMAND` selects an omp source command. Session, mode, approval and provider flags after `--` are rejected (give `--model` as `provider/id`), as are a leading omp subcommand such as `acp` and a second `--`.
