@@ -286,9 +286,16 @@ async def test_failure_does_not_replay_or_echo(attached, spawn, failure, caplog)
 
 
 @pytest.mark.parametrize("method", ["invoke", "stream"])
-async def test_a_refused_file_fails_the_turn_and_keeps_the_session(attached, spawn, method):
+@pytest.mark.parametrize("ending", ["answer", "silent", "error", "crash"])
+async def test_a_refused_file_fails_the_turn_once_claude_has_ended(attached, spawn, method, ending):
     adapter, part = attached
-    refused = process(INIT, REFUSED, assistant("I can't read it."), DONE, code=None)
+    adapter._sessions["ctx"] = "new"
+    refused = {
+        "answer": process(INIT, REFUSED, assistant("I can't read it."), DONE),
+        "silent": process(INIT, REFUSED, DONE),
+        "error": process(INIT, REFUSED, {"type": "result", "is_error": True, "result": "x"}),
+        "crash": process(INIT, REFUSED, code=1),
+    }[ending]
     spawn.side_effect = [refused, process(assistant("next"), DONE)]
     ctx = request(Part(text="What does it say?"), part)
     said = []
@@ -299,8 +306,10 @@ async def test_a_refused_file_fails_the_turn_and_keeps_the_session(attached, spa
             async for chunk in adapter.stream("", "ctx", context=ctx):
                 said.append(chunk)
     assert said == []
-    refused.kill.assert_called_once()
-    refused.wait.assert_awaited()
+    if ending != "error":
+        # Read to the end: only then has Claude taken the file out of its session.
+        assert refused.stdout.at_eof()
+        refused.kill.assert_not_called()
 
     assert [chunk async for chunk in adapter.stream("next", "ctx")] == ["next"]
     args = spawn.await_args_list[1].args

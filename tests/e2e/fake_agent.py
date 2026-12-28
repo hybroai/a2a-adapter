@@ -18,7 +18,9 @@ The prompt picks the behaviour: ``mode:<name> tag:<tag> <text>``.
   linger  print "started", close stdout, keep running (stderr stays open)
   drip    print "tick N" every 0.2 s forever (never quiet long enough for a per-line timeout)
   crash   write a secret marker to stderr and exit 3
-  refuse  report a refused file, answer without it and succeed (as claude 2.1.358 does)
+  refuse  report a refused file, answer without it and succeed. As with claude
+          2.1.358, the file leaves the session only when that turn ends: if the
+          run is killed before, the next one reports it again
 
 Every run records its PIDs (its own, plus its children's) in
 ``$FAKE_AGENT_STATE/pids/<tag>.json`` before it blocks, so the driver can
@@ -243,12 +245,10 @@ def main() -> int:
         return 3
 
     dialect.start(session)
-    if mode == "reply":
-        auth_env = "present" if "A2A_AUTH_TOKEN" in os.environ else "absent"
-        # Do not echo the image fixture even if a regression sends JSON as plain text.
-        echo = "received" if log else text
-        dialect.say(f"echo={echo} session={session} turn={turn} auth_env={auth_env}")
-    elif mode == "refuse":
+    refused = STATE / "refused" / session
+    if mode == "refuse":
+        write_json(refused, True)
+    if refused.exists():
         error = "API Error: a document in the conversation could not be processed and was removed."
         dialect.emit(
             {
@@ -261,7 +261,15 @@ def main() -> int:
                 "error": "invalid_request",
             }
         )
+        time.sleep(0.3)
+        refused.unlink()
+    if mode == "refuse":
         dialect.say("answer without the file")
+    elif mode == "reply":
+        auth_env = "present" if "A2A_AUTH_TOKEN" in os.environ else "absent"
+        # Do not echo the image fixture even if a regression sends JSON as plain text.
+        echo = "received" if log else text
+        dialect.say(f"echo={echo} session={session} turn={turn} auth_env={auth_env}")
     elif mode == "slow":
         for i in range(1, 6):
             dialect.say(f"chunk {i}")

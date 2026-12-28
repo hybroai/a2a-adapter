@@ -52,6 +52,7 @@ class _StreamRun:
 
     started: bool = False
     has_attachments: bool = False
+    file_refused: bool = False
     attachment_session_id: str | None = None
 
 
@@ -267,14 +268,19 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 )
                 async with aclosing(inner):
                     async for chunk in inner:
-                        yield chunk
+                        # Claude goes on without a refused file: do not send that answer.
+                        if not run.file_refused:
+                            yield chunk
             except (CancelledByAdapterError, UserFacingError):
                 raise
             except Exception:
-                # Claude diagnostics can quote stdin, including base64 attachments.
-                raise RuntimeError("Claude Code attachment request failed") from None
+                if not run.file_refused:
+                    # Claude diagnostics can quote stdin, including base64 attachments.
+                    raise RuntimeError("Claude Code attachment request failed") from None
             finally:
                 _stream_run.reset(token)
+            if run.file_refused:
+                raise UserFacingError("Claude Code could not process an attached file.")
 
     def get_metadata(self) -> AdapterMetadata:
         return AdapterMetadata(
@@ -387,8 +393,11 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 and obj.get("error") == "invalid_request"
                 and not obj.get("parent_tool_use_id")
             ):
-                # The API refused a file. Claude would go on without it and report success.
-                raise UserFacingError("Claude Code could not process an attached file.")
+                # The API refused a file. Claude goes on without it and reports success, so
+                # _attachment_turn fails the turn, but only once Claude has ended: stopped
+                # earlier, it keeps the file in the session and the next file fails too.
+                run.file_refused = True
+                return None
             chunks = self._extract_text(obj)
             if chunks:
                 return StreamEvent(text="".join(chunks), new_message=True)

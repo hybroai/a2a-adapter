@@ -263,10 +263,12 @@ the executor sees them, including on requests rejected by the SDK.
 When the API refuses a file, Claude Code (2.1.358, live check) removes it from
 the session, goes on without it and ends with `is_error: false`. The only sign
 is an `assistant` event with `error: "invalid_request"`. In a turn with
-attachments that event stops Claude and fails the task, because the agent would
-otherwise work without a file the client sent. The session is kept. A
-subagent's event does not count, nor does one in a text-only turn, where the
-file is from an earlier message.
+attachments the adapter then sends nothing more, lets Claude end, and fails the
+task. Claude must not be stopped at the event: it saves the removal later, so
+the file would stay in the session and be refused again with the next file
+(seen live). A cancel or timeout after the event has that effect; the next turn
+that runs to its end clears it. A subagent's event does not count, nor does one
+in a text-only turn, where the file is from an earlier message.
 
 ### Codex inline images
 

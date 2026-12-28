@@ -217,6 +217,10 @@ async def scenario_claude_pdf(ws: Workspace) -> None:
                 expect("without the file" not in sent, "the answer without the file was sent")
                 expect_input(resume, text_block("mode:refuse"), block)
             after = await send(client, [pdf], context_id=context)
+            expect(
+                after["status"]["state"] == "TASK_STATE_COMPLETED",
+                f"a good PDF after a refused one failed: {after['status']}",
+            )
             expect(session in artifact_text(after), f"new session: {artifact_text(after)!r}")
             expect_input(session, block)
 

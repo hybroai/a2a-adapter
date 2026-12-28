@@ -76,7 +76,10 @@ not see your filenames, so refer to files by their order ("the second PDF").
 
 Claude can still refuse a PDF, for example one with a password or too many
 pages. The task then fails with "Claude Code could not process an attached
-file.", and the conversation can go on. Limits on
+file.", and the conversation can go on. The task fails only when Claude has
+finished its turn: until then it works without the file, and can still run
+tools. If you cancel in that time, or it times out, the next message with a
+file can fail with the same error; send it again. Limits on
 [pages](https://platform.claude.com/docs/en/build-with-claude/pdf-support) and
 [request size](https://platform.claude.com/docs/en/api/overview#request-size-limits)
 depend on the model and provider; Amazon Bedrock takes 20 MB per request,
