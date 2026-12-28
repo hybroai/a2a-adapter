@@ -30,7 +30,14 @@ from .e2e.harness import (
     status_text,
     stream,
 )
-from .e2e.runtime import AGENT_TIMEOUT, SECRET_STDERR, pdf_part, run_scenarios, session_of
+from .e2e.runtime import (
+    AGENT_TIMEOUT,
+    PDF_MARKER,
+    SECRET_STDERR,
+    pdf_part,
+    run_scenarios,
+    session_of,
+)
 from .omp_fake import FakeOmp
 
 PNG_MARKER = "private-png-metadata-7e8852"
@@ -176,9 +183,10 @@ async def scenario_claude(ws: Workspace) -> None:
             blocks = [pdf_block, _text_block("compare"), png_block, pdf_block]
             _expect_inputs(log, {"resume": None, "blocks": blocks})
 
-    async with check("claude: debug and subprocess logs contain no image data or stderr"):
+    async with check("claude: debug and subprocess logs contain no file data or stderr"):
         markers = [PNG_MARKER, SECRET_STDERR, png["raw"][56:88], jpeg["raw"][:40]]
-        for path in (server.log_path, limited.log_path):
+        markers += [PDF_MARKER, pdf["raw"][16:48]]
+        for path in (server.log_path, limited.log_path, mixed.log_path):
             output = path.read_text(errors="replace")
             expect(bool(output), "no server output captured")
             for marker in markers:

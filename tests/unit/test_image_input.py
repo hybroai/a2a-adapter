@@ -221,6 +221,7 @@ def test_pdfs_need_neither_images_nor_pillow(monkeypatch):
         (_raw(_pdf(), "application/private-type"), "unsupported file MIME"),
         (_raw(b"private-body\n%%EOF", "application/pdf"), "truncated"),
         (_raw(b"%PDF-1.7\nprivate-body", "application/pdf"), "truncated"),
+        (_raw(b"%%EOF\n%PDF-1.7", "application/pdf"), "truncated"),
         (_raw(b" " * 1024 + _pdf(), "application/pdf"), "truncated"),
         (_raw(_pdf() + b" " * 1024, "application/pdf"), "truncated"),
         (_raw(_pdf(_MAX_PDF_BYTES + 1), "application/pdf"), f"Each PDF is .* {_MAX_PDF_BYTES} "),
