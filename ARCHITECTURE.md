@@ -300,8 +300,9 @@ the turn leaves it. The paths go into the prompt relative to `working_dir`, so
 options that make Codex run elsewhere (`-C`, `--cd`, `--worktree`, remote exec)
 are refused. A cancel or timeout kills and reaps Codex before the files go. Every
 [sandbox mode](https://learn.chatgpt.com/docs/sandboxing) lets Codex read its
-working directory, so no permission is relaxed. A retry for a missing thread
-uses the same files.
+working directory, so no permission is relaxed. Codex 0.162.1 (macOS) read a
+file in the git-ignored directory with `cat` in a live check. A retry for a
+missing thread uses the same files.
 
 ### Antigravity text files
 
