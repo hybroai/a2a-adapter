@@ -227,7 +227,8 @@ def extract_image_input(
 
 def _looks_like_pdf(data: bytes) -> bool:
     """Only the header and trailer, where PDF readers look for them. Claude checks the rest."""
-    return b"%PDF-" in data[:1024] and b"%%EOF" in data[-1024:]
+    header = data.find(b"%PDF-", 0, 1024)
+    return header != -1 and data.find(b"%%EOF", max(header, len(data) - 1024)) != -1
 
 
 def image_content_blocks(image_input: ImageInput) -> tuple[dict[str, str], ...]:
