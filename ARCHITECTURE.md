@@ -235,7 +235,7 @@ before the first CLI call. The same MIME set drives the default Agent Card.
 A prebuilt card or skill may advertise fewer image types, not more; narrowing
 the advertisement does not change the adapter's own checks.
 
-For PDFs, `extract_image_input(..., pdf=True)` checks the type, the size, and
+For PDFs, `extract_image_input(..., file_types=...)` checks the type, the size, and
 the header and trailer; pages, passwords and content are left to Claude. Images
 and PDFs share one count and one total size. A PDF goes out as a base64
 `document` block, which the
