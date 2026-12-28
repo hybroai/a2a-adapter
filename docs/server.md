@@ -219,6 +219,8 @@ size fails the task:
 - Images: [images.md](images.md)
 - Claude Code PDFs: [adapters/claude-code.md](adapters/claude-code.md#pdf-files)
 - Codex text files: [adapters/codex.md](adapters/codex.md#text-files)
+- DeepSeek Harness text files:
+  [adapters/deepseek-harness.md](adapters/deepseek-harness.md#text-files)
 - Antigravity text files: [adapters/antigravity.md](adapters/antigravity.md)
 - `N8nAdapter(multimodal_mode=True)`: [adapters/n8n.md](adapters/n8n.md)
 - An adapter you write directly on `BaseA2AAdapter` receives every

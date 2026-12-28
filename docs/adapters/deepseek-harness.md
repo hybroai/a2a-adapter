@@ -63,8 +63,8 @@ under `--dsh-home` (default: `$DSH_HOME`, else
 directory), so it resumes after the server restarts. Turns run one at a
 time across all conversations.
 
-For text, `--timeout` counts only the turn's own run. For images it also
-covers queueing and decoding.
+For text, `--timeout` counts only the turn's own run. For images and files it
+also covers queueing, checking and saving them.
 
 ## Images
 
@@ -98,3 +98,67 @@ image-only messages. An incomplete image turn fails even if some text
 has already streamed. Headless mode does not accept images.
 
 Shared limits and failure cases are in [../images.md](../images.md).
+
+## Text files
+
+File input is off by default. With `--file-input`, a message can carry text
+files next to its text. It works with any model and does not need `[images]`:
+
+```bash
+a2a-adapter dsh --file-input
+a2a-adapter dsh --file-input --file-mime-type text/x-patch --file-mime-type text/x-log
+```
+
+The same in Python, and the parts an A2A client would send:
+
+```python
+from pathlib import Path
+from a2a.types import Part
+from a2a_adapter import DeepSeekHarnessAdapter
+
+dsh = DeepSeekHarnessAdapter(
+    working_dir=".", file_input=True, file_mime_types=["text/x-patch", "text/x-log"]
+)
+parts = [
+    Part(text="Does the patch fix the error in the log?"),
+    Part(raw=Path("fix.patch").read_bytes(), media_type="text/x-patch"),
+    Part(raw=Path("server.log").read_bytes(), media_type="text/x-log"),
+]
+```
+
+Without a type list, all supported types are accepted: `text/plain`,
+`text/markdown`, `text/csv`, `application/json`, `text/x-log`, `text/x-diff`,
+and `text/x-patch`. The Agent Card lists the enabled ones. With
+`--image-input` as well, one message can hold both.
+
+Send at most 10 files, 3 MiB each and 16 MiB in total before base64. Images
+count towards the 10 and the 16 MiB. Files must be valid UTF-8 without NUL
+bytes, and the message must include nonblank text. URLs, other types, and
+invalid files fail the whole message before the agent runs. As with images, a
+turn that does not complete fails even if some text has already streamed.
+
+For each message the adapter saves the files in a new private directory,
+`.a2a-files-<random>`, in the working directory, adds their paths to the
+prompt, and removes the directory when the task ends, including after an
+error, cancellation, or timeout. The working directory must be writable for
+the server. Git ignores the directory, and your own `.gitignore` is not
+changed.
+
+Before you turn this on:
+
+- A file can hold instructions the agent follows. Enable it only for clients
+  you trust.
+- Another agent or server working in the same directory can read the files
+  while the task runs.
+- If the server is killed with `kill -9`, or the removal fails, a
+  `.a2a-files-*` directory can stay behind. Delete it when no server is running.
+- DeepSeek Harness can keep what it read in its own session after the files are
+  gone.
+- The agent does not see your filenames, so refer to files by their order ("the
+  second file"). If it cannot read one, the adapter does not notice; the prompt
+  asks the agent to say so. A custom profile must keep a tool that reads files.
+
+PDFs and other binary files are not supported. The SDK takes only text and
+images: its [server](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.5/packages/sdk/server/README.md)
+accepts "raster images, not general file uploads" (checked in 0.2.1-rc.2 and
+0.3.0-rc.5). Headless mode accepts no files.

@@ -445,11 +445,22 @@ async def scenario_dsh(ws: Workspace) -> None:
                 expect(marker not in response, "sensitive data in SDK failure stream")
             _expect_inputs(log, {"resume": False, "blocks": [_text_block("fail"), png_block]})
 
-    async with check("dsh: SDK errors and debug logs contain no image data"):
-        output = server.log_path.read_text(errors="replace")
-        expect(bool(output), "no server output captured")
-        for marker in markers:
-            expect(marker not in output, "sensitive data in server output")
+    async with Server(ws, [*args, "--file-input"], env) as mixed, client_for(mixed) as client:
+        async with check("dsh: images and text files in one message"):
+            text = "# private-note-text-61fa\n"
+            note = raw_part(text.encode(), "text/markdown")
+            await expect_reply(client, [png, note, {"text": "both"}], "ready", context_id="mixed")
+            files = [[".md", _digest(text)]]
+            blocks = [png_block, _text_block("both")]
+            _expect_inputs(log, {"resume": False, "files": files, "blocks": blocks})
+            expect(not list(ws.cwd.glob(".a2a-files-*")), "text files left behind")
+
+    async with check("dsh: SDK errors and debug logs contain no file data"):
+        for path in (server.log_path, mixed.log_path):
+            output = path.read_text(errors="replace")
+            expect(bool(output), "no server output captured")
+            for marker in (*markers, text.strip(), note["raw"], ".a2a-files-"):
+                expect(marker not in output, "sensitive data in server output")
 
 
 async def scenario_codex(ws: Workspace) -> None:

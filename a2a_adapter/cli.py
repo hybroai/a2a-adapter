@@ -375,6 +375,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_server_options(dsh_parser)
     _add_image_options(dsh_parser)
+    _add_file_options(dsh_parser, "inline text files next to a text prompt", FILE_SUFFIXES)
     dsh_parser.add_argument("--model", help="Model id (--image-input requires deepseek-flash)")
     dsh_parser.add_argument(
         "--provider", help="Model provider (--image-input requires deepseek-official)"
@@ -661,6 +662,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 description=description,
                 skills=skills,
                 **_image_options(args),
+                **_file_options(args),
             )
         except ValueError as error:
             parser.error(str(error))

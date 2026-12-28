@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 from .errors import JsonRpcError
 
+_FILE_LIST = "\n\nThe user attached these files"
+
 # Session history outlives a runtime but not the server process.
 _history: dict[str, str] = {}
 
@@ -39,9 +41,29 @@ def _notification(session_id, text):
     )
 
 
-def _record_prompt(path, prompt, resumed):
+def _take_files(prompt):
+    """Cut the file list off the last text block; return each listed file's path and content."""
+    files = []
+    for block in prompt if isinstance(prompt, list) else ():
+        if block["type"] != "text":
+            continue
+        block["text"], found, listed = block["text"].partition(_FILE_LIST)
+        for line in listed.splitlines()[1:] if found else ():
+            path = line.removeprefix("- ")
+            if not os.path.isabs(path):
+                raise ValueError("expected absolute file paths")
+            with open(path, "rb") as file:
+                files.append((path, file.read()))
+    return files
+
+
+def _record_prompt(path, prompt, resumed, files):
     """Check rc2 Session.run blocks independently; persist only MIME and digests."""
     record = {"resume": resumed}
+    if files:
+        record["files"] = [
+            [os.path.splitext(name)[1], hashlib.sha256(data).hexdigest()] for name, data in files
+        ]
     try:
         if isinstance(prompt, str):
             record["text"] = hashlib.sha256(prompt.encode()).hexdigest()
@@ -74,12 +96,13 @@ class Session:
         if self.closed.is_set():
             raise RuntimeError("closed runtime")
         if path := os.environ.get("FAKE_DSH_INPUT_LOG"):
-            _record_prompt(path, prompt, self.resumed)
+            files = _take_files(prompt)
+            _record_prompt(path, prompt, self.resumed, files)
             if isinstance(prompt, list):
                 control = prompt[0].get("text")
                 if control == "fail":
                     on_notification(_notification(self.id, "partial"))
-                    detail = "private-dsh-error: " + prompt[1]["data"]
+                    detail = f"private-dsh-error: {files} {prompt[1:]}"
                     reason = {"error": {"code": "attachment", "message": detail}}
                     event = {"type": "turn/end", "data": {"reason": reason}}
                     return SimpleNamespace(

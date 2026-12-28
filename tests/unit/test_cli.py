@@ -6,6 +6,7 @@ from unittest.mock import ANY, patch
 
 import pytest
 
+from a2a_adapter._file_input import FILE_SUFFIXES
 from a2a_adapter.cli import main
 from a2a_adapter.integrations.antigravity import AntigravityAdapter
 from a2a_adapter.integrations.claude_code import ClaudeCodeAdapter
@@ -360,7 +361,7 @@ def test_codex_cli_keeps_files_and_codex_in_one_directory(tmp_path, capsys):
     assert "local exec in working_dir" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("agent", ["pi", "omp", "openclaw", "dsh"])
+@pytest.mark.parametrize("agent", ["pi", "omp", "openclaw"])
 @pytest.mark.parametrize("flag", ["--file-input", "--file-mime-type=text/csv"])
 def test_other_agents_reject_file_flags(tmp_path, agent, flag, capsys):
     with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
@@ -727,6 +728,37 @@ def test_dsh_cli_reports_image_config_errors_before_serving(tmp_path, flags, cap
     serve.assert_not_called()
     error = capsys.readouterr().err
     assert "error:" in error and "Traceback" not in error
+
+
+@pytest.mark.parametrize(
+    ("flags", "modes"),
+    [
+        (["--file-input"], ["text", *FILE_SUFFIXES]),
+        (
+            ["--file-input", "--file-mime-type=text/csv", "--image-input", *_DSH_VISION_ROUTE]
+            + ["--image-mime-type=image/png"],
+            ["text", "image/png", "text/csv"],
+        ),
+    ],
+)
+def test_dsh_cli_file_modes(tmp_path, flags, modes):
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["dsh", "--cwd", str(tmp_path), *flags])
+    assert serve.call_args.args[0].get_metadata().input_modes == modes
+
+
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (["--file-mime-type=text/csv"], "file_mime_types requires file_input=True."),
+        (["--file-input", "--file-mime-type=application/pdf"], "only supported file types."),
+    ],
+)
+def test_dsh_cli_reports_file_config_errors_before_serving(tmp_path, flags, message, capsys):
+    with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
+        main(["dsh", "--cwd", str(tmp_path), *flags])
+    serve.assert_not_called()
+    assert message in capsys.readouterr().err
 
 
 def test_dsh_cli_rejects_native_args_after_separator(tmp_path, capsys):
