@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import hashlib
 import json
@@ -355,6 +356,80 @@ async def scenario_codex(ws: Workspace) -> None:
                 await asyncio.gather(sent, return_exceptions=True)
 
 
+async def scenario_codex_files(ws: Workspace) -> None:
+    """Codex with only text files on. Runs without the images extra."""
+    marker = "private-file-text-20f7"
+    csv = raw_part(f"a,b\n{marker},1\n".encode(), "text/csv")
+    patch = raw_part(f"--- a\n+++ b\n+{marker}\n".encode(), "text/x-patch")
+    log = ws.fake_state / "codex-files.jsonl"
+    log.touch()
+    tmp = ws.root.resolve() / "codex-files-tmp"
+    tmp.mkdir()
+
+    def digest(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+
+    csv_block = [".csv", digest(base64.b64decode(csv["raw"]))]
+    patch_block = [".patch", digest(base64.b64decode(patch["raw"]))]
+
+    async def expect_input(resume: str | None, text: str, *files: list[str]) -> None:
+        received = [json.loads(line) for line in log.read_text().splitlines()]
+        log.write_text("")
+        got = [(r["resume"], r["stdin"], r["files"], r["images"]) for r in received]
+        expect(got == [(resume, digest(text.encode()), list(files), [])], f"input: {got}")
+        # CancelTask can publish its terminal status before the invocation has cleaned up.
+        async with asyncio.timeout(5):
+            while list(ws.cwd.glob(".a2a-files-*")):
+                await asyncio.sleep(0.02)
+
+    args = cli_args("codex", ws, "--file-input", "--expose-error-details", debug=True)
+    env = {"FAKE_CODEX_INPUT_LOG": str(log), "TMPDIR": str(tmp)}
+    env |= {"A2A_CODEX_BYPASS_APPROVALS": "0", "A2A_CODEX_SKIP_GIT_CHECK": "0"}
+    server = Server(ws, [*args, "--", "--model", "fixture-vision"], env)
+    async with server, client_for(server) as client:
+        async with check("codex: text files reach the agent byte for byte and are removed"):
+            modes = (await expect_card(client, streaming=False))["defaultInputModes"]
+            expect(modes[0] == "text" and len(modes) == 8, f"input modes: {modes}")
+            first = await send(client, [{"text": "read"}, csv, patch])
+            expect(first["status"]["state"] == "TASK_STATE_COMPLETED", f"{first['status']}")
+            await expect_input(None, "read", csv_block, patch_block)
+            session, context = session_of(artifact_text(first)), first["contextId"]
+            again = await send(client, [patch, {"text": "again"}], context_id=context)
+            expect("turn=2" in artifact_text(again), f"no resume: {artifact_text(again)!r}")
+            await expect_input(session, "again", patch_block)
+
+        async with check("codex: a failed or canceled file turn cleans up and stays private"):
+            failed = await send(client, [{"text": "mode:crash"}, csv])
+            error = "Agent execution failed: Codex could not process the attached files."
+            expect(status_text(failed["status"]) == error, f"error: {failed['status']}")
+            await expect_input(None, "mode:crash", csv_block)
+            tag = "codex-files-cancel"
+            text = f"mode:child tag:{tag}"
+            await cancel_mid_run(ws, client, [{"text": text}, csv], tag=tag)
+            await expect_input(None, text, csv_block)
+
+        async with check("codex: stopping the server mid-run kills the agent, then removes files"):
+            tag = "codex-files-shutdown"
+            text = f"mode:child tag:{tag}"
+            sent = asyncio.create_task(send(client, [{"text": text}, csv]))
+            try:
+                pids = await ws.pids(tag)
+                expect(bool(list(ws.cwd.glob(".a2a-files-*"))), "no files while the agent runs")
+                expect(await server.stop(), f"server did not stop on SIGINT in {STOP_TIMEOUT}s")
+                alive = await ws.wait_dead(pids)
+                expect(not alive, f"processes still alive after shutdown: {alive}")
+                expect(not list(ws.cwd.glob(".a2a-files-*")), "files left after the shutdown")
+            finally:
+                sent.cancel()
+                await asyncio.gather(sent, return_exceptions=True)
+
+    async with check("codex: the debug log holds no file path or content"):
+        output = server.log_path.read_text(errors="replace")
+        expect(bool(output), "no server output captured")
+        for private in (marker, csv["raw"], ".a2a-files-", SECRET_STDERR):
+            expect(private not in output, "sensitive data in server output")
+
+
 async def scenario_omp(ws: Workspace) -> None:
     """One RPC process across a conversation; a cancel, a crash or a timeout replaces it."""
     fake = FakeOmp(ws.root)
@@ -626,6 +701,7 @@ SCENARIOS = {
     "claude": scenario_claude,
     "claude-pdf": scenario_claude_pdf,
     "codex": scenario_codex,
+    "codex-files": scenario_codex_files,
     "omp": scenario_omp,
     "pi": scenario_pi,
     "antigravity": scenario_antigravity,

@@ -138,12 +138,15 @@ async def test_file_is_refused_before_a_task_exists(serve, monkeypatch, tmp_path
         ),
         (
             [raw_part(b"hello", "text/plain")],
-            "Antigravity requires a text prompt alongside files.",
+            "{agent} requires a text prompt alongside files.",
         ),
     ],
     ids=["url", "type", "oversized", "file only"],
 )
-async def test_enabled_antigravity_tells_the_client_why(serve, monkeypatch, tmp_path, parts, error):
+@pytest.mark.parametrize("adapter_type", [AntigravityAdapter, CodexAdapter])
+async def test_enabled_text_files_tell_the_client_why(
+    serve, monkeypatch, tmp_path, adapter_type, parts, error
+):
     spawns = []
 
     async def spawn(*argv, **kwargs):
@@ -151,11 +154,12 @@ async def test_enabled_antigravity_tells_the_client_why(serve, monkeypatch, tmp_
         raise OSError("no agent here")
 
     monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", spawn)
-    adapter = AntigravityAdapter(
+    adapter = adapter_type(
         str(tmp_path), session_store_path=f"{tmp_path}/sessions.json", file_input=True
     )
+    error = error.format(agent=adapter.get_metadata().name)
     client = await serve(adapter)
-    for streaming in (False, True):
+    for streaming in (False, True) if adapter.supports_streaming() else (False,):
         status = await _final(client, parts, streaming)
         assert status["state"] == "TASK_STATE_FAILED"
         assert status_text(status) == f"Agent execution failed: {error}"

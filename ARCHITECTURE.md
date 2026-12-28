@@ -290,12 +290,25 @@ in-flight writes and late spawns, reaps a cancelled process group, and
 removes the directory before returning. The cleanup boundary is the
 adapter's temporary directory, not Codex's session store or crash recovery.
 
+### Codex text files
+
+With `file_input=True`, `CodexAdapter` accepts text files next to a prompt,
+alone or with images. `_attachment_turn` serves both kinds: `_staged` checks the
+whole message, saves the images as above and the text files with `staged_files`
+(see [Antigravity text files](#antigravity-text-files)), and removes both when
+the turn leaves it. The paths go into the prompt relative to `working_dir`, so
+options that make Codex run elsewhere (`-C`, `--cd`, `--worktree`, remote exec)
+are refused. A cancel or timeout kills and reaps Codex before the files go. Every
+[sandbox mode](https://learn.chatgpt.com/docs/sandboxing) lets Codex read its
+working directory, so no permission is relaxed. A retry for a missing thread
+uses the same files.
+
 ### Antigravity text files
 
 With `file_input=True`, `AntigravityAdapter` accepts inline text files next to
 a text prompt. `_file_input.py` checks every part before anything is written,
-saves the files and builds the prompt; the options share their checks with
-image input (`allowed_types` in `_image_input.py`). Both `invoke` and `stream`
+saves the files and builds the prompt; the checks of the options and of the
+files are shared with image input (`_image_input.py`). Both `invoke` and `stream`
 run one streaming path, `_file_turn`, inside `_owned_stream`, so cancel,
 timeout and close can stop it while a caller holds a chunk. Text-only turns
 keep their own path.
@@ -467,7 +480,7 @@ counts as work started, so invoke and stream cannot drift apart.
 Bridge between `BaseA2AAdapter` and A2A SDK's `AgentExecutor`:
 
 - Extracts `user_input` from `RequestContext.get_user_input()`
-- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, `AntigravityAdapter` unless `file_input` is on, `ClaudeCodeAdapter` unless `image_input` or `file_input` is on, and every other adapter with an `_image_policy` that is off. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
+- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, `AntigravityAdapter` unless `file_input` is on, `ClaudeCodeAdapter` and `CodexAdapter` unless `image_input` or `file_input` is on, and every other adapter with an `_image_policy` that is off. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
 - Puts a copy of the user's message into the `history` of the new task it enqueues, with the content or link of each file emptied (the name and type stay; a link can hold a signature). The SDK adds the rest: a follow-up message as it was sent, with its files, and each earlier status message when the next status arrives. So `history` holds, in order, the user's message, the agent's progress messages, and after a question the question and the reply; the last answer or open question is only in `status.message`. A message that reuses a `messageId` already in the history is not added
 - Calls `adapter.invoke()` or `adapter.stream()`
 - Converts results to A2A events via `TaskUpdater`
@@ -638,7 +651,7 @@ a2a_adapter/
 ├── adapter.py           # [deprecated] v0.1 BaseAgentAdapter
 ├── client.py            # [deprecated] v0.1 server helpers
 ├── _image_input.py      # Inline image checks and the shared attachment helpers
-├── _file_input.py       # Text file checks, private storage and prompt (Antigravity)
+├── _file_input.py       # Private storage and prompt for text files (Antigravity, Codex)
 └── integrations/
     ├── __init__.py      # Lazy exports for all adapters
     ├── n8n.py           # N8nAdapter (v0.2) + N8nAgentAdapter (v0.1)

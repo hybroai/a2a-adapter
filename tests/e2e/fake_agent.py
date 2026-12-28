@@ -29,7 +29,7 @@ Sessions live in ``$FAKE_AGENT_STATE/sessions/<id>`` (the turn count),
 which is what a resumed run continues. FAKE_CLAUDE_INPUT_LOG enables strict
 Claude stdin checks and records ordered digests, never the prompt or image.
 FAKE_CODEX_INPUT_LOG checks Codex argv and private files while they are live,
-recording only digests of the prompt, images and paths.
+recording only digests of the prompt, images, text files and paths.
 """
 
 import base64
@@ -161,7 +161,28 @@ def _claude_prompt(argv: list[str], prompt: str, resume: str | None, log: Path) 
     return prompt
 
 
-def _codex_prompt(argv: list[str], prompt: str, resume: str | None, log: Path) -> None:
+_FILE_LIST = "\n\nThe user attached these files"
+
+
+def _codex_files(prompt: str) -> tuple[str, list[list[str]]]:
+    """The prompt without its file list, and each listed file, read from the working directory."""
+    text, found, listed = prompt.partition(_FILE_LIST)
+    files = []
+    for line in listed.splitlines()[1:] if found else []:
+        path = Path(line.removeprefix("- "))
+        if path.is_absolute() or not path.parent.name.startswith(".a2a-files-"):
+            raise ValueError("Expected files in a private directory of the working directory")
+        modes = [stat.S_IMODE(p.lstat().st_mode) for p in (path.parent, path)]
+        if modes != [0o700, 0o600] or (path.parent / ".gitignore").read_text() != "*\n":
+            raise ValueError("Expected private, git-ignored files")
+        data = path.read_bytes()
+        files.append([path.suffix, hashlib.sha256(data).hexdigest()])
+        if "mode:crash" in prompt:
+            print(path.absolute(), data.decode(), file=sys.stderr)
+    return text, files
+
+
+def _codex_prompt(argv: list[str], prompt: str, resume: str | None, log: Path) -> str:
     """openai/codex@444f8ae65eac698eb4eb1e384a21a0551ceae9d8, codex-rs/exec/src/cli.rs."""
     prefix = ["exec", "--model", "fixture-vision"]
     if resume:
@@ -198,14 +219,17 @@ def _codex_prompt(argv: list[str], prompt: str, resume: str | None, log: Path) -
         images.append(["image", mime, hashlib.sha256(data).hexdigest()])
         if "mode:crash" in prompt:
             print(path, base64.b64encode(data).decode("ascii"), file=sys.stderr)
+    prompt, files = _codex_files(prompt)
     receipt = {
         "resume": resume,
         "stdin": hashlib.sha256(prompt.encode()).hexdigest(),
         "images": images,
+        "files": files,
         "paths": hashlib.sha256("\0".join(args).encode()).hexdigest(),
     }
     with log.open("a") as out:
         out.write(json.dumps(receipt) + "\n")
+    return prompt
 
 
 def main() -> int:
@@ -215,7 +239,7 @@ def main() -> int:
     if log := os.getenv("FAKE_CLAUDE_INPUT_LOG"):
         prompt = _claude_prompt(argv, prompt, dialect.resume, Path(log))
     elif log := os.getenv("FAKE_CODEX_INPUT_LOG"):
-        _codex_prompt(argv, prompt, dialect.resume, Path(log))
+        prompt = _codex_prompt(argv, prompt, dialect.resume, Path(log))
     mode, tag, text = parse_prompt(prompt)
 
     if dialect.resume:

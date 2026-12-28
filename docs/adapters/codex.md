@@ -50,6 +50,66 @@ own history or protect against a hard server kill.
 
 Shared limits and failure cases are in [../images.md](../images.md).
 
+## Text files
+
+File input is off by default. With `--file-input`, a message can carry text
+files next to its text:
+
+```bash
+a2a-adapter codex --file-input
+a2a-adapter codex --file-input --file-mime-type text/x-patch --file-mime-type text/x-log
+```
+
+The same in Python, and the parts an A2A client would send:
+
+```python
+from pathlib import Path
+from a2a.types import Part
+from a2a_adapter import CodexAdapter
+
+codex = CodexAdapter(
+    working_dir=".", file_input=True, file_mime_types=["text/x-patch", "text/x-log"]
+)
+parts = [
+    Part(text="Does the patch fix the error in the log?"),
+    Part(raw=Path("fix.patch").read_bytes(), media_type="text/x-patch"),
+    Part(raw=Path("server.log").read_bytes(), media_type="text/x-log"),
+]
+```
+
+Without a type list, all supported types are accepted: `text/plain`,
+`text/markdown`, `text/csv`, `application/json`, `text/x-log`, `text/x-diff`,
+and `text/x-patch`. The Agent Card lists the enabled ones. PDFs are not
+supported. With `--image-input` as well, one message can hold both.
+
+Send at most 10 files, 3 MiB each and 16 MiB in total before base64. Images
+count towards the 10 and the 16 MiB. Files must be valid UTF-8 without NUL
+bytes, and the message must include nonblank text. URLs, other types, and
+invalid files fail the whole message before Codex runs.
+
+For each message the adapter saves the files in a new private directory,
+`.a2a-files-<random>`, in the working directory, adds their paths to the
+prompt, and removes the directory when the task ends, including after an
+error, cancellation, or timeout. The working directory must be writable for
+the server; Codex only needs to read, so every `--sandbox` mode works. Git
+ignores the directory, and your own `.gitignore` is not changed.
+
+Codex must run in the working directory: `-C`, `--cd`, `--worktree`, and remote
+options after `--` are refused while file input is on.
+
+Before you turn this on:
+
+- A file can hold instructions the agent follows. Enable it only for clients
+  you trust.
+- Tasks in the same working directory can read each other's files while they
+  run.
+- If the server is killed with `kill -9`, or the removal fails, a
+  `.a2a-files-*` directory can stay behind. Delete it when no server is running.
+- Codex can keep what it read in its own session after the files are gone.
+- Codex does not see your filenames, so refer to files by their order ("the
+  second file"). If it cannot read one, the adapter does not notice; the prompt
+  asks Codex to say so.
+
 ## Sessions
 
 Each A2A conversation (`contextId`) resumes the same Codex session after
