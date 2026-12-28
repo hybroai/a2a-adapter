@@ -368,8 +368,8 @@ closes another turn's runtime. An active SDK cancellation interrupts the
 blocking subscription by closing the runtime. Cancelling the caller while
 the runtime is closing does not interrupt that cleanup. Only an idle exit detected
 before submission allows relaunch. A non-completed or empty image result
-fails even after streamed text. Never report raw SDK errors from an image-enabled
-runtime: a later text failure can include earlier stderr.
+fails even after streamed text. Never report raw SDK errors while images or files
+are enabled: a later text failure can include earlier stderr.
 
 The [rc2 SDK server](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.1-rc.2/packages/sdk/server/src/server.ts)
 uses the initialized route even for resumed sessions. The adapter requires
@@ -380,6 +380,25 @@ the operator's responsibility; Python cannot inspect the resolved catalog.
 The minimum-version CI gate uses the real `0.2.1rc2` Python client over
 fake pipes and checks notification correlation as well as the wire bytes.
 It does not run a native agent or validate model inference.
+
+### DeepSeek Harness SDK text files
+
+The SDK takes only text and images (its server README: "raster images, not
+general file uploads"; read in 0.2.1-rc.2 and 0.3.0-rc.5). With
+`file_input=True`, `DeepSeekHarnessAdapter` therefore saves text files with
+`staged_files` (see [Antigravity text files](#antigravity-text-files)), as the
+harness itself does for files attached in its own apps: it stores them and gives
+the model a path. This works with any provider, model and profile that can read
+files.
+
+`_attachment_turn` serves images and files, alone or together. The files are
+saved only once the turn holds the lock, and their paths are appended to the
+last text block. The paths are absolute, because a session can have moved to
+another working directory. A turn ends in this order: close the runtime if the
+turn was cancelled, timed out or failed without an answer from the runtime,
+remove the files, release the lock. `close()` cancels these turns and lets each
+one close the runtime itself, which keeps that order on shutdown. A runtime that
+exited while idle is relaunched before the prompt is sent, with the same files.
 
 ### Pi and omp RPC inline images
 
@@ -481,7 +500,7 @@ counts as work started, so invoke and stream cannot drift apart.
 Bridge between `BaseA2AAdapter` and A2A SDK's `AgentExecutor`:
 
 - Extracts `user_input` from `RequestContext.get_user_input()`
-- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, `AntigravityAdapter` unless `file_input` is on, `ClaudeCodeAdapter` and `CodexAdapter` unless `image_input` or `file_input` is on, and every other adapter with an `_image_policy` that is off. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
+- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, `AntigravityAdapter` unless `file_input` is on, `ClaudeCodeAdapter`, `CodexAdapter` and `DeepSeekHarnessAdapter` unless `image_input` or `file_input` is on, and every other adapter with an `_image_policy` that is off. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
 - Puts a copy of the user's message into the `history` of the new task it enqueues, with the content or link of each file emptied (the name and type stay; a link can hold a signature). The SDK adds the rest: a follow-up message as it was sent, with its files, and each earlier status message when the next status arrives. So `history` holds, in order, the user's message, the agent's progress messages, and after a question the question and the reply; the last answer or open question is only in `status.message`. A message that reuses a `messageId` already in the history is not added
 - Calls `adapter.invoke()` or `adapter.stream()`
 - Converts results to A2A events via `TaskUpdater`
@@ -652,7 +671,7 @@ a2a_adapter/
 ├── adapter.py           # [deprecated] v0.1 BaseAgentAdapter
 ├── client.py            # [deprecated] v0.1 server helpers
 ├── _image_input.py      # Inline image checks and the shared attachment helpers
-├── _file_input.py       # Private storage and prompt for text files (Antigravity, Codex)
+├── _file_input.py       # Private storage and prompt for text files (Antigravity, Codex, DeepSeek Harness)
 └── integrations/
     ├── __init__.py      # Lazy exports for all adapters
     ├── n8n.py           # N8nAdapter (v0.2) + N8nAgentAdapter (v0.1)

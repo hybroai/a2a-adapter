@@ -30,7 +30,12 @@ from .cli_lifecycle import (
     scenario_pi,
 )
 from .contracts import expect_card, expect_failure, expect_refused, expect_reply, raw_part
-from .gateways import scenario_dsh, scenario_dsh_headless, scenario_openclaw
+from .gateways import (
+    scenario_dsh,
+    scenario_dsh_files,
+    scenario_dsh_headless,
+    scenario_openclaw,
+)
 from .harness import (
     CARD_PATH,
     GENERIC_ERROR,
@@ -707,6 +712,7 @@ SCENARIOS = {
     "antigravity": scenario_antigravity,
     "openclaw": scenario_openclaw,
     "dsh": scenario_dsh,
+    "dsh-files": scenario_dsh_files,
     "dsh-headless": scenario_dsh_headless,
     "n8n": scenario_n8n,
     "ollama": scenario_ollama,

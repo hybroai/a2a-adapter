@@ -203,6 +203,12 @@ count, dimension and raw byte limits apply as for Claude. No streaming.
 Antigravity below; images in the same message count towards the 10 files and
 16 MiB. Not with `-C`, `--cd`, `--worktree` or remote options.
 
+**DeepSeek Harness text files**: `DeepSeekHarnessAdapter(working_dir=".",
+file_input=True)` or `a2a-adapter dsh --file-input`, with any model. Types,
+storage and limits are those of Antigravity below; images in the same message
+count towards the 10 files and 16 MiB. No PDFs: the SDK takes only text and
+images.
+
 **Antigravity text files**: `AntigravityAdapter(working_dir=".", file_input=True,
 file_mime_types=["text/csv"])` or `a2a-adapter antigravity --file-input
 --file-mime-type text/csv`. Omit the subset for all supported types:
@@ -279,6 +285,7 @@ adapter = DeepSeekHarnessAdapter(
     working_dir="/path/to/project",  # Required
     model=None,               # SDK default: deepseek-v4-flash
     image_input=False,        # Requires deepseek-official / deepseek-flash
+    file_input=False,         # Inline text files, saved in working_dir for the turn
     image_mime_types=None,    # Optional subset when enabled
     provider=None,            # SDK default: deepseek-official
     reasoning_effort=None,
@@ -384,7 +391,7 @@ Run it from the project directory the agent should work in. Options before `--` 
 Agent-specific options:
 - **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
 - **`claude`:** `--file-input` (accept inline PDFs), `--file-mime-type` (restrict it to a type; today only `application/pdf`).
-- **`antigravity`, `codex`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
+- **`antigravity`, `codex`, `dsh`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
 - **`pi`:** `--session-id` (one fixed session for one conversation; default: a session per conversation), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
 - **`omp`:** `--model`, `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`), `--session-dir`; `A2A_OMP_COMMAND` selects an omp source command. Session, mode, approval and provider flags after `--` are rejected (give `--model` as `provider/id`), as are a leading omp subcommand such as `acp` and a second `--`.
 - **`dsh`:** `--model`, `--provider`, `--profile`, `--dsh-home`, `--reasoning-effort`, `--max-tokens`, `--startup-timeout`. For images use `--provider deepseek-official --model deepseek-flash --image-input` and optionally repeat `--image-mime-type`.

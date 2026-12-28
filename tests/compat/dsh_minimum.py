@@ -118,6 +118,7 @@ async def test_rc2_session_prompts(tmp_path, runtime):
         dsh_home=str(tmp_path / "home"),
         dsh_bin=str(tmp_path / "dsh"),
         image_input=True,
+        file_input=True,
         provider="deepseek-official",
         model="deepseek-flash",
     )
@@ -126,6 +127,8 @@ async def test_rc2_session_prompts(tmp_path, runtime):
     mixed = Message(parts=[Part(text="A"), png, Part(text="B"), jpeg])
     first = SimpleNamespace(task_id="mixed", message=mixed)
     second = SimpleNamespace(task_id="image", message=Message(parts=[jpeg]))
+    note = Part(raw=b"# note", media_type="text/markdown")
+    third = SimpleNamespace(task_id="file", message=Message(parts=[Part(text="Read"), note]))
     try:
         # Session.run waits indefinitely on subscription.next(), even with an RPC timeout.
         async with asyncio.timeout(5):
@@ -133,11 +136,12 @@ async def test_rc2_session_prompts(tmp_path, runtime):
             stream = adapter.stream("", "vision", context=second)
             assert [chunk async for chunk in stream] == ["step", "\n\nanswer"]
             assert await adapter.invoke("  text only\n", "vision") == "answer"
+            assert await adapter.invoke("Read", "vision", context=third) == "answer"
     finally:
         await adapter.close()
 
     assert runtime.route == ("deepseek-official", "deepseek-flash")
-    mixed_prompt, image_prompt, text_prompt = runtime.prompts
+    mixed_prompt, image_prompt, text_prompt, file_prompt = runtime.prompts
     assert {prompt["sessionId"] for prompt in runtime.prompts} == {"a2a-vision"}
     a, image_one, b, image_two = mixed_prompt["contentBlocks"]
     assert a == {"type": "text", "text": "A"}
@@ -147,3 +151,6 @@ async def test_rc2_session_prompts(tmp_path, runtime):
     (only_image,) = image_prompt["contentBlocks"]
     _assert_image(only_image, jpeg)
     assert text_prompt["contentBlocks"] == [{"type": "text", "text": "  text only\n"}]
+    (listed,) = file_prompt["contentBlocks"]
+    assert listed["type"] == "text" and listed["text"].startswith("Read\n\n")
+    assert listed["text"].endswith("/0.md") and str(tmp_path) in listed["text"]

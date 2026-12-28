@@ -15,8 +15,10 @@ import os
 import re
 import sys
 import threading
+import time
 import types
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -24,6 +26,7 @@ import httpx
 import pytest
 from a2a.types import Message, Part
 
+from a2a_adapter._file_input import FILE_SUFFIXES, prompt_with_files
 from a2a_adapter.base_adapter import default_state_dir
 from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 from a2a_adapter.integrations.deepseek_harness import DeepSeekHarnessAdapter
@@ -68,6 +71,8 @@ class FakeSession:
             # Like the SDK: Session.run writes to the runtime and never launches it.
             raise FakeTransportClosedError("DeepSeek Harness runtime is not running")
         sdk.run_calls.append((self.id, prompt))
+        if sdk.on_run is not None:
+            sdk.on_run(prompt)
         notifications = [_resolve(note, self.id) for note in sdk.notifications]
         early = notifications[: sdk.notify_before_gate]
         late = notifications[sdk.notify_before_gate :]
@@ -185,6 +190,7 @@ class FakeSdk:
         self.persisted: set[str] = set()
         self.run_calls: list[tuple[str, str | list[dict[str, str]]]] = []
         self.run_error: BaseException | None = None
+        self.on_run = None  # called with each prompt while the turn runs
         self.final_response = "hello world"
         self.finish_reason: str | None = "completed"
         self.events: list[dict] = []
@@ -381,7 +387,7 @@ class TestImageTurns:
         finally:
             gate.set()
             assert await first == "hello world"
-        assert not vision._image_turns
+        assert not vision._attachment_turns
         assert not vision._cancelled_tasks
 
     @pytest.mark.parametrize("stop", ["cancel", "close", "aclose", "timeout"])
@@ -415,14 +421,14 @@ class TestImageTurns:
 
     async def test_cancel_during_decode_prevents_send(self, vision, sdk, monkeypatch):
         started, release = threading.Event(), threading.Event()
-        prepare = vision._image_prompt
+        prepare = vision._read_message
 
         def blocked(context):
             started.set()
             assert release.wait(5)
             return prepare(context)
 
-        monkeypatch.setattr(vision, "_image_prompt", blocked)
+        monkeypatch.setattr(vision, "_read_message", blocked)
         ctx = _image_context()
         running = asyncio.create_task(vision.invoke("", context=ctx))
         try:
@@ -481,6 +487,274 @@ class TestImageTurns:
             await running
         await vision.close()
         assert not harness.running and not sdk.run_calls
+
+
+SECRET = "private-content-5c1e"
+FILES_FAILED = "DeepSeek Harness could not process the attached files."
+
+
+def _file(data=SECRET.encode(), media_type="text/plain"):
+    return Part(raw=data, media_type=media_type, filename="../private-name.txt")
+
+
+def _file_context(*parts, task_id="file"):
+    parts = parts or (Part(text="Read it"), _file())
+    return SimpleNamespace(task_id=task_id, message=Message(parts=parts))
+
+
+class _Received:
+    """Reads the files a prompt lists, while the turn runs."""
+
+    def __init__(self, workdir: Path, sdk: FakeSdk) -> None:
+        self.workdir = workdir
+        self.paths: list[list[str]] = []
+        self.contents: list[list[bytes]] = []
+        sdk.on_run = self.read
+
+    def read(self, prompt) -> None:
+        texts = [prompt] if isinstance(prompt, str) else [b.get("text", "") for b in prompt]
+        lines = "\n".join(texts).splitlines()
+        self.paths.append([line[2:] for line in lines if ".a2a-files-" in line])
+        self.contents.append([Path(path).read_bytes() for path in self.paths[-1]])
+
+    def left(self) -> list[Path]:
+        return list(self.workdir.iterdir())
+
+
+@pytest.fixture
+def workdir(tmp_path):
+    path = tmp_path / "ws"
+    path.mkdir()
+    return path
+
+
+@pytest.fixture
+def received(workdir, sdk):
+    return _Received(workdir, sdk)
+
+
+@pytest.fixture
+async def files(tmp_path, workdir, sdk):
+    async with DeepSeekHarnessAdapter(
+        str(workdir), dsh_home=str(tmp_path / "home"), file_input=True
+    ) as instance:
+        yield instance
+
+
+@pytest.mark.asyncio
+class TestFileTurns:
+    async def test_options_and_card(self, workdir, sdk):
+        config = {"adapter": "deepseek-harness", "working_dir": str(workdir)}
+        off = load_adapter(config)
+        assert off._rejects_attachments and off.get_metadata().input_modes == ["text"]
+        # Unlike images, text files need no particular model or profile.
+        on = load_adapter(config | {"file_input": True, "profile": "custom", "model": "any"})
+        assert not on._rejects_attachments
+        assert on.get_metadata().input_modes == ["text", *FILE_SUFFIXES]
+        both = load_adapter(
+            config
+            | _VISION
+            | {"image_mime_types": ["image/png"]}
+            | {"file_input": True, "file_mime_types": ["TEXT/csv"]}
+        )
+        assert both.get_metadata().input_modes == ["text", "image/png", "text/csv"]
+        for options, error in [
+            ({"file_input": "yes"}, "file_input must be a boolean."),
+            ({"file_mime_types": ["text/csv"]}, "requires file_input=True."),
+            ({"file_input": True, "file_mime_types": ["application/pdf"]}, "supported file"),
+        ]:
+            with pytest.raises(ValueError, match=re.escape(error)):
+                load_adapter(config | options)
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_files_reach_the_agent_and_are_removed(self, files, sdk, received, streaming):
+        parts = [Part(text="Compare"), _file(b"# x", "text/markdown"), Part(text="now"), _file()]
+        ctx = _file_context(*parts)
+        if streaming:
+            assert [x async for x in files.stream("ignored", "x", context=ctx)] == ["hello world"]
+        else:
+            assert await files.invoke("ignored", "x", context=ctx) == "hello world"
+
+        # Absolute paths: a session can have moved to another working directory.
+        (paths,) = received.paths
+        folder = Path(paths[0]).parent
+        assert folder.parent == received.workdir
+        assert paths == [f"{folder}/0.md", f"{folder}/1.txt"]
+        assert received.contents == [[b"# x", SECRET.encode()]]
+        assert sdk.run_calls == [
+            (
+                "a2a-x",
+                [
+                    {"type": "text", "text": "Compare"},
+                    {"type": "text", "text": prompt_with_files("now", paths)},
+                ],
+            )
+        ]
+        assert received.left() == []
+        await files.invoke("next", "x")
+        assert sdk.run_calls[1:] == [("a2a-x", "next")]
+
+    async def test_images_and_files_in_one_message(self, tmp_path, workdir, sdk, received):
+        image = _image_context().message.parts[0]
+        block = {
+            "type": "image",
+            "mimeType": "image/png",
+            "data": base64.b64encode(image.raw).decode(),
+        }
+        async with DeepSeekHarnessAdapter(
+            str(workdir), dsh_home=str(tmp_path / "home"), file_input=True, **_VISION
+        ) as both:
+            ctx = _file_context(_file(b"a,b", "text/csv"), Part(text="Match?"), image)
+            await both.invoke("", context=ctx)
+            await both.invoke("", context=_image_context())
+        assert received.contents == [[b"a,b"], []]
+        listed = prompt_with_files("Match?", received.paths[0])
+        assert [prompt for _, prompt in sdk.run_calls] == [
+            [{"type": "text", "text": listed}, block],
+            [block],  # only an image: no text needed and no file list
+        ]
+        assert received.left() == []
+
+    @pytest.mark.parametrize(
+        ("parts", "error"),
+        [
+            ([_file()], "DeepSeek Harness requires a text prompt alongside files."),
+            ([Part(text=" \n"), _file()], "requires a text prompt alongside files."),
+            ([Part(text="hi"), _file(), _file(b"\0")], "Files must be valid UTF-8 text"),
+            ([Part(text="hi"), _file(), Part(url="https://x.invalid")], "URL attachments"),
+            ([Part(text="hi"), _file(b"%PDF-1.7", "application/pdf")], "file MIME type."),
+            ([Part(text="hi"), *_image_context().message.parts], "unsupported file MIME type."),
+        ],
+    )
+    async def test_bad_message_never_starts_the_runtime(self, files, sdk, received, parts, error):
+        with pytest.raises(UserFacingError, match=re.escape(error)):
+            await files.invoke("not a substitute", context=_file_context(*parts))
+        assert not sdk.harnesses and received.left() == []
+
+    async def test_relaunch_after_an_idle_exit_sends_the_files(self, files, sdk, received):
+        await files.invoke("first", "x")
+        sdk.harness.die()
+        assert await files.invoke("", "x", context=_file_context()) == "hello world"
+        assert len(sdk.harnesses) == 2 and len(sdk.run_calls) == 2
+        assert received.contents == [[], [SECRET.encode()]]
+        assert received.left() == []
+
+    @pytest.mark.parametrize("failure", ["rpc", "transport", "partial", "empty"])
+    async def test_failures_clean_up_and_stay_private(self, files, sdk, received, failure, caplog):
+        detail = f"{received.workdir}/.a2a-files-x/0.txt: {SECRET}"
+        sdk.events = [{"type": "turn/end", "data": {"reason": {"error": {"message": detail}}}}]
+        expected = FILES_FAILED
+        if failure == "rpc":
+            sdk.run_error = FakeJsonRpcError(-32603, detail)
+        elif failure == "transport":
+            sdk.run_error = FakeTransportClosedError(detail)
+        else:
+            sdk.final_response = "half an answer" if failure == "partial" else ""
+            sdk.finish_reason = "error"
+            expected = "DeepSeek Harness did not complete the request."
+        with caplog.at_level("DEBUG"), pytest.raises(UserFacingError) as caught:
+            await files.invoke("", "x", context=_file_context())
+        assert str(caught.value) == expected
+        assert len(sdk.run_calls) == 1 and received.left() == []
+
+        # The runtime's rolling stderr can still quote the file in a later text turn.
+        sdk.run_error = FakeTransportClosedError(detail)
+        with caplog.at_level("DEBUG"), pytest.raises(RuntimeError) as later:
+            await files.invoke("next", "x")
+        shown = caplog.text + str(caught.value) + str(later.value)
+        for private in (SECRET, ".a2a-files-", str(received.workdir)):
+            assert private not in shown
+
+    async def test_files_that_cannot_be_saved(self, files, sdk, received, monkeypatch, caplog):
+        real_open = os.open
+
+        def full(path, *args, **kwargs):
+            if str(path).endswith("0.txt"):
+                raise OSError(28, "No space left on device", str(path))
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr("a2a_adapter._file_input.os.open", full)
+        with caplog.at_level("DEBUG"), pytest.raises(UserFacingError) as caught:
+            await files.invoke("", context=_file_context())
+        assert str(caught.value) == FILES_FAILED
+        assert ".a2a-files-" not in caplog.text
+        assert not sdk.run_calls and received.left() == []
+
+    @pytest.mark.parametrize("stop", ["cancel", "close", "abandon", "timeout"])
+    async def test_files_outlive_the_runtime(self, files, sdk, received, monkeypatch, stop):
+        sdk.gates = [threading.Event()]
+        if stop == "timeout":
+            files.timeout = 0.3
+        ctx = _file_context()
+        async with asyncio.timeout(10):
+            running = asyncio.create_task(files.invoke("", "x", context=ctx))
+            await _wait_started(sdk)
+            original, after_close = sdk.harness.close, []
+
+            def slow_close():
+                time.sleep(0.2)
+                original()
+                after_close.append(bool(received.left()))
+
+            monkeypatch.setattr(sdk.harness, "close", slow_close)
+            error: type[BaseException] = CancelledByAdapterError
+            if stop == "cancel":
+                await files.cancel(context=ctx)
+            elif stop == "close":
+                await files.close()
+                error = RuntimeError
+            elif stop == "abandon":
+                running.cancel()
+                error = asyncio.CancelledError
+            else:
+                error = AgentTimeoutError
+            with pytest.raises(error):
+                await running
+        assert after_close == [True], "the files were removed while the runtime was closing"
+        assert received.left() == []
+
+    async def test_queued_turn_writes_nothing_until_it_runs(self, files, sdk, received):
+        gate = threading.Event()
+        sdk.gates = [gate]
+        first = asyncio.create_task(files.invoke("", "a", context=_file_context(task_id="a")))
+        try:
+            await _wait_started(sdk)
+            ctx = _file_context(task_id="b")
+            queued = asyncio.create_task(files.invoke("", "b", context=ctx))
+            await asyncio.sleep(0.05)
+            assert len(received.left()) == 1
+            await files.cancel(context=ctx)
+            with pytest.raises(CancelledByAdapterError):
+                await queued
+            assert len(received.left()) == 1 and not sdk.harness.closed
+        finally:
+            gate.set()
+            assert await first == "hello world"
+        assert received.left() == [] and not files._attachment_turns
+
+    async def test_cancel_while_saving_never_sends_the_prompt(
+        self, files, sdk, received, monkeypatch
+    ):
+        loop, entered, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+        real_open = os.open
+
+        def slow_open(path, *args, **kwargs):
+            if str(path).endswith("0.txt"):
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(5)
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr("a2a_adapter._file_input.os.open", slow_open)
+        ctx = _file_context()
+        async with asyncio.timeout(10):
+            running = asyncio.create_task(files.invoke("", context=ctx))
+            await entered.wait()
+            loop.call_later(0.05, release.set)
+            await files.cancel(context=ctx)
+            assert received.left() == []
+            with pytest.raises(CancelledByAdapterError):
+                await running
+        assert not sdk.run_calls
 
 
 class TestSessionKey:

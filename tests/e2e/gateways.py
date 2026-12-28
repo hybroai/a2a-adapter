@@ -1,6 +1,10 @@
 """Real HTTP servers with only the OpenClaw and DeepSeek boundaries replaced."""
 
 import argparse
+import asyncio
+import base64
+import hashlib
+import json
 import sys
 from pathlib import Path
 
@@ -13,6 +17,7 @@ from .contracts import (
     expect_reply,
     expect_stream,
     expect_user_error,
+    raw_part,
 )
 from .harness import (
     Server,
@@ -25,6 +30,8 @@ from .harness import (
     client_for,
     expect,
     send,
+    status_text,
+    stream,
 )
 
 # The media URLs the fake OpenClaw (fake_gateway.MEDIA_OUTPUTS) replies with.
@@ -158,6 +165,74 @@ async def scenario_dsh(ws: Workspace) -> None:
             await expect_reply(client, "before", "previous: none\n\nbefore", context_id="resume")
             await cancel_mid_stream(ws, client, "hang", context_id="resume")
             await expect_reply(client, "after", "resumed: before\n\nafter", context_id="resume")
+
+
+async def scenario_dsh_files(ws: Workspace) -> None:
+    """DeepSeek Harness with only text files on. Runs without the images extra."""
+    marker = "private-file-text-8b41"
+    csv = raw_part(f"a,b\n{marker},1\n".encode(), "text/csv")
+    log = ws.fake_state / "dsh-files.jsonl"
+    log.touch()
+
+    def digest(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+
+    csv_file = [".csv", digest(base64.b64decode(csv["raw"]))]
+
+    async def expect_input(text: str, *, resume: bool) -> None:
+        received = [json.loads(line) for line in log.read_text().splitlines()]
+        log.write_text("")
+        blocks = [["text", digest(text.encode())]]
+        wanted = {"resume": resume, "files": [csv_file], "blocks": blocks}
+        expect(received == [wanted], f"input: {received}")
+        # CancelTask can publish its terminal status before the invocation has cleaned up.
+        async with asyncio.timeout(5):
+            while list(ws.cwd.glob(".a2a-files-*")):
+                await asyncio.sleep(0.02)
+
+    home = str(ws.root / "sdk-files-home")
+    args = cli_args(
+        "dsh", ws, "--dsh-home", home, "--file-input", "--expose-error-details", debug=True
+    )
+    server = Server(ws, args, {**dsh_env(), "FAKE_DSH_INPUT_LOG": str(log)})
+    async with server, client_for(server) as client:
+        async with check("dsh: text files reach the agent byte for byte and are removed"):
+            modes = (await expect_card(client, streaming=True))["defaultInputModes"]
+            expect(modes[0] == "text" and len(modes) == 8, f"input modes: {modes}")
+            await expect_reply(client, [{"text": "read"}, csv], "ready", context_id="files")
+            await expect_input("read", resume=False)
+
+        async with check("dsh: a canceled file turn cleans up; the next one resumes"):
+            await cancel_mid_stream(ws, client, [{"text": "hang"}, csv], context_id="files")
+            await expect_input("hang", resume=False)  # the session was still open
+            await expect_stream(client, [csv, {"text": "again"}], "ready", context_id="files")
+            await expect_input("again", resume=True)
+
+        async with check("dsh: a failed file turn cleans up and stays private"):
+            failed = await send(client, [{"text": "fail"}, csv])
+            error = "Agent execution failed: DeepSeek Harness did not complete the request."
+            expect(status_text(failed["status"]) == error, f"error: {failed['status']}")
+            await expect_input("fail", resume=False)
+
+        async with check("dsh: stopping the server mid-run removes the files"):
+            sent = asyncio.create_task(stream(client, [{"text": "hang"}, csv], []))
+            try:
+                async with asyncio.timeout(5):
+                    while not log.read_text():
+                        await asyncio.sleep(0.02)
+            finally:
+                # The turn goes on without its client; the server waits for open requests.
+                sent.cancel()
+                await asyncio.gather(sent, return_exceptions=True)
+            expect(bool(list(ws.cwd.glob(".a2a-files-*"))), "no files while the agent runs")
+            expect(await server.stop(), "server did not stop on SIGINT")
+            expect(not list(ws.cwd.glob(".a2a-files-*")), "files left after the shutdown")
+
+    async with check("dsh: the debug log holds no file path or content"):
+        output = server.log_path.read_text(errors="replace")
+        expect(bool(output), "no server output captured")
+        for private in (marker, csv["raw"], ".a2a-files-", "private-dsh-error"):
+            expect(private not in output, "sensitive data in server output")
 
 
 async def scenario_dsh_headless(ws: Workspace) -> None:
