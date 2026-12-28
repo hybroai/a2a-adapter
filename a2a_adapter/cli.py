@@ -306,10 +306,7 @@ def _add_file_options(
         dest="file_mime_types",
         action="append",
         metavar="MIME",
-        help=(
-            "Restrict --file-input to this MIME type "
-            f"(repeatable; default: {', '.join(types)})"
-        ),
+        help=f"Restrict --file-input to this MIME type (repeatable; default: {', '.join(types)})",
     )
 
 
