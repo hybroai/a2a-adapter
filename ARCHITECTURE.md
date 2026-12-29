@@ -312,16 +312,19 @@ missing thread uses the same files.
 `file_output=True` runs every Codex turn under `_owned_stream`, even without
 attachments. The deadline covers the context lock, file preparation, process
 startup, execution, any stale-session retry and collection. Text-only requests
-keep their command and retry rules. The runtime waits for a late spawn and
-reaps a canceled process before releasing the turn's files.
+keep their command and retry rules. Direct Python invocations sharing a
+`context_id` share the lock but have distinct task IDs, so `close()` can
+stop both the active turn and any waiters. The runtime waits for a late
+spawn and reaps a canceled process before releasing the turn's files.
 
 Inside the lock, `_file_output.outbox` creates a private, git-ignored
 `.a2a-out-<random>/files` under `working_dir`. The prompt names it after
 any input files. A retry keeps the same paths but clears the outbox before
-restarting Codex. Only a successful run is collected. In output mode an
-`error` or `turn.failed` event fails the turn even after partial text. A
-`turn.completed` event permits files without a text reply; without files,
-text or a skipped-file notice, the turn fails.
+restarting Codex. Only a successful run is collected. In output mode
+`turn.failed` is final, but an `error` can be a reconnect notice. It fails
+the turn unless followed by `turn.completed`, even if there was partial
+text. A `turn.completed` event permits files without a text reply; without
+files, text or a skipped-file notice, the turn fails.
 
 The reader takes regular files in name order, never descends into folders
 and skips links. On POSIX it keeps the directory open across the run, opens

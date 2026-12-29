@@ -1183,7 +1183,8 @@ class BaseA2AAdapter(ABC):
 
         def finished(task: asyncio.Task[None]) -> None:
             timer.cancel()
-            self._owned_turns.pop(task_id, None)
+            if self._owned_turns.get(task_id) is task:
+                del self._owned_turns[task_id]
             if not task.cancelled():
                 task.exception()  # also observe errors if the caller abandoned the stream
             chunks.put_nowait(None)

@@ -261,12 +261,10 @@ class CodexAdapter(BaseA2AAdapter):
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
         context = kwargs.get("context")
-        # As in ClaudeCodeAdapter: the transient key serves only the lock
-        # and the task-id fallback; context_id=None resumes nothing and
-        # stores nothing, while an explicit context_id (even "_default")
-        # does both.
-        transient_key = context_id if context_id is not None else uuid.uuid4().hex
-        task_id = context.task_id if context else transient_key
+        # Direct Python calls can share a conversation lock, but close() must
+        # still own each invocation separately, including those waiting for it.
+        task_id = context.task_id if context is not None else uuid.uuid4().hex
+        transient_key = context_id if context_id is not None else task_id
         attached = has_attachments(context)
         if attached:
             if not (self._image_policy.enabled or self._file_types):
@@ -448,6 +446,7 @@ class CodexAdapter(BaseA2AAdapter):
         thread_id: str | None = None
         text_parts: list[str] = []
         completed = False
+        pending_error: str | None = None
 
         for line in stdout_text.split("\n"):
             line = line.strip()
@@ -469,12 +468,16 @@ class CodexAdapter(BaseA2AAdapter):
                         text_parts.append(text)
             elif event_type == "turn.completed":
                 completed = True
+                pending_error = None
             elif self.file_output and event_type == "error":
-                raise RuntimeError(f"Codex turn failed: {event.get('message') or 'Unknown error'}")
+                # Codex can reconnect and complete the same turn after this event.
+                pending_error = event.get("message") or "Unknown error"
             elif event_type == "turn.failed":
                 error_msg = event.get("error", {}).get("message", "Unknown error")
                 raise RuntimeError(f"Codex turn failed: {error_msg}")
 
+        if pending_error is not None:
+            raise RuntimeError(f"Codex turn failed: {pending_error}")
         # Only a completed turn can rely on the outbox instead of a text reply.
         if not text_parts and not (self.file_output and completed):
             raise RuntimeError("Codex returned no visible output")
@@ -505,6 +508,9 @@ class CodexAdapter(BaseA2AAdapter):
                     error_msg = str(error["message"])
             elif event.get("type") == "error" and error_msg is None:
                 error_msg = str(event.get("message") or "Codex reported an error")
+            elif self.file_output and event.get("type") == "turn.completed":
+                # Attachment turns check diagnostics before parsing the reply.
+                error_msg = None
         return self._unwrap_api_error(error_msg) if error_msg else None
 
     def _binary_not_found_message(self) -> str:

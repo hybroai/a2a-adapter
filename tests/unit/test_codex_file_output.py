@@ -215,17 +215,33 @@ async def test_reply_without_text(make, codex, workdir, monkeypatch):
 
 
 @pytest.mark.parametrize("attached", [False, True])
+@pytest.mark.parametrize("reply", ["done", None])
+async def test_completed_turn_after_reconnect_keeps_files(make, codex, attached, reply):
+    adapter = make(file_input=True)
+    parts = [Part(text="Export it")]
+    if attached:
+        parts.append(Part(raw=b"x", media_type="text/plain"))
+    records = _record("error", message="Reconnecting... 1/5")
+    records += _said(reply) if reply else _said()
+    codex.runs = [_run(records + _record("turn.completed"), report=b"ok")]
+    answer = await adapter.invoke("Export it", "ctx", context=_ctx(*parts))
+    assert answer == (reply or "") and _files(answer) == [("report", b"ok")]
+    assert len(codex.argvs) == 1 and adapter._sessions["ctx"] == "new"
+
+
+@pytest.mark.parametrize("attached", [False, True])
 @pytest.mark.parametrize(
     "result",
     [
         _run(_said() + _record("error", message="boom"), a=b"1"),
         _run(_said("half") + _record("error", message="boom"), a=b"1"),
+        _run(_said("done") + _record("turn.completed") + _record("error"), a=b"1"),
         _run(_said(), a=b"1"),
         _run(_said("half") + _record("turn.failed", error={"message": "boom"}), a=b"1"),
         _run(_said("half"), code=1, err="boom", a=b"1"),
         _run(b"", a=b"1"),
     ],
-    ids=["error", "error-after-text", "interrupted", "turn-failed", "exit", "silent"],
+    ids=["error", "error-after-text", "late-error", "interrupted", "turn-failed", "exit", "silent"],
 )
 async def test_a_failed_run_sends_no_file(make, codex, workdir, result, attached):
     codex.runs = [result]
@@ -380,6 +396,51 @@ async def test_a_timeout_during_the_retry_starts_no_second_process(make, codex, 
     with pytest.raises(AgentTimeoutError):
         await adapter.invoke("x", "ctx", context=_ctx())
     assert len(codex.argvs) == 1
+
+
+@pytest.mark.parametrize("close_during", ["first", "second"])
+async def test_close_owns_both_direct_calls_in_one_conversation(
+    make, codex, workdir, monkeypatch, close_during
+):
+    adapter = make()
+    queued = asyncio.Event()
+    get_lock = adapter._get_context_lock
+
+    def track_waiter(key):
+        lock = get_lock(key)
+        if lock.locked():
+            queued.set()
+        return lock
+
+    monkeypatch.setattr(adapter, "_get_context_lock", track_waiter)
+    codex.run_gate.clear()
+    if close_during == "first":
+        codex.spawn_gate.clear()
+    async with asyncio.timeout(5):
+        first = asyncio.create_task(adapter.invoke("first", "ctx"))
+        await codex.spawning.wait()
+        second = asyncio.create_task(adapter.invoke("second", "ctx"))
+        try:
+            await queued.wait()
+            if close_during == "second":
+                await codex.running.wait()
+                codex.spawning.clear()
+                codex.spawn_gate.clear()
+                codex.run_gate.set()
+                assert await first == "done"
+                await codex.spawning.wait()
+            # The OS hands back the child only after close() has started.
+            asyncio.get_running_loop().call_soon(codex.spawn_gate.set)
+            await adapter.close()
+            assert codex.log[-2:] == [("kill", True), ("reaped", True)]
+            assert list(workdir.iterdir()) == []
+            for job in (first, second) if close_during == "first" else (second,):
+                with pytest.raises(RuntimeError, match="Adapter is closed"):
+                    await job
+        finally:
+            codex.spawn_gate.set()
+            codex.run_gate.set()
+            await asyncio.gather(first, second, return_exceptions=True)
 
 
 async def test_conversations_have_folders_of_their_own(make, codex, workdir):
