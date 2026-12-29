@@ -20,6 +20,7 @@ from a2a.types import (
     Message,
     Part,
     Role,
+    SendMessageConfiguration,
     SendMessageRequest,
     Task,
     TaskArtifactUpdateEvent,
@@ -441,6 +442,41 @@ class TestAgentMessages:
     ):
         outcome = await self._outcome(response, request_context, event_queue)
         assert outcome == ([], result, result)
+
+    @pytest.mark.parametrize(
+        ("messages", "accepted", "progress", "parts", "final"),
+        [
+            (("one", "two"), [], ["one"], ["two", b"a", b"b"], "two"),
+            ((), [], [], [b"a", b"b"], "[Non-text response]"),
+            ((" ",), [], [], [b"a", b"b"], "[Non-text response]"),
+            (("one", "two"), ["text"], ["one"], ["two"], "two"),
+            (("one",), ["application/pdf"], [], ["one", b"b"], "one"),
+            ((), ["image/png"], [], [], None),
+        ],
+    )
+    async def test_files_go_after_the_last_message(
+        self, request_context, event_queue, messages, accepted, progress, parts, final
+    ):
+        files = [
+            Part(raw=b"a", media_type="application/zip", filename="a.zip"),
+            Part(raw=b"b", media_type="application/pdf", filename="b.pdf"),
+        ]
+        result = AgentMessages(*messages, files=files)
+        assert result == "\n\n".join(messages) and result.files == tuple(files)
+        request_context.configuration = SendMessageConfiguration(accepted_output_modes=accepted)
+        await AdapterAgentExecutor(StubAdapter(result)).execute(request_context, event_queue)
+        events = await _collect_events(event_queue)
+        artifacts = [e.artifact for e in events if isinstance(e, TaskArtifactUpdateEvent)]
+        sent = [p.raw or p.text for a in artifacts for p in a.parts]
+        statuses = [e.status for e in events if isinstance(e, TaskStatusUpdateEvent)]
+        working = [s for s in statuses if s.state == WORKING and s.HasField("message")]
+        assert [s.message.parts[0].text for s in working] == progress
+        assert sent == parts and len(artifacts) == bool(parts)
+        if final is None:
+            assert statuses[-1].state == TaskState.TASK_STATE_FAILED
+        else:
+            assert statuses[-1].state == TaskState.TASK_STATE_COMPLETED
+            assert statuses[-1].message.parts[0].text == final
 
     @pytest.mark.parametrize("streaming", [True, False])
     async def test_no_new_text_after_a_cancel_during_the_progress_message(

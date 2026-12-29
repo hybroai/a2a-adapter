@@ -7,6 +7,7 @@ from unittest.mock import ANY, patch
 import pytest
 
 from a2a_adapter._file_input import FILE_SUFFIXES
+from a2a_adapter._file_output import OUTPUT_TYPES
 from a2a_adapter.cli import main
 from a2a_adapter.integrations.antigravity import AntigravityAdapter
 from a2a_adapter.integrations.claude_code import ClaudeCodeAdapter
@@ -359,6 +360,20 @@ def test_codex_cli_keeps_files_and_codex_in_one_directory(tmp_path, capsys):
         main(["codex", "--cwd", str(tmp_path), "--file-input", "--", "--worktree"])
     serve.assert_not_called()
     assert "local exec in working_dir" in capsys.readouterr().err
+
+
+def test_codex_cli_file_output(tmp_path, capsys):
+    def serve(*args):
+        with patch("a2a_adapter.cli.serve_agent") as serve_agent:
+            main(["codex", "--cwd", str(tmp_path), *args])
+        return serve_agent.call_args.args[0].get_metadata()
+
+    assert serve().output_modes == ["text"]
+    on = serve("--file-output", "--", "--sandbox", "workspace-write")
+    assert on.output_modes == ["text", *OUTPUT_TYPES] and on.input_modes == ["text"]
+    with pytest.raises(SystemExit, match="2"):
+        serve("--file-output", "--", "--worktree")
+    assert "file output requires local exec in working_dir" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("agent", ["pi", "omp", "openclaw"])

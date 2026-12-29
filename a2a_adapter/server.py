@@ -96,6 +96,7 @@ _IDLE_STREAM_GRACE = 2.0
 _RESOLVE_TIMEOUT = 5.0
 _PUSH_URL_REJECTED = "Rejected push notification URL: only public http(s) URLs are allowed"
 _MAX_FINISHED_TASKS = 1000
+_MAX_FINISHED_FILE_BYTES = 256 * 1024 * 1024
 _TERMINAL_STATES = frozenset(
     {
         TaskState.TASK_STATE_COMPLETED,
@@ -267,11 +268,22 @@ class _SafeInMemoryPushNotificationConfigStore(InMemoryPushNotificationConfigSto
         await super().set_info(task_id, notification_config, context)
 
 
+def _file_bytes(task: Task) -> int:
+    """Size of the inline files that ``task`` keeps in memory."""
+    return (
+        sum(len(part.raw) for artifact in task.artifacts for part in artifact.parts)
+        + sum(len(part.raw) for message in task.history for part in message.parts)
+        + sum(len(part.raw) for part in task.status.message.parts)
+    )
+
+
 class _BoundedInMemoryTaskStore(InMemoryTaskStore):
     """In-memory task store that keeps the newest finished tasks only.
 
     The SDK's store keeps every task, with its history and artifacts, until
-    restart. Tasks still in flight are never counted or evicted. Evicting a
+    restart. Here both the number of finished tasks and the bytes of their
+    files are limited; the newest one always stays, whatever its size.
+    Tasks still in flight are never counted or evicted. Evicting a
     task also removes its push configs, which the SDK deletes only on an
     explicit client request.
     """
@@ -279,25 +291,35 @@ class _BoundedInMemoryTaskStore(InMemoryTaskStore):
     def __init__(self, push_config_store: InMemoryPushNotificationConfigStore | None = None):
         super().__init__()
         self._push_config_store = push_config_store
-        # Insertion order is finish order. Holds only the user, to avoid
-        # keeping each request's headers alive.
-        self._finished: OrderedDict[tuple[str, str], ServerCallContext] = OrderedDict()
+        # Owner and file bytes; insertion order is finish order. The owner holds
+        # only the user, to avoid keeping each request's headers alive.
+        self._finished: OrderedDict[tuple[str, str], tuple[ServerCallContext, int]] = OrderedDict()
+        self._file_bytes = 0
 
     async def save(self, task: Task, context: ServerCallContext) -> None:
         await super().save(task, context)
         if task.status.state not in _TERMINAL_STATES:
             return
         key = (resolve_user_scope(context), task.id)
-        self._finished[key] = ServerCallContext(user=context.user)
-        self._finished.move_to_end(key)
-        while len(self._finished) > _MAX_FINISHED_TASKS:
-            (_, task_id), owner = self._finished.popitem(last=False)
+        self._untrack(key)
+        size = _file_bytes(task)
+        self._finished[key] = (ServerCallContext(user=context.user), size)
+        self._file_bytes += size
+        while len(self._finished) > _MAX_FINISHED_TASKS or (
+            self._file_bytes > _MAX_FINISHED_FILE_BYTES and len(self._finished) > 1
+        ):
+            (_, task_id), (owner, size) = self._finished.popitem(last=False)
+            self._file_bytes -= size
             await super().delete(task_id, owner)
             await self._forget_push_configs(task_id, owner)
 
     async def delete(self, task_id: str, context: ServerCallContext) -> None:
-        self._finished.pop((resolve_user_scope(context), task_id), None)
+        self._untrack((resolve_user_scope(context), task_id))
         await super().delete(task_id, context)
+
+    def _untrack(self, key: tuple[str, str]) -> None:
+        _, size = self._finished.pop(key, (None, 0))
+        self._file_bytes -= size
 
     async def _forget_push_configs(self, task_id: str, owner: ServerCallContext) -> None:
         store = self._push_config_store

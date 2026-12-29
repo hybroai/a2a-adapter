@@ -14,10 +14,13 @@ import re
 import tempfile
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
-from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, nullcontext
 from typing import Any, TypeVar
 
+from a2a.types import Part
+
 from .._file_input import FILE_SUFFIXES, prompt_with_files, staged_files
+from .._file_output import OUTPUT_TYPES, Outbox, outbox
 from .._image_input import (
     NO_ATTACHMENTS,
     ImageInput,
@@ -87,6 +90,40 @@ def _missing_thread(stdout: str, stderr: str, thread_id: str) -> bool:
     return all(map(missing.search, messages)) and bool(messages or missing.search(stderr))
 
 
+def _sandbox_configured(args: Sequence[str]) -> bool:
+    for index, arg in enumerate(args):
+        if arg.partition("=")[0] in (
+            "--sandbox",
+            "--approve-for-me",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--yolo",
+        ) or arg.startswith("-s"):
+            return True
+        if arg in ("-c", "--config") and index + 1 < len(args):
+            value = args[index + 1]
+        elif arg.startswith(("-c", "--config=")):
+            value = arg.removeprefix("--config=").removeprefix("-c").removeprefix("=")
+        else:
+            continue
+        if value.partition("=")[0].strip() == "sandbox_mode":
+            return True
+    return False
+
+
+def _with_files(answer: AgentMessages, files: list[Part], note: str) -> AgentMessages:
+    if not files and not note:
+        if not answer.strip():
+            raise RuntimeError("Codex returned no visible output")
+        return answer
+    messages = [message for message in answer.messages if message.strip()]
+    if note:
+        if messages:
+            messages[-1] += f"\n\n{note}"
+        else:
+            messages.append(note)
+    return AgentMessages(*messages, files=files)
+
+
 class CodexAdapter(BaseA2AAdapter):
     """Adapter for the OpenAI Codex CLI.
 
@@ -100,6 +137,8 @@ class CodexAdapter(BaseA2AAdapter):
             saved in ``working_dir`` for the turn. Only enable it for clients
             you trust: a file can hold instructions the agent follows.
         file_mime_types: Optional subset of the supported text types.
+        file_output: Return files Codex puts in the turn's outbox. Requires
+            write access in ``working_dir``. Only enable for trusted clients.
         bypass_approvals: Enable ``--dangerously-bypass-approvals-and-sandbox``.
             Disables all approval prompts and sandboxing. When ``None``
             (default), falls back to ``A2A_CODEX_BYPASS_APPROVALS`` env var
@@ -141,6 +180,7 @@ class CodexAdapter(BaseA2AAdapter):
         image_mime_types: Sequence[str] | None = None,
         file_input: bool = False,
         file_mime_types: Sequence[str] | None = None,
+        file_output: bool = False,
     ) -> None:
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
@@ -150,6 +190,11 @@ class CodexAdapter(BaseA2AAdapter):
         self._file_types = allowed_types("file", file_input, file_mime_types, FILE_SUFFIXES)
         if self._file_types and not working_dir:
             raise ValueError("file_input requires a working_dir.")
+        if not isinstance(file_output, bool):
+            raise ValueError("file_output must be a boolean.")
+        if file_output and not working_dir:
+            raise ValueError("file_output requires a working_dir.")
+        self.file_output = file_output
         for arg in cli_args or ():
             option = arg.partition("=")[0]
             not_local = option in ("--remote", "--remote-auth-token-env") or (
@@ -160,10 +205,11 @@ class CodexAdapter(BaseA2AAdapter):
                     "Codex image input manages local image paths and requires local exec."
                 )
             # The prompt names the files relative to working_dir.
-            if file_input and (
+            if (file_input or file_output) and (
                 not_local or option in ("--cd", "--worktree") or arg.startswith("-C")
             ):
-                raise ValueError("Codex file input requires local exec in working_dir.")
+                kind = "input" if file_input else "output"
+                raise ValueError(f"Codex file {kind} requires local exec in working_dir.")
         self._attachment_io = asyncio.Lock()
         super().__init__(
             working_dir=working_dir,
@@ -195,6 +241,12 @@ class CodexAdapter(BaseA2AAdapter):
                 "sandboxing. Only use in trusted, sandboxed environments."
             )
 
+        if file_output and not self.bypass_approvals and not _sandbox_configured(self.cli_args):
+            logger.warning(
+                "Codex file output needs write access. Unless configured in Codex, "
+                "pass --sandbox workspace-write to Codex."
+            )
+
         if skip_git_check is not None:
             self.skip_git_check = skip_git_check
         else:
@@ -209,23 +261,28 @@ class CodexAdapter(BaseA2AAdapter):
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
         context = kwargs.get("context")
-        # As in ClaudeCodeAdapter: the transient key serves only the lock
-        # and the task-id fallback; context_id=None resumes nothing and
-        # stores nothing, while an explicit context_id (even "_default")
-        # does both.
-        transient_key = context_id if context_id is not None else uuid.uuid4().hex
-        task_id = context.task_id if context else transient_key
-        if has_attachments(context):
+        # Direct Python calls can share a conversation lock, but close() must
+        # still own each invocation separately, including those waiting for it.
+        task_id = context.task_id if context is not None else uuid.uuid4().hex
+        transient_key = context_id if context_id is not None else task_id
+        attached = has_attachments(context)
+        if attached:
             if not (self._image_policy.enabled or self._file_types):
                 raise UserFacingError(NO_ATTACHMENTS)
-            text = message_text_for_images(context)
-            if not text.strip():
+            user_input = message_text_for_images(context)
+            if not user_input.strip():
                 kind = "files" if self._file_types else "images"
                 raise UserFacingError(f"Codex requires a text prompt alongside {kind}.")
+        if attached or self.file_output:
             owned = self._owned_stream(
                 task_id,
-                lambda deadline: self._attachment_turn(
-                    context, text, context_id, transient_key, task_id, deadline
+                lambda deadline: self._file_turn(
+                    context if attached else None,
+                    user_input,
+                    context_id,
+                    transient_key,
+                    task_id,
+                    deadline,
                 ),
             )
             async with aclosing(owned):
@@ -285,40 +342,71 @@ class CodexAdapter(BaseA2AAdapter):
             paths.append(path)
         return paths
 
-    async def _attachment_turn(
+    async def _file_turn(
         self,
-        context: Any,
+        attachments: Any,
         text: str,
         context_id: str | None,
         transient_key: str,
         task_id: str,
         deadline: float,
     ) -> AsyncGenerator[str, None]:
-        # Keep the context locked through cleanup, but allow other contexts to run.
-        async with self._get_context_lock(transient_key):
-            try:
-                async with self._staged(context) as (images, files):
-                    prompt = prompt_with_files(text, files) if files else text
-
-                    def build() -> CommandResult:
-                        command = self._build_command(prompt, context_id)
-                        command.args[-1:-1] = [arg for path in images for arg in ("--image", path)]
-                        return command
-
-                    answer = await self._run_subprocess(
-                        context_id,
-                        task_id,
-                        user_input=prompt,
-                        build_command=build,
-                        retry_if=self._thread_is_missing(context_id),
-                        deadline=deadline,
-                    )
-            except (CancelledByAdapterError, UserFacingError):
-                raise
-            except Exception:
-                # Even a filesystem exception or CLI diagnostic can quote a private path.
-                raise UserFacingError("Codex could not process the attached files.") from None
+        # Keep the context locked until both input and output directories are gone.
+        output = outbox(self.working_dir) if self.file_output else nullcontext()
+        async with self._get_context_lock(transient_key), output as box:
+            if attachments is None:
+                assert box is not None
+                answer = await self._run_subprocess(
+                    context_id,
+                    task_id,
+                    user_input=text + box.instruction,
+                    retry_if=self._thread_is_missing(context_id),
+                    before_retry=box.reset,
+                    deadline=deadline,
+                )
+            else:
+                answer = await self._run_with_attachments(
+                    attachments, text, box, context_id, task_id, deadline
+                )
+            assert isinstance(answer, AgentMessages)
+            if box is not None:
+                answer = _with_files(answer, *await box.collect())
         yield answer
+
+    async def _run_with_attachments(
+        self,
+        context: Any,
+        text: str,
+        box: Outbox | None,
+        context_id: str | None,
+        task_id: str,
+        deadline: float,
+    ) -> str | list[Part]:
+        try:
+            async with self._staged(context) as (images, files):
+                prompt = prompt_with_files(text, files) if files else text
+                if box is not None:
+                    prompt += box.instruction
+
+                def build() -> CommandResult:
+                    command = self._build_command(prompt, context_id)
+                    command.args[-1:-1] = [arg for path in images for arg in ("--image", path)]
+                    return command
+
+                return await self._run_subprocess(
+                    context_id,
+                    task_id,
+                    user_input=prompt,
+                    build_command=build,
+                    retry_if=self._thread_is_missing(context_id),
+                    before_retry=box.reset if box else None,
+                    deadline=deadline,
+                )
+        except (CancelledByAdapterError, UserFacingError):
+            raise
+        except Exception:
+            # Even a filesystem exception or CLI diagnostic can quote a private path.
+            raise UserFacingError("Codex could not process the attached files.") from None
 
     def supports_streaming(self) -> bool:
         return False
@@ -328,6 +416,7 @@ class CodexAdapter(BaseA2AAdapter):
             name=self._name or "Codex",
             description=self._description or "OpenAI Codex coding agent",
             input_modes=["text", *self._image_policy.mime_types, *self._file_types],
+            output_modes=["text", *OUTPUT_TYPES] if self.file_output else ["text"],
             streaming=False,
             skills=self._skills,
             provider=self._provider,
@@ -356,6 +445,8 @@ class CodexAdapter(BaseA2AAdapter):
     def _parse_invoke_output(self, stdout_text: str, context_key: str | None) -> ParseResult:
         thread_id: str | None = None
         text_parts: list[str] = []
+        completed = False
+        pending_error: str | None = None
 
         for line in stdout_text.split("\n"):
             line = line.strip()
@@ -375,11 +466,20 @@ class CodexAdapter(BaseA2AAdapter):
                     text = item.get("text", "")
                     if text:
                         text_parts.append(text)
+            elif event_type == "turn.completed":
+                completed = True
+                pending_error = None
+            elif self.file_output and event_type == "error":
+                # Codex can reconnect and complete the same turn after this event.
+                pending_error = event.get("message") or "Unknown error"
             elif event_type == "turn.failed":
                 error_msg = event.get("error", {}).get("message", "Unknown error")
                 raise RuntimeError(f"Codex turn failed: {error_msg}")
 
-        if not text_parts:
+        if pending_error is not None:
+            raise RuntimeError(f"Codex turn failed: {pending_error}")
+        # Only a completed turn can rely on the outbox instead of a text reply.
+        if not text_parts and not (self.file_output and completed):
             raise RuntimeError("Codex returned no visible output")
 
         return ParseResult(text=AgentMessages(*text_parts), session_id=thread_id)
@@ -408,6 +508,9 @@ class CodexAdapter(BaseA2AAdapter):
                     error_msg = str(error["message"])
             elif event.get("type") == "error" and error_msg is None:
                 error_msg = str(event.get("message") or "Codex reported an error")
+            elif self.file_output and event.get("type") == "turn.completed":
+                # Attachment turns check diagnostics before parsing the reply.
+                error_msg = None
         return self._unwrap_api_error(error_msg) if error_msg else None
 
     def _binary_not_found_message(self) -> str:

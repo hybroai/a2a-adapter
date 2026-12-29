@@ -224,6 +224,9 @@ execution and any permitted retry.
 tuple is set, `_run_subprocess` returns those parts as `list[Part]` and
 ignores `text`. The executor then writes them to the response artifact in
 order. `OpenClawAdapter` with `media_output=True` uses this for media URLs.
+An adapter whose agent sends several messages returns `AgentMessages(..., files=...)`
+instead: the earlier messages stay progress, and the files follow the last one
+in the same artifact.
 
 ### Claude Code inline images and PDFs
 
@@ -293,7 +296,7 @@ adapter's temporary directory, not Codex's session store or crash recovery.
 ### Codex text files
 
 With `file_input=True`, `CodexAdapter` accepts text files next to a prompt,
-alone or with images. `_attachment_turn` serves both kinds: `_staged` checks the
+alone or with images. `_file_turn` serves both kinds: `_staged` checks the
 whole message, saves the images as above and the text files with `staged_files`
 (see [Antigravity text files](#antigravity-text-files)), and removes both when
 the turn leaves it. The paths go into the prompt relative to `working_dir`, so
@@ -303,6 +306,38 @@ are refused. A cancel or timeout kills and reaps Codex before the files go. Ever
 working directory, so no permission is relaxed. Codex 0.162.1 (macOS) read a
 file in the git-ignored directory with `cat` in a live check. A retry for a
 missing thread uses the same files.
+
+### Codex file output
+
+`file_output=True` runs every Codex turn under `_owned_stream`, even without
+attachments. The deadline covers the context lock, file preparation, process
+startup, execution, any stale-session retry and collection. Text-only requests
+keep their command and retry rules. Direct Python invocations sharing a
+`context_id` share the lock but have distinct task IDs, so `close()` can
+stop both the active turn and any waiters. The runtime waits for a late
+spawn and reaps a canceled process before releasing the turn's files.
+
+Inside the lock, `_file_output.outbox` creates a private, git-ignored
+`.a2a-out-<random>/files` under `working_dir`. The prompt names it after
+any input files. A retry keeps the same paths but clears the outbox before
+restarting Codex. Only a successful run is collected. In output mode
+`turn.failed` is final, but an `error` can be a reconnect notice. It fails
+the turn unless followed by `turn.completed`, even if there was partial
+text. A `turn.completed` event permits files without a text reply; without
+files, text or a skipped-file notice, the turn fails.
+
+The reader takes regular files in name order, never descends into folders
+and skips links. On POSIX it keeps the directory open across the run, opens
+entries relative to that descriptor without following symlinks and checks
+the opened file before reading. Platforms without directory descriptors
+check paths instead, which cannot prevent concurrent replacement. These
+checks are not a sandbox: the agent itself can copy anything it can read.
+
+At most 10 files, 10 MiB each and 16 MiB in total, go into `AgentMessages.files`
+as `raw` parts. A skipped entry costs no quota. The last message names up to
+10 skipped entries and gives the remaining count. Client output-mode filtering
+happens later, in the executor. File operations run in workers; cancellation
+waits for the worker, then removes the outbox before releasing the lock.
 
 ### Antigravity text files
 
@@ -653,7 +688,7 @@ Each adapter extends `BaseA2AAdapter` with framework-specific logic:
 | Task lifecycle (working → completed/failed/canceled) | `TaskUpdater` + `TaskStore` |
 | SSE streaming transport | `DefaultRequestHandler` + `EventQueue` |
 | Concurrent request handling | `asyncio.create_task()` per request |
-| Task persistence | `InMemoryTaskStore` (pluggable). The default keeps the 1000 newest finished tasks, each with its `history` (the prompts, but no file of the first message), so `tasks/get` for an older one returns task not found; opt out with `task_store=` on `to_a2a` or `serve_agent` (the CLI has none) |
+| Task persistence | `InMemoryTaskStore` (pluggable). The default keeps the 1000 newest finished tasks, each with its `history` (the prompts, but no file of the first message), and at most 256 MiB of files in them (the newest finished task always stays), so `tasks/get` for an older one returns task not found; opt out with `task_store=` on `to_a2a` or `serve_agent` (the CLI has none) |
 | AgentCard serving | `A2AStarletteApplication` at `/.well-known/agent-card.json` |
 | Push notifications (opt-in; URL checks are ours, in the config store) | `PushNotificationSender` |
 | Task resubscription | `DefaultRequestHandler.on_resubscribe` |
@@ -672,6 +707,7 @@ a2a_adapter/
 ├── client.py            # [deprecated] v0.1 server helpers
 ├── _image_input.py      # Inline image checks and the shared attachment helpers
 ├── _file_input.py       # Private storage and prompt for text files (Antigravity, Codex, DeepSeek Harness)
+├── _file_output.py      # Per-turn outbox for files sent back to the client
 └── integrations/
     ├── __init__.py      # Lazy exports for all adapters
     ├── n8n.py           # N8nAdapter (v0.2) + N8nAgentAdapter (v0.1)

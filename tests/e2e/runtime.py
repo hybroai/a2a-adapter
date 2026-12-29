@@ -67,6 +67,7 @@ from .harness import (
 from .http_agents import scenario_n8n, scenario_ollama
 
 SECRET_STDERR = "FAKE-AGENT-SECRET-STDERR"
+FILE_FOR_USER = b"a,b\r\nFAKE-AGENT-FILE-CONTENT,\xff\x00\n"
 AGENT_TIMEOUT = 1.5
 PDF_MARKER = "private-pdf-text-5c1b07"
 
@@ -435,6 +436,62 @@ async def scenario_codex_files(ws: Workspace) -> None:
             expect(private not in output, "sensitive data in server output")
 
 
+async def scenario_codex_file_output(ws: Workspace) -> None:
+    """Codex leaves files for the user in a folder that exists for one message."""
+
+    async def expect_no_folder() -> None:
+        async with asyncio.timeout(5):
+            while list(ws.cwd.glob(".a2a-out-*")):
+                await asyncio.sleep(0.02)
+
+    args = cli_args("codex", ws, "--file-output", debug=True)
+    server = Server(ws, [*args, "--", "--sandbox", "workspace-write"])
+    async with server, client_for(server) as client:
+        async with check("codex: a file from the agent comes back byte for byte"):
+            card = await expect_card(client, streaming=False)
+            expect("text/csv" in card["defaultOutputModes"], f"{card['defaultOutputModes']}")
+            expect(card["defaultInputModes"] == ["text"], f"{card['defaultInputModes']}")
+            task = await send(client, "mode:file export it")
+            stored = await call(client, "GetTask", {"id": task["id"]})
+            for result in (task, stored):
+                expect(result["status"]["state"] == "TASK_STATE_COMPLETED", f"{result['status']}")
+                (artifact,) = result["artifacts"]
+                text, file = artifact["parts"]
+                note = "[Not sent: `link.txt` (not a regular file)]"
+                expect(text == {"text": f"here it is\n\n{note}"}, f"text {text}")
+                expect(base64.b64decode(file.pop("raw")) == FILE_FOR_USER, "wrong bytes")
+                expect(file == {"filename": "report.csv", "mediaType": "text/csv"}, f"{file}")
+            await expect_no_folder()
+
+        async with check("codex: a turn without a file and a canceled one leave no folder"):
+            tag = "codex-out-cancel"
+            again = await send(client, "mode:reply next", context_id=task["contextId"])
+            expect("turn=2" in artifact_text(again), f"no resume: {artifact_text(again)!r}")
+            expect(len(again["artifacts"][0]["parts"]) == 1, "unexpected file")
+            await cancel_mid_run(ws, client, f"mode:child tag:{tag}", tag=tag)
+            await expect_no_folder()
+
+        async with check("codex: stopping the server mid-run kills the agent, then its folder"):
+            tag = "codex-out-shutdown"
+            sent = asyncio.create_task(send(client, f"mode:child tag:{tag}"))
+            try:
+                pids = await ws.pids(tag)
+                expect(bool(list(ws.cwd.glob(".a2a-out-*"))), "no folder while the agent runs")
+                expect(await server.stop(), f"server did not stop on SIGINT in {STOP_TIMEOUT}s")
+                alive = await ws.wait_dead(pids)
+                expect(not alive, f"processes still alive after shutdown: {alive}")
+                expect(not list(ws.cwd.glob(".a2a-out-*")), "folder left after the shutdown")
+            finally:
+                sent.cancel()
+                await asyncio.gather(sent, return_exceptions=True)
+
+    async with check("codex: the debug log holds no content of the agent's files"):
+        output = server.log_path.read_text(errors="replace")
+        encoded = base64.b64encode(FILE_FOR_USER).decode()
+        for private in ("FAKE-AGENT-FILE-CONTENT", encoded, encoded[:24], ".a2a-out-"):
+            expect(bool(output) and private not in output, "file data in server output")
+
+
 async def scenario_omp(ws: Workspace) -> None:
     """One RPC process across a conversation; a cancel, a crash or a timeout replaces it."""
     fake = FakeOmp(ws.root)
@@ -707,6 +764,7 @@ SCENARIOS = {
     "claude-pdf": scenario_claude_pdf,
     "codex": scenario_codex,
     "codex-files": scenario_codex_files,
+    "codex-file-output": scenario_codex_file_output,
     "omp": scenario_omp,
     "pi": scenario_pi,
     "antigravity": scenario_antigravity,

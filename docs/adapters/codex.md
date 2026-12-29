@@ -110,6 +110,54 @@ Before you turn this on:
   second file"). If it cannot read one, the adapter does not notice; the prompt
   asks Codex to say so.
 
+## File output
+
+Codex needs write access to the working directory. `codex exec` is read-only
+by default. The adapter never changes the sandbox. Enable file output only
+for **trusted clients**: they can ask for a copy of any file Codex can read.
+
+```bash
+a2a-adapter codex --file-output -- --sandbox workspace-write
+```
+
+In Python:
+
+```python
+from a2a_adapter import CodexAdapter
+
+codex = CodexAdapter(
+    working_dir=".", file_output=True, cli_args=["--sandbox", "workspace-write"]
+)
+```
+
+Ask, for example, "Export the results as a CSV file." The adapter tells
+Codex to put files for the user in a new, private, git-ignored folder for
+that message. It doesn't search the project or interpret paths in the reply.
+If Codex leaves the folder empty, only its text comes back. `--file-input`
+and `--image-input` are independent of `--file-output`, which is off by default.
+
+- The `response` artifact holds the last message followed by inline `raw`
+  parts with `filename` and `mediaType`. A file without a text reply is valid.
+  Direct Python callers can read the parts from `(await codex.invoke(...)).files`.
+- Files are considered in filename order, up to 10 files, 10 MiB each and
+  16 MiB total before base64. Only regular files directly in the folder are
+  sent. Links and subdirectories are skipped.
+- If a file cannot be sent, you still get the reply and the other files.
+  The reply names up to ten skipped entries and gives the remaining count,
+  for example ``[Not sent: `dump.sql` (over 10 MiB)]``. If the directory
+  itself cannot be read, the reply says so instead.
+- Types are inferred from extensions, not verified. Unknown types use
+  `application/octet-stream`. Treat names and contents as untrusted.
+  The client's [output modes](../server.md#output-modes) filter the parts
+  separately, without adding a warning.
+- As for file input, Codex must run locally in the working directory.
+  `--timeout` includes waiting for the previous message in the conversation.
+  Failed, canceled or timed-out turns return no files.
+- The adapter removes `.a2a-out-<random>` after each turn. Other processes
+  with the same permissions can access it while the turn runs. After a hard
+  kill or cleanup failure, remove leftover folders when no server is running.
+  Returned files remain available to anyone who can read the stored task.
+
 ## Sessions
 
 Each A2A conversation (`contextId`) resumes the same Codex session after
