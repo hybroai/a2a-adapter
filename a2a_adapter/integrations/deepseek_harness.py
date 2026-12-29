@@ -289,7 +289,8 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
                 return text
             if not text and not note:
                 return AgentMessages(files=files)
-            return AgentMessages(text + note, files=files)
+            reply = f"{text}\n\n{note}" if text and note else text or note
+            return AgentMessages(reply, files=files)
         result = await self._turn(task_id, session_id, user_input, bool(context_id))
         return self._check_result(result, session_id)
 
@@ -370,10 +371,11 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
             if text and (not last_text or (self.file_output and text != last_text)):
                 self._raise_if_cancelled_late(task_id)
                 yield AgentMessages("", text) if last_text else text
+                last_text = text
             if note:
                 self._check_deadline(deadline)
                 self._raise_if_cancelled_late(task_id)
-                yield note
+                yield ("\n\n" if last_text else "") + note
             for part in files:
                 self._check_deadline(deadline)
                 self._raise_if_cancelled_late(task_id)
@@ -490,8 +492,6 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
                     if not parts and not note:
                         raise UserFacingError("DeepSeek Harness did not complete the request.")
                     text = ""
-                elif note:
-                    note = "\n\n" + note
             self._check_deadline(deadline)
             return text, parts, note
         except asyncio.CancelledError:

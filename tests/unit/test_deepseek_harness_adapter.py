@@ -660,6 +660,19 @@ class TestFileOutput:
             assert not list(workdir.iterdir())
             assert [x async for x in stream] == []
 
+    @pytest.mark.parametrize("final", ["", " \n", "ready"])
+    async def test_skipped_file_note_follows_visible_text(self, output, sdk, final):
+        sdk.on_run = lambda p: (_outbox(p) / "sub").mkdir()
+        sdk.notifications = [_assistant("checking"), _assistant(final)]
+        sdk.final_response = final
+        note = "[Not sent: `sub` (not a regular file)]"
+        chunks = [chunk async for chunk in output.stream("export")]
+        visible = "checking\n\nready" if final.strip() else "checking"
+        assert "".join(chunks) == visible + "\n\n" + note
+        # invoke() returns only the final answer, not the streamed progress.
+        expected = "ready\n\n" + note if final.strip() else note
+        assert await output.invoke("export") == expected
+
     async def test_final_response_after_progress_without_a_final_notification(self, output, sdk):
         sdk.notifications = [_assistant("checking"), _assistant("  ")]
         sdk.final_response = "done"
