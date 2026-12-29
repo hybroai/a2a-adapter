@@ -18,8 +18,9 @@ The prompt picks the behaviour: ``mode:<name> tag:<tag> <text>``.
   linger  print "started", close stdout, keep running (stderr stays open)
   drip    print "tick N" every 0.2 s forever (never quiet long enough for a per-line timeout)
   crash   write a secret marker to stderr and exit 3
-  file    Codex only: leave report.csv and a link to a file outside in the
-          folder that the prompt names for the user's files, then answer
+  file    leave report.csv and a link to a file outside in the folder that
+          the prompt names for the user's files, then answer
+  export  leave just report.csv, no assistant text
   refuse  report a refused file, answer without it and succeed. As with claude
           2.1.358, the file leaves the session only when that turn ends: if the
           run is killed before, the next one reports it again
@@ -307,15 +308,16 @@ def main() -> int:
         dialect.say("working")
         time.sleep(3.5)  # longer than the server keeps an idle stream after SIGTERM
         dialect.say("finished")
-    elif mode == "file":
+    elif mode in ("file", "export"):
         folder = Path(re.search(r"\.a2a-out-[^/`]+/files", prompt).group())
         modes = [stat.S_IMODE(p.lstat().st_mode) for p in (folder.parent, folder)]
         if modes != [0o700] * 2 or (folder.parent / ".gitignore").read_text() != "*\n":
             raise ValueError("Expected a private, git-ignored folder")
         (folder / "report.csv").write_bytes(FILE_FOR_USER)
-        (folder / "link.txt").symlink_to(turn_file)
-        dialect.say("looking")
-        dialect.say("here it is")
+        if mode == "file":
+            (folder / "link.txt").symlink_to(turn_file)
+            dialect.say("looking")
+            dialect.say("here it is")
     elif mode == "drip":
         for i in range(1, 100_000):
             dialect.say(f"tick {i}")

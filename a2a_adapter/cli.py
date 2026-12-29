@@ -334,16 +334,17 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_server_options(codex_parser)
     _add_image_options(codex_parser)
     _add_file_options(codex_parser, "inline text files next to a text prompt", FILE_SUFFIXES)
-    codex_parser.add_argument(
-        "--file-output",
-        action="store_true",
-        help="Return files Codex puts in an outbox; requires write access and trusted clients",
-    )
 
     claude_parser = subparsers.add_parser("claude", help="Serve Claude over A2A", add_help=False)
     _add_server_options(claude_parser)
     _add_image_options(claude_parser)
     _add_file_options(claude_parser, "inline PDFs", PDF_TYPES)
+    for target in (claude_parser, codex_parser):
+        target.add_argument(
+            "--file-output",
+            action="store_true",
+            help="Return files from an outbox; requires write access and trusted clients",
+        )
 
     antigravity_parser = subparsers.add_parser(
         "antigravity", help="Serve the Antigravity CLI (agy) over A2A", add_help=False
@@ -580,6 +581,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             adapter = ClaudeCodeAdapter(
                 working_dir=working_dir,
                 claude_path=args.executable or "claude",
+                file_output=args.file_output,
                 cli_args=agent_args,
                 timeout=args.timeout,
                 name=name,

@@ -362,6 +362,20 @@ def test_codex_cli_keeps_files_and_codex_in_one_directory(tmp_path, capsys):
     assert "local exec in working_dir" in capsys.readouterr().err
 
 
+def test_claude_cli_file_output(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("A2A_CLAUDE_SKIP_PERMISSIONS", raising=False)
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["claude", "--cwd", str(tmp_path), "--file-output", "--file-input"])
+        agent = serve.call_args.args[0]
+        assert agent.get_metadata().output_modes == ["text", *OUTPUT_TYPES]
+        assert agent.get_metadata().input_modes == ["text", "application/pdf"]
+        assert not agent.skip_permissions
+        with pytest.raises(SystemExit, match="2"):
+            main(["claude", "--cwd", str(tmp_path), "--file-output", "--", "--worktree"])
+        assert "file_output" in capsys.readouterr().err
+        serve.assert_called_once()
+
+
 def test_codex_cli_file_output(tmp_path, capsys):
     def serve(*args):
         with patch("a2a_adapter.cli.serve_agent") as serve_agent:

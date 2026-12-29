@@ -1218,6 +1218,8 @@ class BaseA2AAdapter(ABC):
         user_input: str,
         allow_retry: bool = True,
         build_command: Callable[[], CommandResult] | None = None,
+        before_retry: Callable[[], Awaitable[None]] | None = None,
+        allow_empty_text: bool = False,
         deadline: float | None = None,
     ) -> AsyncGenerator[str, None]:
         """Template: stream CLI subprocess output line by line.
@@ -1426,13 +1428,16 @@ class BaseA2AAdapter(ABC):
             )
         ):
             self._forget_stale_session(context_key)
-            # Prepared turns keep the original deadline and rebuild only argv.
+            # Prepared turns keep their deadline and inputs, not failed output.
+            if before_retry is not None:
+                await before_retry()
             retry = self._run_subprocess_streaming(
                 context_key,
                 task_id,
                 user_input=user_input,
                 allow_retry=False,
                 build_command=build_command,
+                allow_empty_text=allow_empty_text,
                 deadline=deadline if build_command is not None else None,
             )
             async with contextlib.aclosing(retry):
@@ -1447,7 +1452,8 @@ class BaseA2AAdapter(ABC):
                 f"{stderr_text or '(no stderr)'}"
             )
 
-        if not yielded_any:
+        # An adapter collecting files checks for an empty reply after collection.
+        if not yielded_any and not allow_empty_text:
             raise RuntimeError("Command returned no output")
 
     # ──── Utility methods ────

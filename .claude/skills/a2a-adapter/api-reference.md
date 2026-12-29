@@ -170,7 +170,7 @@ from a2a_adapter import (
 )
 
 claude = ClaudeCodeAdapter(working_dir="/path/to/project")  # claude_path, cli_args, skip_permissions,
-                                                            # file_input, file_mime_types
+                                                            # file_input, file_mime_types, file_output
 codex = CodexAdapter(working_dir="/path/to/project")        # codex_path, cli_args, bypass_approvals,
                                                             # skip_git_check (needed outside a git repo), env_vars,
                                                             # file_input, file_mime_types, file_output
@@ -197,6 +197,12 @@ images in order before the joined text, on new and resumed turns. The adapter
 uses task-private files in the system temp directory (no commas), not client
 filenames. Don't pass `-i`, `--image` or remote options in this mode. The same
 count, dimension and raw byte limits apply as for Claude. No streaming.
+
+**Claude Code file output**: `a2a-adapter claude --file-output` or
+`ClaudeCodeAdapter(working_dir=".", file_output=True)`. Requires trusted
+clients and existing write access. Uses the same outbox and limits as Codex.
+`stream()` yields text first and `raw` parts only after success; `invoke()`
+returns a string with `.files`. Can be combined with PDF or image input.
 
 **Codex file output**: `a2a-adapter codex --file-output -- --sandbox workspace-write`
 or `CodexAdapter(working_dir=".", file_output=True, cli_args=["--sandbox", "workspace-write"])`.
@@ -401,7 +407,7 @@ Agent-specific options:
 - **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
 - **`claude`:** `--file-input` (accept inline PDFs), `--file-mime-type` (restrict it to a type; today only `application/pdf`).
 - **`antigravity`, `codex`, `dsh`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
-- **`codex`:** `--file-output` (return files from a private folder; requires write access).
+- **`claude`, `codex`:** `--file-output` (return files from a private folder; requires write access).
 - **`pi`:** `--session-id` (one fixed session for one conversation; default: a session per conversation), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
 - **`omp`:** `--model`, `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`), `--session-dir`; `A2A_OMP_COMMAND` selects an omp source command. Session, mode, approval and provider flags after `--` are rejected (give `--model` as `provider/id`), as are a leading omp subcommand such as `acp` and a second `--`.
 - **`dsh`:** `--model`, `--provider`, `--profile`, `--dsh-home`, `--reasoning-effort`, `--max-tokens`, `--startup-timeout`. For images use `--provider deepseek-official --model deepseek-flash --image-input` and optionally repeat `--image-mime-type`.

@@ -273,6 +273,27 @@ the file would stay in the session and be refused again with the next file
 that runs to its end clears it. A subagent's event does not count, nor does one
 in a text-only turn, where the file is from an earlier message.
 
+### Claude Code file output
+
+With `file_output=True`, both `invoke()` and `stream()` use the owned
+streaming turn, including for plain text. Each direct call has its own task
+ID even when it shares a conversation lock. `_file_output.outbox` uses the
+[same storage and limits as Codex](#codex-file-output). Its instruction
+follows the text on stdin, or is the last text block of an attachment frame.
+Only an explicit missing session before any work permits a retry. It clears
+the outbox and keeps the same prompt and deadline.
+
+Text is delivered while Claude runs. Blank assistant messages do not create
+message boundaries. Missing executable errors keep their startup diagnostic;
+CLI failures after startup omit details that could quote stdin. Only a
+successful `result` and zero exit permit collection, never a refused input
+or a truncated stream.
+A stream may end without text in this mode: the adapter checks for files
+or a skipped-file notice before declaring an empty reply. The owner finishes
+cleanup and releases the lock before `stream()` yields the notice and `raw`
+parts. The executor appends them to the final artifact; `invoke()` instead
+returns `AgentMessages` with `.files`.
+
 ### Codex inline images
 
 The [Codex 0.162.1 CLI](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/exec/src/cli.rs)
@@ -666,7 +687,7 @@ Each adapter extends `BaseA2AAdapter` with framework-specific logic:
 | `LangChainAdapter` | `ainvoke()` / `astream()` with output extraction | Yes (auto-detected) |
 | `LangGraphAdapter` | `ainvoke()` / `astream()` with state delta streaming; an `interrupt()` pause becomes `INPUT_REQUIRED`, and the reply to that task resumes the graph with `Command(resume=...)` | Yes (auto-detected) |
 | `CrewAIAdapter` | `kickoff_async()` with sync fallback | No |
-| `ClaudeCodeAdapter` | `claude` subprocess + stream-json parsing and resume | Yes |
+| `ClaudeCodeAdapter` | `claude` subprocess + stream-json parsing and resume; optional outbox | Yes |
 | `CodexAdapter` | `codex exec --json` subprocess + thread resume | No |
 | `AntigravityAdapter` | `agy --output-format stream-json --print=<message>` subprocess + `--conversation` resume | Yes |
 | `OpenClawAdapter` | Subprocess exec + JSON parse + cancel (kill); with `media_output`, public `https` media references become URL parts | No |

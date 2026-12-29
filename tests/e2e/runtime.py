@@ -247,6 +247,57 @@ async def scenario_claude_pdf(ws: Workspace) -> None:
             expect(marker not in output, "sensitive data in server output")
 
 
+async def scenario_claude_file_output(ws: Workspace) -> None:
+    log = ws.fake_state / "claude-output.jsonl"
+    args = cli_args("claude", ws, "--file-output", "--file-input", debug=True)
+    server = Server(ws, args, {"FAKE_CLAUDE_INPUT_LOG": str(log)})
+    expected = {**raw_part(FILE_FOR_USER, "text/csv"), "filename": "report.csv"}
+
+    def files(task):
+        return [p for a in task.get("artifacts", []) for p in a["parts"] if "raw" in p]
+
+    async with server, client_for(server) as client:
+        async with check("claude: file-only reply survives GetTask"):
+            card = await expect_card(client, streaming=True)
+            expect("text/csv" in card["defaultOutputModes"], "no CSV output")
+            task = await send(client, "mode:export")
+            stored = await call(client, "GetTask", {"id": task["id"]})
+            for result in (task, stored):
+                expect(result["status"]["state"] == "TASK_STATE_COMPLETED", "file-only failed")
+                expect(files(result) == [expected], "wrong file-only artifact")
+
+        async with check("claude: streamed file with PDF input, progress and a skipped link"):
+            events = []
+            pdf, _ = pdf_part()
+            await stream(client, [pdf, {"text": "mode:file"}], events, context_id=task["contextId"])
+            expect(final_status(events)["state"] == "TASK_STATE_COMPLETED", "stream failed")
+            updates = [e["artifactUpdate"] for _, e in events if "artifactUpdate" in e]
+            sent = [p for u in updates for p in u["artifact"]["parts"] if "raw" in p]
+            expect(sent == [expected], "wrong streamed file")
+            task_id = next(e["task"]["id"] for _, e in events if "task" in e)
+            stored = await call(client, "GetTask", {"id": task_id})
+            expect(files(stored) == [expected], "wrong stored file")
+            text = "here it is\n\n[Not sent: `link.txt` (not a regular file)]"
+            expect(artifact_text(stored) == text == streamed_text(events), "wrong final text")
+            expect(stored["history"][-1]["parts"][0]["text"] == "looking", "lost progress")
+
+        async with check("claude: accepted output modes filter files, not text"):
+            filtered = await send(client, "mode:file", accepted_output_modes=["application/pdf"])
+            expect(filtered["status"]["state"] == "TASK_STATE_COMPLETED", "filter failed")
+            expect(not files(filtered) and "here it is" in artifact_text(filtered), "wrong parts")
+            expect(not list(ws.cwd.glob(".a2a-out-*")), "outbox left after delivery")
+
+        async with check("claude: canceling a stream reaps its tools and removes the outbox"):
+            tag = "claude-output-cancel"
+            await cancel_mid_stream(ws, client, f"mode:child tag:{tag}", tag=tag)
+            expect(not list(ws.cwd.glob(".a2a-out-*")), "outbox left after cancellation")
+
+    async with check("claude: debug log contains no output file data"):
+        output = server.log_path.read_text(errors="replace")
+        for private in ("FAKE-AGENT-FILE-CONTENT", expected["raw"][:24], ".a2a-out-"):
+            expect(bool(output) and private not in output, "file data in server output")
+
+
 async def scenario_sigterm(ws: Workspace) -> None:
     """SIGTERM lets a running stream end by itself; a second signal does not."""
     server = Server(ws, cli_args("claude", ws))
@@ -762,6 +813,7 @@ def serve_input_required(port: int, name: str) -> None:
 SCENARIOS = {
     "claude": scenario_claude,
     "claude-pdf": scenario_claude_pdf,
+    "claude-file-output": scenario_claude_file_output,
     "codex": scenario_codex,
     "codex-files": scenario_codex_files,
     "codex-file-output": scenario_codex_file_output,

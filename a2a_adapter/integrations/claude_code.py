@@ -12,10 +12,13 @@ import logging
 import os
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 
+from a2a.types import Part
+
+from .._file_output import OUTPUT_TYPES, outbox
 from .._image_input import (
     NO_ATTACHMENTS,
     PDF_TYPES,
@@ -28,6 +31,7 @@ from .._image_input import (
 )
 from ..base_adapter import (
     AdapterMetadata,
+    AgentMessages,
     BaseA2AAdapter,
     CommandResult,
     ParseResult,
@@ -53,7 +57,9 @@ class _StreamRun:
     started: bool = False
     has_attachments: bool = False
     file_refused: bool = False
-    attachment_session_id: str | None = None
+    resumed_session_id: str | None = None
+    completed: bool = False
+    output: tuple[list[Part], str] | None = None
 
 
 # The stream() run whose step is executing. _handle_stream_line() only sees one
@@ -73,6 +79,8 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             the agent follows.
         file_mime_types: Optional subset of the supported file types; today
             only ``application/pdf``.
+        file_output: Return files placed in a per-turn outbox. Claude must
+            already have write permission. Enable only for trusted clients.
         skip_permissions: Enable ``--dangerously-skip-permissions`` flag.
             Allows Claude Code to execute tools without confirmation.
             When ``None`` (default), falls back to the
@@ -111,6 +119,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         image_mime_types: Sequence[str] | None = None,
         file_input: bool = False,
         file_mime_types: Sequence[str] | None = None,
+        file_output: bool = False,
     ) -> None:
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
@@ -118,11 +127,24 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             raise ValueError("cli_args must not contain '--'")
         self._image_policy = ImageInputPolicy(image_input, image_mime_types)
         self._file_types = allowed_types("file", file_input, file_mime_types, PDF_TYPES)
-        if image_input or file_input:
-            option = "image_input" if image_input else "file_input"
+        if not isinstance(file_output, bool):
+            raise ValueError("file_output must be a boolean.")
+        if file_output and not working_dir:
+            raise ValueError("file_output requires a working_dir.")
+        self.file_output = file_output
+        if image_input or file_input or file_output:
+            option = "image_input" if image_input else "file_input" if file_input else "file_output"
             for arg in cli_args or ():
-                if arg.partition("=")[0] in ("--input-format", "--replay-user-messages"):
+                flag = arg.partition("=")[0]
+                if flag in ("--input-format", "--replay-user-messages"):
                     raise ValueError(f"{option} manages input format and forbids user replay")
+                if file_output and (
+                    flag in ("--worktree", "--remote", "--teleport") or arg.startswith("-w")
+                ):
+                    raise ValueError(
+                        "file_output requires Claude Code to run locally in working_dir."
+                    )
+        if image_input or file_input:
             self._decode_lock = asyncio.Lock()
         super().__init__(
             working_dir=working_dir,
@@ -158,6 +180,19 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs) -> str:
         context = kwargs.get("context")
+        if self.file_output:
+            messages: list[str] = []
+            files: list[Part] = []
+            async for chunk in self.stream(user_input, context_id, **kwargs):
+                if isinstance(chunk, Part):
+                    files.append(chunk)
+                elif isinstance(chunk, AgentMessages):
+                    messages.append(chunk.messages[-1])
+                elif messages:
+                    messages[-1] += chunk
+                else:
+                    messages.append(chunk)
+            return AgentMessages(*messages, files=files)
         if has_attachments(context):
             return "".join([chunk async for chunk in self.stream(user_input, context_id, **kwargs)])
         # A context-free call gets a transient identity for its lock and
@@ -172,21 +207,34 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
 
     async def stream(
         self, user_input: str, context_id: str | None = None, **kwargs
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[str | Part]:
         context = kwargs.get("context")
-        transient_key = context_id if context_id is not None else uuid.uuid4().hex
-        task_id = context.task_id if context else transient_key
-        lock = self._get_context_lock(transient_key)
-        if has_attachments(context):
+        task_id = context.task_id if context is not None else uuid.uuid4().hex
+        lock = self._get_context_lock(context_id if context_id is not None else task_id)
+        attached = has_attachments(context)
+        if attached or self.file_output:
+            run = _StreamRun(has_attachments=attached)
             chunks = self._owned_stream(
                 task_id,
-                lambda deadline: self._attachment_turn(
-                    context, context_id, task_id, lock, deadline
+                lambda deadline: self._file_turn(
+                    run, user_input, context, context_id, task_id, lock, deadline
                 ),
             )
+            has_text = False
             async with aclosing(chunks):
                 async for chunk in chunks:
+                    has_text = True
                     yield chunk
+            # Only a successful owner reaches here. The CLI and directory are
+            # gone, so a slow file consumer cannot hold the conversation lock.
+            if run.output is not None:
+                files, note = run.output
+                if not (has_text or files or note):
+                    raise RuntimeError("Claude Code returned no output")
+                if note:
+                    yield ("\n\n" if has_text else "") + note
+                for part in files:
+                    yield part
             return
         async with lock:
             run = _StreamRun()
@@ -207,7 +255,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             finally:
                 await inner.aclose()
 
-    def _attachment_message(self, context) -> str:
+    def _attachment_message(self, context, instruction: str) -> str:
         """Serialize the current message once, including on a stale-session retry."""
         request = extract_image_input(context, self._image_policy, file_types=self._file_types)
         assert request is not None
@@ -227,6 +275,8 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                         },
                     }
                 )
+        if instruction:
+            content.append({"type": "text", "text": instruction.lstrip()})
         message = {
             "type": "user",
             "session_id": "default",
@@ -234,55 +284,74 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         }
         return json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
 
-    async def _attachment_turn(
+    async def _file_turn(
         self,
+        run: _StreamRun,
+        user_input: str,
         context,
         context_id: str | None,
         task_id: str,
         lock: asyncio.Lock,
         deadline: float,
     ) -> AsyncGenerator[str, None]:
-        if not (self._image_policy.enabled or self._file_types):
+        if run.has_attachments and not (self._image_policy.enabled or self._file_types):
             raise UserFacingError(NO_ATTACHMENTS)
-        async with lock:
-            async with self._decode_lock:
-                worker = asyncio.create_task(asyncio.to_thread(self._attachment_message, context))
-                message = await await_image_worker(worker)
-
-            run = _StreamRun(has_attachments=True)
+        output = outbox(self.working_dir) if self.file_output else nullcontext()
+        async with lock, output as box:
+            instruction = box.instruction if box else ""
+            if run.has_attachments:
+                async with self._decode_lock:
+                    encode = asyncio.to_thread(self._attachment_message, context, instruction)
+                    message = await await_image_worker(asyncio.create_task(encode))
+            else:
+                message = user_input + instruction
 
             def build() -> CommandResult:
                 command = self._build_command(message, context_id)
-                run.attachment_session_id = self._sessions.get(context_id)
-                command.args.extend(["--input-format", "stream-json"])
+                run.resumed_session_id = self._sessions.get(context_id)
+                if run.has_attachments:
+                    command.args.extend(["--input-format", "stream-json"])
                 return command
 
             token = _stream_run.set(run)
             try:
                 inner = self._run_subprocess_streaming(
-                    context_id, task_id, user_input="", build_command=build, deadline=deadline
+                    context_id,
+                    task_id,
+                    user_input="",
+                    build_command=build,
+                    before_retry=box.reset if box else None,
+                    allow_empty_text=box is not None,
+                    deadline=deadline,
                 )
                 async with aclosing(inner):
                     async for chunk in inner:
                         # Claude goes on without a refused file: do not send that answer.
                         if not run.file_refused:
                             yield chunk
-            except (CancelledByAdapterError, UserFacingError):
+            except (CancelledByAdapterError, UserFacingError, FileNotFoundError):
                 raise
             except Exception:
                 if not run.file_refused:
-                    # Claude diagnostics can quote stdin, including base64 attachments.
-                    raise RuntimeError("Claude Code attachment request failed") from None
+                    # Claude diagnostics can quote stdin, including private paths and files.
+                    if run.has_attachments:
+                        raise RuntimeError("Claude Code attachment request failed") from None
+                    raise RuntimeError("Claude Code file output request failed") from None
             finally:
                 _stream_run.reset(token)
             if run.file_refused:
                 raise UserFacingError("Claude Code could not process an attached file.")
+            if box is not None:
+                if not run.completed:
+                    raise RuntimeError("Claude Code exited without a successful result")
+                run.output = await box.collect()
 
     def get_metadata(self) -> AdapterMetadata:
         return AdapterMetadata(
             name=self._name or "Claude Code",
             description=self._description or "Claude Code coding agent",
             input_modes=["text", *self._image_policy.mime_types, *self._file_types],
+            output_modes=["text", *OUTPUT_TYPES] if self.file_output else ["text"],
             streaming=True,
             skills=self._skills,
             provider=self._provider,
@@ -356,12 +425,12 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         try:
             obj = json.loads(line)
         except json.JSONDecodeError:
-            if run is not None and run.attachment_session_id:
+            if run is not None and run.resumed_session_id:
                 run.started = True  # Unknown transcript: never replay this input.
             return None
 
         obj_type = obj.get("type")
-        if run is not None and run.attachment_session_id:
+        if run is not None and run.resumed_session_id:
             # Only a known startup event may precede an unambiguous missing session.
             if not (
                 (obj_type == "system" and obj.get("subtype") == "init")
@@ -390,18 +459,25 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 and not obj.get("parent_tool_use_id")
             ):
                 # The API refused a file. Claude goes on without it and reports success, so
-                # _attachment_turn fails the turn, but only once Claude has ended: stopped
+                # _file_turn fails the turn, but only once Claude has ended: stopped
                 # earlier, it keeps the file in the session and the next file fails too.
                 run.file_refused = True
                 return None
-            chunks = self._extract_text(obj)
-            if chunks:
-                return StreamEvent(text="".join(chunks), new_message=True)
-            return None
+            text = "".join(self._extract_text(obj))
+            # A blank first message must not give the first visible one a separator.
+            if self.file_output and not text.strip():
+                return None
+            return StreamEvent(text=text, new_message=True) if text else None
         if obj_type == "result":
             error = self._result_error(obj)
             if error is not None:
                 return StreamEvent(error=f"Claude Code error: {error}")
+            if run is not None and self.file_output:
+                # An explicit error subtype never authorizes file delivery.
+                subtype = obj.get("subtype")
+                run.completed = (
+                    subtype == "success" if subtype is not None else obj.get("is_error") is False
+                )
             return StreamEvent(session_id=obj.get("session_id") or None)
         return None
 
@@ -454,10 +530,10 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
 
     def _is_stale_session_error(self, stdout_text: str, stderr_text: str) -> bool:
         run = _stream_run.get()
-        if run is not None and run.attachment_session_id:
+        if run is not None and run.resumed_session_id:
             if run.started:
                 return False
-            expected = f"no conversation found with session id: {run.attachment_session_id}".lower()
+            expected = f"no conversation found with session id: {run.resumed_session_id}".lower()
             return any(
                 error.strip().lower().removeprefix("error: ") == expected
                 for error in (*self._error_records(stdout_text), stderr_text)
