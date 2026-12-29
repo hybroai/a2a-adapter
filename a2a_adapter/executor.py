@@ -454,7 +454,7 @@ class AdapterAgentExecutor(AgentExecutor):
         """Non-streaming execution: invoke() -> single artifact -> complete.
 
         Of several ``AgentMessages`` only the last is the artifact; the others
-        are sent before it as working status messages.
+        are sent before it as working status messages. Their files follow it.
         Handles both text-only (str) and multimodal (list[Part]) responses.
         A result that arrives while the task is being canceled is dropped.
         """
@@ -465,8 +465,11 @@ class AdapterAgentExecutor(AgentExecutor):
             await self._send_input_required(updater, result, context, run)
             return
 
+        files: tuple[Part, ...] = ()
         if isinstance(result, AgentMessages):
-            *progress, result = [m for m in result.messages if m.strip()] or [str(result)]
+            files = result.files
+            blank = "" if files else str(result)
+            *progress, result = [m for m in result.messages if m.strip()] or [blank]
             for message in progress:
                 await self._send_progress(updater, message)
                 if self._drop_late_result(context, run):
@@ -474,8 +477,8 @@ class AdapterAgentExecutor(AgentExecutor):
 
         # Type detection: str (backward compatible) or list[Part] (multimodal)
         if isinstance(result, str):
-            parts = self._to_parts(result)
-            response_text = result
+            parts = [*self._to_parts(result), *files]
+            response_text = self._extract_text_from_parts(parts) if files else result
         elif isinstance(result, list):
             parts = result
             response_text = self._extract_text_from_parts(parts)

@@ -620,13 +620,16 @@ class AgentMessages(str):
 
     The executor sends the last one as the result and the others as progress.
     A stream marks the start of a new message with ``AgentMessages("", text)``.
+    ``files`` are sent after the last message; only ``invoke()`` can return them.
     """
 
     messages: tuple[str, ...]
+    files: tuple[Part, ...]
 
-    def __new__(cls, *messages: str) -> "AgentMessages":
+    def __new__(cls, *messages: str, files: Iterable[Part] = ()) -> "AgentMessages":
         self = super().__new__(cls, "\n\n".join(messages))
         self.messages = messages
+        self.files = tuple(files)
         return self
 
 

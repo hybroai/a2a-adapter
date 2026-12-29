@@ -224,6 +224,9 @@ execution and any permitted retry.
 tuple is set, `_run_subprocess` returns those parts as `list[Part]` and
 ignores `text`. The executor then writes them to the response artifact in
 order. `OpenClawAdapter` with `media_output=True` uses this for media URLs.
+An adapter whose agent sends several messages returns `AgentMessages(..., files=...)`
+instead: the earlier messages stay progress, and the files follow the last one
+in the same artifact.
 
 ### Claude Code inline images and PDFs
 
