@@ -97,6 +97,43 @@ Before you turn this on:
 - If you supply your own Agent Card, it is not checked against the enabled
   file types.
 
+## File output
+
+Enable this only for **trusted clients**: a client can ask Claude to copy
+anything it can read. Claude must already be allowed to write in its working
+directory. The adapter doesn't grant permissions or change your project settings.
+
+```bash
+a2a-adapter claude --file-output
+```
+
+In Python, use `ClaudeCodeAdapter(working_dir=".", file_output=True)`.
+File output is off by default and independent of `--file-input` and
+`--image-input`. For example, with PDF input enabled too, attach a report
+and ask Claude to export a table from it as a CSV.
+
+The adapter tells Claude where to put files for this message. Only files in
+that private, git-ignored outbox are sent. If Claude doesn't write a file
+there, the adapter doesn't look elsewhere. Run Claude locally, not in a
+separate worktree. Don't pass `--input-format` or `--replay-user-messages`.
+
+- Text streams as before. After Claude reports success and exits, files
+  follow the final text in the same artifact. Files alone are valid too.
+  Python `stream()` yields strings followed by `Part` objects; `invoke()`
+  returns a string with the parts in `.files`.
+- Up to 10 regular files, 10 MiB each and 16 MiB total before base64, are
+  sent in filename order. Links and folders are skipped. You keep the reply
+  and the other files; a note names up to ten skipped entries and explains why.
+- Each `raw` part has a filename and a media type inferred from the extension
+  (`application/octet-stream` if unknown). Treat both the name and content
+  as untrusted. Client [output modes](../server.md#output-modes) still apply.
+- A failure, refused input, cancel or timeout sends no files. Already streamed
+  text may remain. The timeout includes waiting for the conversation lock.
+- The adapter removes the outbox before returning files. Other processes
+  with the same permissions can access it while it exists. A hard kill or
+  cleanup failure can leave `.a2a-out-*` folders behind. Remove leftovers
+  when no server is running. Returned files remain in the stored task.
+
 ## Sessions
 
 Each A2A conversation (`contextId`) resumes the same Claude Code session

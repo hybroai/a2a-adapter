@@ -475,10 +475,10 @@ async def test_close_waits_for_decoder_without_spawning(attached, spawn, monkeyp
     release = threading.Event()
     original = adapter._attachment_message
 
-    def decode(ctx):
+    def decode(ctx, instruction):
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(5)
-        return original(ctx)
+        return original(ctx, instruction)
 
     monkeypatch.setattr(adapter, "_attachment_message", decode)
     async with asyncio.timeout(5):
