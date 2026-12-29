@@ -25,7 +25,7 @@ import tempfile
 import weakref
 from abc import ABC, abstractmethod
 from asyncio.subprocess import DEVNULL, PIPE, Process, create_subprocess_exec
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, TypeVar
 
@@ -958,6 +958,7 @@ class BaseA2AAdapter(ABC):
         allow_retry: bool = True,
         build_command: Callable[[], CommandResult] | None = None,
         retry_if: Callable[[str, str], bool] | None = None,
+        before_retry: Callable[[], Awaitable[None]] | None = None,
         deadline: float | None = None,
     ) -> str | list[Part]:
         """Template: spawn CLI subprocess with full lifecycle management.
@@ -984,12 +985,12 @@ class BaseA2AAdapter(ABC):
             logger.debug("Executing command: %s", " ".join(cmd_result.args))
         else:
             cmd_result = build_command()
-            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
-                raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
         stdin_bytes = cmd_result.stdin.encode("utf-8") if cmd_result.stdin is not None else None
 
-        # 3. Spawn
-        spawn = _spawn_owned if build_command is not None else _spawn_cli
+        # 3. An owned turn may expire while building a command or preparing a retry.
+        if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
+        spawn = _spawn_owned if deadline is not None or build_command is not None else _spawn_cli
         try:
             proc = await spawn(
                 create_subprocess_exec,
@@ -1065,32 +1066,18 @@ class BaseA2AAdapter(ABC):
         # stderr is a real error (auth, env, CLI bug): the session may be valid.
         retryable = allow_retry and cmd_result.used_resume
         is_stale = retry_if or self._is_stale_session_error
-        if retryable and build_command is not None:
-            if (
-                proc.returncode is not None
-                and proc.returncode >= 0
-                and retry_if is not None
-                and retry_if(stdout_text, stderr_text)
-            ):
-                self._forget_stale_session(context_key)
-                return await self._run_subprocess(
-                    context_key,
-                    task_id,
-                    user_input=user_input,
-                    allow_retry=False,
-                    build_command=build_command,
-                    deadline=deadline,
+        if retryable and proc.returncode is not None and proc.returncode >= 0:
+            if build_command is not None:
+                stale = retry_if is not None and retry_if(stdout_text, stderr_text)
+            else:
+                stale = proc.returncode > 0 and (
+                    (not stdout_text.strip() and not stderr_text)
+                    or is_stale(stdout_text, stderr_text)
                 )
-            retryable = False
-        elif (
-            retryable
-            and proc.returncode is not None
-            and proc.returncode > 0
-            and (
-                (not stdout_text.strip() and not stderr_text) or is_stale(stdout_text, stderr_text)
-            )
-        ):
-            return await self._retry_without_resume(context_key, task_id, user_input)
+            if stale:
+                return await self._retry_without_resume(
+                    context_key, task_id, user_input, deadline, build_command, before_retry
+                )
 
         # 7. Non-zero exit — prefer the CLI's structured error over stderr noise
         if build_command is not None and (proc.returncode != 0 or self._extract_error(stdout_text)):
@@ -1108,8 +1095,10 @@ class BaseA2AAdapter(ABC):
         try:
             result = self._parse_invoke_output(output_text, context_key)
         except Exception:
-            if retryable and is_stale(stdout_text, stderr_text):
-                return await self._retry_without_resume(context_key, task_id, user_input)
+            if retryable and build_command is None and is_stale(stdout_text, stderr_text):
+                return await self._retry_without_resume(
+                    context_key, task_id, user_input, deadline, build_command, before_retry
+                )
             raise
 
         # 9. Persist session
@@ -1119,11 +1108,24 @@ class BaseA2AAdapter(ABC):
         return list(result.parts) if result.parts else result.text
 
     async def _retry_without_resume(
-        self, context_key: str | None, task_id: str, user_input: str
+        self,
+        context_key: str | None,
+        task_id: str,
+        user_input: str,
+        deadline: float | None,
+        build_command: Callable[[], CommandResult] | None,
+        before_retry: Callable[[], Awaitable[None]] | None,
     ) -> str | list[Part]:
         self._forget_stale_session(context_key)
+        if before_retry is not None:
+            await before_retry()
         return await self._run_subprocess(
-            context_key, task_id, user_input=user_input, allow_retry=False
+            context_key,
+            task_id,
+            user_input=user_input,
+            allow_retry=False,
+            build_command=build_command,
+            deadline=deadline,
         )
 
     def _forget_stale_session(self, context_key: str | None) -> None:

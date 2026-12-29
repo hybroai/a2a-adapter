@@ -7,6 +7,7 @@ import pytest
 from a2a.types import Part
 
 from a2a_adapter import BaseA2AAdapter, InputRequired, to_a2a
+from a2a_adapter.base_adapter import AgentMessages
 from tests.e2e.contracts import expect_card, expect_parts, expect_user_error
 from tests.e2e.harness import call, expect, final_status, send, status_text, stream
 
@@ -38,6 +39,12 @@ class PartsAdapter(BaseA2AAdapter):
         return [Part(text=c) if isinstance(c, str) else c for c in RESPONSES[user_input]]
 
 
+class FilesAdapter(BaseA2AAdapter):
+    async def invoke(self, user_input, context_id=None, **kwargs):
+        file = Part(raw=b"a,b\n", media_type="text/csv", filename="out.csv")
+        return AgentMessages("Working on it.", "Here it is.", files=[file])
+
+
 class StreamingPartsAdapter(PartsAdapter):
     async def stream(self, user_input, context_id=None, **kwargs):
         if user_input == "media-then-ask":
@@ -64,6 +71,16 @@ async def serve():
             return client
 
         yield start
+
+
+async def test_files_next_to_the_last_message(serve):
+    client = await serve(FilesAdapter(), streaming=False)
+    file = {"raw": "YSxiCg==", "mediaType": "text/csv", "filename": "out.csv"}
+    task = await send(client, "export", accepted_output_modes=["text", "text/csv"])
+    stored = await call(client, "GetTask", {"id": task["id"]})
+    for result in (task, stored):
+        assert result["status"]["state"] == "TASK_STATE_COMPLETED"
+        assert result["artifacts"][0]["parts"] == [{"text": "Here it is."}, file]
 
 
 async def _expect_completed(client, prompt, modes, expected):

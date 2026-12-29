@@ -270,8 +270,11 @@ class _SafeInMemoryPushNotificationConfigStore(InMemoryPushNotificationConfigSto
 
 def _file_bytes(task: Task) -> int:
     """Size of the inline files that ``task`` keeps in memory."""
-    holders = (*task.artifacts, *task.history, task.status.message)
-    return sum(len(part.raw) for holder in holders for part in holder.parts)
+    return (
+        sum(len(part.raw) for artifact in task.artifacts for part in artifact.parts)
+        + sum(len(part.raw) for message in task.history for part in message.parts)
+        + sum(len(part.raw) for part in task.status.message.parts)
+    )
 
 
 class _BoundedInMemoryTaskStore(InMemoryTaskStore):
@@ -305,11 +308,10 @@ class _BoundedInMemoryTaskStore(InMemoryTaskStore):
         while len(self._finished) > _MAX_FINISHED_TASKS or (
             self._file_bytes > _MAX_FINISHED_FILE_BYTES and len(self._finished) > 1
         ):
-            oldest = next(iter(self._finished))
-            owner, _ = self._finished[oldest]
-            self._untrack(oldest)
-            await super().delete(oldest[1], owner)
-            await self._forget_push_configs(oldest[1], owner)
+            (_, task_id), (owner, size) = self._finished.popitem(last=False)
+            self._file_bytes -= size
+            await super().delete(task_id, owner)
+            await self._forget_push_configs(task_id, owner)
 
     async def delete(self, task_id: str, context: ServerCallContext) -> None:
         self._untrack((resolve_user_scope(context), task_id))

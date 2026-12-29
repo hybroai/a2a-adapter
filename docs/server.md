@@ -106,6 +106,8 @@ is only the agent's last message. What the agent says before it, such as "I'll c
 files.", is progress. If you ask for JSON only, the artifact holds the JSON and
 nothing else, as long as the agent ends with it.
 
+- With [Codex file output](adapters/codex.md#file-output), inline files
+  follow the final text in the same artifact, not in the status message.
 - Progress is sent as a `working` status with a message, and stays in the
   task's `history`. A push receiver gets it too.
 - An agent that gives its answer, runs one more command and ends with "Done."
@@ -144,10 +146,12 @@ were sent. Use a new `messageId` for each message: one that repeats an earlier
 id in the task is left out of `history`.
 
 The server keeps the messages as long as the task: in memory, or in your own
-`task_store`. In memory it keeps the 1000 newest finished tasks with at most
-256 MiB of files in them; older tasks are removed first. Everyone who can read
-a task, for example with `ListTasks`, can read them. The first push of a task
-carries the user's message to the receiver.
+`task_store`. The default store evicts the oldest finished tasks until at
+most 1000 remain and their inline files total at most 256 MiB. It always
+keeps the newest finished task, even if that one task exceeds the limit.
+Files in artifacts, history and status messages all count. Anyone who can
+read a task, for example with `ListTasks`, can read its messages and files.
+The first push of a task carries the user's message to the receiver.
 
 ## Push notifications
 

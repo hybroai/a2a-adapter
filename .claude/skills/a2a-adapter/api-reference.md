@@ -173,7 +173,7 @@ claude = ClaudeCodeAdapter(working_dir="/path/to/project")  # claude_path, cli_a
                                                             # file_input, file_mime_types
 codex = CodexAdapter(working_dir="/path/to/project")        # codex_path, cli_args, bypass_approvals,
                                                             # skip_git_check (needed outside a git repo), env_vars,
-                                                            # file_input, file_mime_types
+                                                            # file_input, file_mime_types, file_output
 agy = AntigravityAdapter(working_dir="/path/to/project")    # agy_path, cli_args, skip_permissions, env_vars,
                                                             # file_input, file_mime_types
 pi = PiAdapter(working_dir="/path/to/project")              # pi_command, model, model_provider,
@@ -197,6 +197,14 @@ images in order before the joined text, on new and resumed turns. The adapter
 uses task-private files in the system temp directory (no commas), not client
 filenames. Don't pass `-i`, `--image` or remote options in this mode. The same
 count, dimension and raw byte limits apply as for Claude. No streaming.
+
+**Codex file output**: `a2a-adapter codex --file-output -- --sandbox workspace-write`
+or `CodexAdapter(working_dir=".", file_output=True, cli_args=["--sandbox", "workspace-write"])`.
+Off by default. Only for trusted clients: Codex can copy anything it can read.
+The prompt names a per-message outbox in the working directory. Files follow
+the reply as `raw` parts (`invoke()` returns a string with `.files`).
+At most 10 regular files, 10 MiB each and 16 MiB total; skipped entries are
+named in the reply. Requires local exec and write access.
 
 **Codex text files**: `CodexAdapter(working_dir=".", file_input=True)` or
 `a2a-adapter codex --file-input`. Types, storage and limits are those of
@@ -393,6 +401,7 @@ Agent-specific options:
 - **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
 - **`claude`:** `--file-input` (accept inline PDFs), `--file-mime-type` (restrict it to a type; today only `application/pdf`).
 - **`antigravity`, `codex`, `dsh`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
+- **`codex`:** `--file-output` (return files from a private folder; requires write access).
 - **`pi`:** `--session-id` (one fixed session for one conversation; default: a session per conversation), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
 - **`omp`:** `--model`, `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`), `--session-dir`; `A2A_OMP_COMMAND` selects an omp source command. Session, mode, approval and provider flags after `--` are rejected (give `--model` as `provider/id`), as are a leading omp subcommand such as `acp` and a second `--`.
 - **`dsh`:** `--model`, `--provider`, `--profile`, `--dsh-home`, `--reasoning-effort`, `--max-tokens`, `--startup-timeout`. For images use `--provider deepseek-official --model deepseek-flash --image-input` and optionally repeat `--image-mime-type`.
@@ -416,7 +425,7 @@ serve_agent(
     push_notifications: bool | None = None,  # Default off
     allow_private_push_urls: bool = False, # Allow localhost/private push receivers
     expose_error_details: bool = False,    # Send exception text to clients (local debugging)
-    task_store: TaskStore | None = None,   # Default: in memory, 1000 newest finished tasks
+    task_store: TaskStore | None = None,   # Default: in memory, up to 1000 finished tasks
     **kwargs,                              # Passed to uvicorn.Config
 )
 ```
@@ -427,7 +436,7 @@ serve_agent(
 app = to_a2a(
     adapter: BaseA2AAdapter,
     agent_card: AgentCard | None = None,
-    task_store: TaskStore | None = None,   # Default: in memory, 1000 newest finished tasks
+    task_store: TaskStore | None = None,   # Default: in memory, up to 1000 finished tasks
     auth_token: str | None = None,         # Bearer token for every route but the card
     push_notifications: bool | None = None,  # Default off; a given card decides
     allow_private_push_urls: bool = False, # Allow localhost/private push receivers
@@ -444,7 +453,7 @@ app = to_a2a(
 
 `streaming=False` does not disable auto-detection; override `supports_streaming()` to turn streaming off.
 
-The default task store keeps the 1000 newest finished tasks with at most 256 MiB of files in them, and `tasks/get` for an older one returns task not found. To keep everything, pass `task_store=InMemoryTaskStore()` or a database store, to `to_a2a` or `serve_agent`; the CLI has no such option.
+The default task store keeps up to 1000 finished tasks with up to 256 MiB of inline files. The newest finished task always stays. `tasks/get` for an evicted task returns task not found. To keep everything, pass `task_store=InMemoryTaskStore()` or a database store to `to_a2a` or `serve_agent`; the CLI has no such option.
 
 The app serves JSON-RPC at `/` (A2A 1.0 methods plus the v0.3 names for older clients; with an `A2A-Version: 1.x` header a v0.3 name is unknown, `-32601`; a 1.0 request without an `id` runs but gets HTTP 204 and no body), REST routes, and the AgentCard at `/.well-known/agent-card.json` (also the legacy `/.well-known/agent.json`). On the generated AgentCard, `streaming` is auto-detected and `push_notifications` is off unless you pass `push_notifications=True`. With push off, a message that carries a push config is refused (JSON-RPC `-32003`, HTTP 400 on REST). With push on, URLs on localhost and private or non-public addresses are rejected unless `allow_private_push_urls=True` (JSON-RPC `-32602`, HTTP 400 on REST).
 

@@ -468,8 +468,9 @@ class AdapterAgentExecutor(AgentExecutor):
         files: tuple[Part, ...] = ()
         if isinstance(result, AgentMessages):
             files = result.files
-            blank = "" if files else str(result)
-            *progress, result = [m for m in result.messages if m.strip()] or [blank]
+            *progress, result = [m for m in result.messages if m.strip()] or [
+                "" if files else str(result)
+            ]
             for message in progress:
                 await self._send_progress(updater, message)
                 if self._drop_late_result(context, run):
@@ -477,8 +478,8 @@ class AdapterAgentExecutor(AgentExecutor):
 
         # Type detection: str (backward compatible) or list[Part] (multimodal)
         if isinstance(result, str):
-            parts = [*self._to_parts(result), *files]
-            response_text = self._extract_text_from_parts(parts) if files else result
+            parts = [Part(text=result), *files]
+            response_text = result or ("[Non-text response]" if files else "")
         elif isinstance(result, list):
             parts = result
             response_text = self._extract_text_from_parts(parts)

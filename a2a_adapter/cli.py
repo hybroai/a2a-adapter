@@ -334,6 +334,11 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_server_options(codex_parser)
     _add_image_options(codex_parser)
     _add_file_options(codex_parser, "inline text files next to a text prompt", FILE_SUFFIXES)
+    codex_parser.add_argument(
+        "--file-output",
+        action="store_true",
+        help="Return files Codex puts in an outbox; requires write access and trusted clients",
+    )
 
     claude_parser = subparsers.add_parser("claude", help="Serve Claude over A2A", add_help=False)
     _add_server_options(claude_parser)
@@ -558,6 +563,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             adapter = CodexAdapter(
                 working_dir=working_dir,
                 codex_path=args.executable or "codex",
+                file_output=args.file_output,
                 cli_args=agent_args,
                 timeout=args.timeout,
                 name=name,

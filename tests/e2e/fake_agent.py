@@ -18,6 +18,8 @@ The prompt picks the behaviour: ``mode:<name> tag:<tag> <text>``.
   linger  print "started", close stdout, keep running (stderr stays open)
   drip    print "tick N" every 0.2 s forever (never quiet long enough for a per-line timeout)
   crash   write a secret marker to stderr and exit 3
+  file    Codex only: leave report.csv and a link to a file outside in the
+          folder that the prompt names for the user's files, then answer
   refuse  report a refused file, answer without it and succeed. As with claude
           2.1.358, the file leaves the session only when that turn ends: if the
           run is killed before, the next one reports it again
@@ -36,6 +38,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -45,6 +48,7 @@ from pathlib import Path
 
 STATE = Path(os.environ["FAKE_AGENT_STATE"])
 SECRET_STDERR = "FAKE-AGENT-SECRET-STDERR"
+FILE_FOR_USER = b"a,b\r\nFAKE-AGENT-FILE-CONTENT,\xff\x00\n"
 
 
 def parse_prompt(prompt: str) -> tuple[str, str, str]:
@@ -292,7 +296,7 @@ def main() -> int:
     elif mode == "reply":
         auth_env = "present" if "A2A_AUTH_TOKEN" in os.environ else "absent"
         # Do not echo the image fixture even if a regression sends JSON as plain text.
-        echo = "received" if log else text
+        echo = "received" if log else text.partition(" If the user should get a file")[0]
         dialect.say(f"echo={echo} session={session} turn={turn} auth_env={auth_env}")
     elif mode == "slow":
         for i in range(1, 6):
@@ -303,6 +307,15 @@ def main() -> int:
         dialect.say("working")
         time.sleep(3.5)  # longer than the server keeps an idle stream after SIGTERM
         dialect.say("finished")
+    elif mode == "file":
+        folder = Path(re.search(r"\.a2a-out-[^/`]+/files", prompt).group())
+        modes = [stat.S_IMODE(p.lstat().st_mode) for p in (folder.parent, folder)]
+        if modes != [0o700] * 2 or (folder.parent / ".gitignore").read_text() != "*\n":
+            raise ValueError("Expected a private, git-ignored folder")
+        (folder / "report.csv").write_bytes(FILE_FOR_USER)
+        (folder / "link.txt").symlink_to(turn_file)
+        dialect.say("looking")
+        dialect.say("here it is")
     elif mode == "drip":
         for i in range(1, 100_000):
             dialect.say(f"tick {i}")
