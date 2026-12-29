@@ -36,6 +36,7 @@ a2a-adapter pi --image-input -- --no-extensions
 a2a-adapter omp --image-input -- --no-extensions
 a2a-adapter dsh --provider deepseek-official --model deepseek-flash --image-input
 a2a-adapter dsh --file-input --file-mime-type text/x-log      # inline text files, text required
+a2a-adapter dsh --file-output                                 # files in replies, trusted clients only
 a2a-adapter codex --port 9011
 a2a-adapter antigravity --port 9014
 a2a-adapter antigravity --file-input --file-mime-type text/csv  # inline text files, text required
@@ -80,6 +81,7 @@ serve_agent(adapter, host="127.0.0.1", port=9000) # Start A2A server
 | omp (oh-my-pi) coding agent | `OmpAdapter(working_dir=...)` |
 | DeepSeek Harness (dsh) | `DeepSeekHarnessAdapter(working_dir=...)` |
 | DeepSeek Harness with inline text files | `DeepSeekHarnessAdapter(working_dir=..., file_input=True)`, trusted clients and a nonblank text prompt |
+| DeepSeek Harness returning files | `DeepSeekHarnessAdapter(working_dir=..., file_output=True)` with workspace write access and trusted clients |
 | DeepSeek Harness with inline images | `DeepSeekHarnessAdapter(working_dir=..., provider="deepseek-official", model="deepseek-flash", image_input=True)` with a stock SDK profile and attachment store |
 | DeepSeek Harness, one stateless task per request | `DeepSeekHarnessHeadlessAdapter(working_dir=...)` |
 | OpenClaw agent | `OpenClawAdapter(...)` |

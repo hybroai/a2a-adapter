@@ -25,7 +25,10 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from a2a.types import Part
+
 from .._file_input import FILE_SUFFIXES, prompt_with_files, staged_files
+from .._file_output import OUTPUT_TYPES, outbox
 from .._image_input import (
     NO_ATTACHMENTS,
     ImageInputPolicy,
@@ -105,11 +108,15 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
     for the turn and the prompt lists their paths. Only enable it for clients
     you trust: a file can hold instructions the agent follows.
 
-    An incomplete turn with images or files always fails.
+    ``file_output`` returns files the agent writes to a private outbox for
+    this turn. Only enable for trusted clients: the agent can copy any file
+    it can read. Its profile must allow writing to ``working_dir``.
 
-    A text turn that ends without ``completed`` (for example ``max-tokens``) but
-    produced text returns that text, with a warning in the log; one that
-    produced no text raises.
+    An incomplete turn with images, files or file output enabled always fails.
+
+    With file output off, a text-only turn that ends without ``completed``
+    (for example ``max-tokens``) returns any text it produced with a warning
+    in the log; one that produced no text raises.
 
     The SDK has no interrupt call, so cancelling the running task closes the
     runtime; the next turn launches a new one and resumes its session. The SDK
@@ -157,10 +164,16 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         image_mime_types: Sequence[str] | None = None,
         file_input: bool = False,
         file_mime_types: Sequence[str] | None = None,
+        file_output: bool = False,
     ) -> None:
         if isinstance(patches, str):
             raise TypeError("patches must be a sequence of paths, not a string")
 
+        if not isinstance(file_output, bool):
+            raise ValueError("file_output must be a boolean.")
+        if file_output and not working_dir:
+            raise ValueError("file_output requires a working_dir.")
+        self.file_output = file_output
         self.working_dir = os.path.abspath(working_dir)
         self.dsh_home = self._resolve_dsh_home(dsh_home, self.working_dir)
         self.provider = provider
@@ -178,7 +191,7 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         self._image_policy = ImageInputPolicy(image_input, image_mime_types)
         self._file_types = allowed_types("file", file_input, file_mime_types, FILE_SUFFIXES)
         # The SDK's errors can quote a prompt or the runtime's stderr, also in a later turn.
-        self._private_errors = image_input or file_input
+        self._private_errors = image_input or file_input or file_output
         # SDK initialize fixes the route for new AND resumed sessions. rc2
         # exposes no capability query and treats unlisted models as text-only.
         if image_input and (
@@ -253,18 +266,30 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         context = kwargs.get("context")
         task_id = context.task_id if context else uuid.uuid4().hex
         session_id = self._session_key(context_id)
-        if has_attachments(context):
+        attached = has_attachments(context)
+        if attached or self.file_output:
             deadline = asyncio.get_running_loop().time() + self.timeout
             turn = asyncio.create_task(
-                self._attachment_turn(context, session_id, bool(context_id), deadline)
+                self._attachment_turn(
+                    task_id,
+                    session_id,
+                    user_input,
+                    bool(context_id),
+                    context if attached else None,
+                    deadline,
+                )
             )
             turn.add_done_callback(_consume_result)
             try:
-                result = await asyncio.shield(turn)
+                text, files, note = await asyncio.shield(turn)
             except asyncio.CancelledError:
                 await _cancel_and_wait(turn)
                 raise
-            return result.final_response
+            if not self.file_output:
+                return text
+            if not text and not note:
+                return AgentMessages(files=files)
+            return AgentMessages(text + note, files=files)
         result = await self._turn(task_id, session_id, user_input, bool(context_id))
         return self._check_result(result, session_id)
 
@@ -272,8 +297,8 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
 
     async def stream(
         self, user_input: str, context_id: str | None = None, **kwargs: Any
-    ) -> AsyncIterator[str]:
-        """Yield the text of each assistant message as the runtime finishes it.
+    ) -> AsyncIterator[str | Part]:
+        """Yield each finished assistant message, then files after successful cleanup.
 
         The runtime reports whole messages, not tokens, so a turn that calls
         tools streams one chunk per model step, joined by blank lines;
@@ -288,20 +313,29 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
         def on_event(event: dict) -> None:
             # Runs on the worker thread.
             text = _message_text(event)
-            if text:
+            if text and (not self.file_output or text.strip()):
                 # An abandoned turn may still report after the loop closed.
                 with contextlib.suppress(RuntimeError):
                     loop.call_soon_threadsafe(chunks.put_nowait, text)
 
-        deadline = loop.time() + self.timeout if has_attachments(context) else None
+        attached = has_attachments(context)
+        deadline = loop.time() + self.timeout if attached or self.file_output else None
         turn = asyncio.create_task(
-            self._attachment_turn(context, session_id, bool(context_id), deadline, on_event)
+            self._attachment_turn(
+                task_id,
+                session_id,
+                user_input,
+                bool(context_id),
+                context if attached else None,
+                deadline,
+                on_event,
+            )
             if deadline is not None
             else self._turn(task_id, session_id, user_input, bool(context_id), on_event=on_event)
         )
         # Read the outcome even when the consumer leaves before the turn ends.
         turn.add_done_callback(_consume_result)
-        streamed = False
+        last_text = ""
         getter: asyncio.Future[str] | None = None
         try:
             while not turn.done():
@@ -315,8 +349,8 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
                     continue
                 self._check_deadline(deadline)
                 text = getter.result()
-                yield AgentMessages("", text) if streamed else text
-                streamed = True
+                yield AgentMessages("", text) if last_text else text
+                last_text = text
             if _cancelled(turn):
                 raise turn.exception()
             self._check_deadline(deadline)
@@ -325,13 +359,25 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
                 self._raise_if_cancelled_late(task_id)
                 self._check_deadline(deadline)
                 text = chunks.get_nowait()
-                yield AgentMessages("", text) if streamed else text
-                streamed = True
+                yield AgentMessages("", text) if last_text else text
+                last_text = text
             self._check_deadline(deadline)
-            text = self._check_result(turn.result(), session_id)
-            if not streamed and text:
+            if deadline is None:
+                text = self._check_result(turn.result(), session_id)
+                files, note = (), ""
+            else:
+                text, files, note = turn.result()
+            if text and (not last_text or (self.file_output and text != last_text)):
                 self._raise_if_cancelled_late(task_id)
-                yield text
+                yield AgentMessages("", text) if last_text else text
+            if note:
+                self._check_deadline(deadline)
+                self._raise_if_cancelled_late(task_id)
+                yield note
+            for part in files:
+                self._check_deadline(deadline)
+                self._raise_if_cancelled_late(task_id)
+                yield part
             self._check_deadline(deadline)
             self._raise_if_cancelled_late(task_id)
         finally:
@@ -383,46 +429,71 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
 
     async def _attachment_turn(
         self,
-        context: Any,
+        task_id: str,
         session_id: str,
+        user_input: str,
         resumable: bool,
+        context: Any,
         deadline: float,
         on_event: Callable[[dict], None] | None = None,
-    ) -> Any:
-        task_id = context.task_id
+    ) -> tuple[str, list[Part], str]:
+        """Own input and output files under the same turn lock and deadline."""
         self._raise_if_cancelled(task_id)
         self._check_deadline(deadline)
-        if not (self._image_policy.enabled or self._file_types):
+        if context is not None and not (self._image_policy.enabled or self._file_types):
             raise UserFacingError(NO_ATTACHMENTS)
         owner = asyncio.current_task()
         assert owner is not None
         self._attachment_turns[task_id] = owner
         files: list[tuple[str, bytes]] = []
         try:
-            async with asyncio.timeout_at(deadline), self._turn_lock:
+            async with (
+                asyncio.timeout_at(deadline),
+                self._turn_lock,
+                contextlib.AsyncExitStack() as stack,
+            ):
                 self._check_deadline(deadline)
-                worker = asyncio.get_running_loop().run_in_executor(
-                    self._executor, self._read_message, context
-                )
-                blocks, files = await await_image_worker(worker)
-                self._check_deadline(deadline)
-                async with self._prompt_with_saved_files(blocks, files) as prompt:
-                    result = await self._run_turn_relaunching(
-                        task_id,
-                        session_id,
-                        prompt,
-                        resumable=resumable,
-                        on_event=on_event,
-                        deadline=deadline,
+                prompt: _Prompt = user_input
+                if context is not None:
+                    worker = asyncio.get_running_loop().run_in_executor(
+                        self._executor, self._read_message, context
                     )
+                    blocks, files = await await_image_worker(worker)
+                    self._check_deadline(deadline)
+                    prompt = await stack.enter_async_context(
+                        self._prompt_with_saved_files(blocks, files)
+                    )
+
+                box = None
+                if self.file_output:
+                    box = await stack.enter_async_context(outbox(self.working_dir))
+                    if isinstance(prompt, str):
+                        prompt += box.absolute_instruction
+                    else:
+                        prompt.append({"type": "text", "text": box.absolute_instruction.lstrip()})
+
                 self._check_deadline(deadline)
-                if (
-                    result.finish_reason != "completed"
-                    or _turn_error(result.events)
-                    or not (result.final_response or "").strip()
-                ):
+                result = await self._run_turn_relaunching(
+                    task_id,
+                    session_id,
+                    prompt,
+                    resumable=resumable,
+                    on_event=on_event,
+                    deadline=deadline,
+                )
+                self._check_deadline(deadline)
+                if result.finish_reason != "completed" or _turn_error(result.events):
                     raise UserFacingError("DeepSeek Harness did not complete the request.")
-                return result
+                text = result.final_response or ""
+                parts, note = await box.collect() if box is not None else ([], "")
+                if not text.strip():
+                    if not parts and not note:
+                        raise UserFacingError("DeepSeek Harness did not complete the request.")
+                    text = ""
+                elif note:
+                    note = "\n\n" + note
+            self._check_deadline(deadline)
+            return text, parts, note
         except asyncio.CancelledError:
             if task_id in self._cancelled_tasks:
                 raise CancelledByAdapterError("DeepSeek Harness turn cancelled") from None
@@ -435,6 +506,10 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
             raise
         except Exception:
             # SDK protocol errors can include raw content blocks and stderr.
+            if context is None:
+                raise UserFacingError(
+                    "DeepSeek Harness could not complete the file request."
+                ) from None
             raise UserFacingError(
                 "DeepSeek Harness could not process the attached files."
                 if files or not self._image_policy.enabled
@@ -508,6 +583,7 @@ class DeepSeekHarnessAdapter(BaseA2AAdapter):
             name=self._name or "DeepSeek Harness",
             description=self._description or "DeepSeek Harness coding agent",
             input_modes=["text", *self._image_policy.mime_types, *self._file_types],
+            output_modes=["text", *OUTPUT_TYPES] if self.file_output else ["text"],
             streaming=True,
             skills=self._skills,
             provider=self._agent_provider,

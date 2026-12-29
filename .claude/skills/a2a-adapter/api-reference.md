@@ -302,6 +302,7 @@ adapter = DeepSeekHarnessAdapter(
     image_mime_types=None,    # Optional subset when enabled
     file_input=False,         # Inline text files, saved in working_dir for the turn
     file_mime_types=None,     # Optional subset when enabled
+    file_output=False,        # Return files from a per-turn outbox; trusted clients only
     provider=None,            # SDK default: deepseek-official
     reasoning_effort=None,
     max_tokens=None,
@@ -322,6 +323,7 @@ serve_agent(adapter, host="127.0.0.1", port=9013)
 - Inline images use the shared static PNG/JPEG/WebP/GIF limits above. Send ordered text and raw parts or just images. The image deadline includes queueing and decoding. Incomplete image responses fail even after streamed text.
 - Turns run one at a time across all conversations. Cancel and timeout close the runtime (the SDK has no interrupt call); the next turn relaunches it and resumes the session.
 - Streams each assistant message as the runtime finishes it (the runtime reports whole messages, not tokens).
+- `a2a-adapter dsh --file-output` enables the same outbox and limits as Codex. The profile must permit writes. `stream()` sends files only after a completed turn; `invoke()` returns a string with `.files`. The timeout includes queueing and collection. Independent of file and image input; not available in headless mode.
 - The `sdk` profile confines shell commands and file writes to `working_dir` and temp directories; reads and network access (including loopback and private hosts) are not confined, and `DSH_PERMISSION_MODE`, `patches` or another profile can change this.
 
 **DeepSeekHarnessHeadlessAdapter** runs `dsh --profile headless` once per request with the task on stdin. It keeps no session state (`contextId` carries no history) and does not stream; prefer `DeepSeekHarnessAdapter`. Library only, no CLI subcommand. Options: `dsh_path` (default: the bundled runtime, else `dsh` on `PATH`), `cli_args`, `env_vars`, `dsh_home`, `timeout`.
@@ -407,7 +409,7 @@ Agent-specific options:
 - **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
 - **`claude`:** `--file-input` (accept inline PDFs), `--file-mime-type` (restrict it to a type; today only `application/pdf`).
 - **`antigravity`, `codex`, `dsh`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
-- **`claude`, `codex`:** `--file-output` (return files from a private folder; requires write access).
+- **`claude`, `codex`, `dsh`:** `--file-output` (return files from a private folder; requires write access).
 - **`pi`:** `--session-id` (one fixed session for one conversation; default: a session per conversation), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
 - **`omp`:** `--model`, `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`), `--session-dir`; `A2A_OMP_COMMAND` selects an omp source command. Session, mode, approval and provider flags after `--` are rejected (give `--model` as `provider/id`), as are a leading omp subcommand such as `acp` and a second `--`.
 - **`dsh`:** `--model`, `--provider`, `--profile`, `--dsh-home`, `--reasoning-effort`, `--max-tokens`, `--startup-timeout`. For images use `--provider deepseek-official --model deepseek-flash --image-input` and optionally repeat `--image-mime-type`.

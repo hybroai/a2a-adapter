@@ -32,6 +32,7 @@ from .cli_lifecycle import (
 from .contracts import expect_card, expect_failure, expect_refused, expect_reply, raw_part
 from .gateways import (
     scenario_dsh,
+    scenario_dsh_file_output,
     scenario_dsh_files,
     scenario_dsh_headless,
     scenario_openclaw,
@@ -823,6 +824,7 @@ SCENARIOS = {
     "openclaw": scenario_openclaw,
     "dsh": scenario_dsh,
     "dsh-files": scenario_dsh_files,
+    "dsh-file-output": scenario_dsh_file_output,
     "dsh-headless": scenario_dsh_headless,
     "n8n": scenario_n8n,
     "ollama": scenario_ollama,

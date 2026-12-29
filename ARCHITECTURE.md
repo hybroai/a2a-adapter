@@ -423,8 +423,9 @@ before opening a session, then builds one ordered list of text blocks and
 closes another turn's runtime. An active SDK cancellation interrupts the
 blocking subscription by closing the runtime. Cancelling the caller while
 the runtime is closing does not interrupt that cleanup. Only an idle exit detected
-before submission allows relaunch. A non-completed or empty image result
-fails even after streamed text. Never report raw SDK errors while images or files
+before submission allows relaunch. An incomplete image turn, or one without
+a reply (text or output files), fails even after streamed progress.
+Never report raw SDK errors while images or files
 are enabled: a later text failure can include earlier stderr.
 
 The [rc2 SDK server](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.1-rc.2/packages/sdk/server/src/server.ts)
@@ -455,6 +456,25 @@ turn was cancelled, timed out or failed without an answer from the runtime,
 remove the files, release the lock. `close()` cancels these turns and lets each
 one close the runtime itself, which keeps that order on shutdown. A runtime that
 exited while idle is relaunched before the prompt is sent, with the same files.
+
+### DeepSeek Harness SDK file output
+
+With `file_output=True`, `_attachment_turn` also owns text-only turns. It
+creates the [shared outbox](#codex-file-output) under the turn lock and
+appends its absolute path to the prompt, or as a final text block after
+any input attachments. A resumed session may have changed directories.
+The SDK only relaunches a dead runtime before submission, so an idle exit
+does not require a second folder or a second prompt.
+
+Only `finish_reason == "completed"` without a `turn/end` error allows
+collection. A reply needs text, files or a skipped-file notice. The same
+deadline covers queueing, input preparation, the SDK call and collection.
+On cancellation during the SDK call, the runtime closes before input and
+output directories are removed. On success, cleanup and lock release
+precede file delivery. `invoke()` returns the final text with `.files`;
+`stream()` sends progress as before, followed by any final text not already
+reported, the skipped-file notice and `raw` parts. It checks cancellation
+and the deadline between parts. The headless adapter is unchanged.
 
 ### Pi and omp RPC inline images
 

@@ -4,7 +4,9 @@ import base64
 import hashlib
 import json
 import os
+import re
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 from .errors import JsonRpcError
@@ -86,6 +88,23 @@ def _record_prompt(path, prompt, resumed, files):
             print(json.dumps(record), file=log)
 
 
+def _export(prompt, cwd):
+    text = prompt if isinstance(prompt, str) else prompt.pop()["text"]
+    folder = Path(re.search(r"`([^`]+\.a2a-out-[^`]+)`", text)[1])
+    if (
+        not folder.is_absolute()
+        or folder.parent.parent != Path(cwd).resolve()
+        or folder.name != "files"
+    ):
+        raise ValueError("Expected an absolute outbox in the working directory")
+    (folder / "report.csv").write_bytes(b"item,qty\nprivate-export,17\n")
+    if isinstance(prompt, list):
+        if len(_take_files(prompt)) != 1:
+            raise ValueError("Missing input file")
+        return "stream"
+    return text.splitlines()[0]
+
+
 class Session:
     def __init__(self, closed, session_id, *, resumed):
         self.closed = closed
@@ -95,6 +114,11 @@ class Session:
     def run(self, prompt, *, on_notification=None):
         if self.closed.is_set():
             raise RuntimeError("closed runtime")
+        if cwd := os.environ.get("FAKE_DSH_OUTPUT_CWD"):
+            prompt = _export(prompt, cwd)
+            if prompt == "file-only":
+                _history[self.id] = prompt
+                return SimpleNamespace(final_response="", finish_reason="completed", events=[])
         if path := os.environ.get("FAKE_DSH_INPUT_LOG"):
             files = _take_files(prompt)
             _record_prompt(path, prompt, self.resumed, files)

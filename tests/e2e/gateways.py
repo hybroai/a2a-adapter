@@ -29,6 +29,7 @@ from .harness import (
     cli_args,
     client_for,
     expect,
+    final_status,
     send,
     status_text,
     stream,
@@ -233,6 +234,56 @@ async def scenario_dsh_files(ws: Workspace) -> None:
         expect(bool(output), "no server output captured")
         for private in (marker, csv["raw"], ".a2a-files-", "private-dsh-error"):
             expect(private not in output, "sensitive data in server output")
+
+
+async def scenario_dsh_file_output(ws: Workspace) -> None:
+    args = cli_args("dsh", ws, "--file-output", "--file-input", debug=True)
+    server = Server(ws, args, {**dsh_env(), "FAKE_DSH_OUTPUT_CWD": str(ws.cwd)})
+    data = b"item,qty\nprivate-export,17\n"
+    exported = {**raw_part(data, "text/csv"), "filename": "report.csv"}
+
+    def files(task):
+        return [p for a in task.get("artifacts", []) for p in a["parts"] if "raw" in p]
+
+    async with server, client_for(server) as client:
+        async with check("dsh: a file without text survives GetTask"):
+            card = await expect_card(client, streaming=True)
+            expect("text/csv" in card["defaultOutputModes"], "missing file output mode")
+            task = await send(client, "file-only")
+            stored = await call(client, "GetTask", {"id": task["id"]})
+            for result in (task, stored):
+                expect(result["status"]["state"] == "TASK_STATE_COMPLETED", "export failed")
+                expect(files(result) == [exported], "wrong file-only output")
+
+        async with check("dsh: stream a file alongside the final reply on a resumed session"):
+            events = []
+            parts = [{"text": "convert"}, raw_part(b"source", "text/plain")]
+            await stream(client, parts, events, context_id=task["contextId"])
+            status = final_status(events)
+            expect(status["state"] == "TASK_STATE_COMPLETED", "stream failed")
+            expect(status_text(status) == "ready", "wrong final message")
+            updates = [e["artifactUpdate"] for _, e in events if "artifactUpdate" in e]
+            sent = [p for u in updates for p in u["artifact"]["parts"] if "raw" in p]
+            expect(sent == [exported], "wrong streamed file")
+            task_id = next(e["task"]["id"] for _, e in events if "task" in e)
+            stored = await call(client, "GetTask", {"id": task_id})
+            expect(files(stored) == [exported], "wrong stored file")
+            expect(stored["history"][-1]["parts"][0]["text"] == "checking", "lost progress")
+            expect(not list(ws.cwd.glob(".a2a-files-*")), "input directory left behind")
+
+        async with check("dsh: filtered, failed and canceled turns send no files"):
+            filtered = await send(client, "stream", accepted_output_modes=["application/pdf"])
+            expect(status_text(filtered["status"]) == "ready" and not files(filtered), "filter")
+            failed = await send(client, "fail")
+            expect(failed["status"]["state"] == "TASK_STATE_FAILED", "success after failure")
+            expect(not files(failed), "failed turn returned a file")
+            await cancel_mid_stream(ws, client, "hang")
+            expect(not list(ws.cwd.glob(".a2a-out-*")), "outbox left behind")
+
+    async with check("dsh: output files and private paths stay out of the debug log"):
+        log = server.log_path.read_text(errors="replace")
+        for private in (".a2a-out-", "private-export", exported["raw"]):
+            expect(bool(log) and private not in log, "private output in debug log")
 
 
 async def scenario_dsh_headless(ws: Workspace) -> None:
