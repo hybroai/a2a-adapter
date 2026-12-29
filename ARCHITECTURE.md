@@ -283,8 +283,11 @@ follows the text on stdin, or is the last text block of an attachment frame.
 Only an explicit missing session before any work permits a retry. It clears
 the outbox and keeps the same prompt and deadline.
 
-Text is delivered while Claude runs. Only a successful `result` and zero
-exit permit collection, never a refused input or a truncated stream.
+Text is delivered while Claude runs. Blank assistant messages do not create
+message boundaries. Missing executable errors keep their startup diagnostic;
+CLI failures after startup omit details that could quote stdin. Only a
+successful `result` and zero exit permit collection, never a refused input
+or a truncated stream.
 A stream may end without text in this mode: the adapter checks for files
 or a skipped-file notice before declaring an empty reply. The owner finishes
 cleanup and releases the lock before `stream()` yields the notice and `raw`

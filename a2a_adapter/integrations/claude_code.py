@@ -327,9 +327,9 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 async with aclosing(inner):
                     async for chunk in inner:
                         # Claude goes on without a refused file: do not send that answer.
-                        if not run.file_refused and (not box or chunk.strip()):
+                        if not run.file_refused:
                             yield chunk
-            except (CancelledByAdapterError, UserFacingError):
+            except (CancelledByAdapterError, UserFacingError, FileNotFoundError):
                 raise
             except Exception:
                 if not run.file_refused:
@@ -463,10 +463,11 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 # earlier, it keeps the file in the session and the next file fails too.
                 run.file_refused = True
                 return None
-            chunks = self._extract_text(obj)
-            if chunks:
-                return StreamEvent(text="".join(chunks), new_message=True)
-            return None
+            text = "".join(self._extract_text(obj))
+            # A blank first message must not give the first visible one a separator.
+            if self.file_output and not text.strip():
+                return None
+            return StreamEvent(text=text, new_message=True) if text else None
         if obj_type == "result":
             error = self._result_error(obj)
             if error is not None:

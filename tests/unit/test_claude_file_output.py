@@ -94,6 +94,23 @@ async def test_invoke_preserves_progress_and_files(agent, runs, tmp_path, attach
         assert payload.startswith("export\n\n") and "--input-format" not in argv
 
 
+async def test_blank_messages_do_not_add_separators_to_the_stream(agent, runs):
+    _, enqueue = runs
+    enqueue(assistant(" \n"), assistant("first"), assistant("\t"), assistant("last"), DONE)
+    chunks = [chunk async for chunk in agent.stream("go")]
+    assert "".join(chunks) == "first\n\nlast"
+
+
+@pytest.mark.parametrize("attached", [False, True])
+async def test_missing_binary_keeps_startup_diagnostic(agent, runs, tmp_path, attached):
+    spawn, _ = runs
+    spawn.side_effect = FileNotFoundError("not found")
+    ctx = request(document()) if attached else None
+    with pytest.raises(FileNotFoundError, match="Claude Code binary not found"):
+        await agent.invoke("export", context=ctx)
+    assert not list(tmp_path.glob(".a2a-out-*"))
+
+
 async def test_stream_keeps_text_live_but_waits_for_exit_before_files(agent, runs, tmp_path):
     _, enqueue = runs
     proc = enqueue(assistant("first"), assistant("last"), DONE, files={"ok": b"ok"})
