@@ -444,7 +444,7 @@ app = to_a2a(
 
 `streaming=False` does not disable auto-detection; override `supports_streaming()` to turn streaming off.
 
-The default task store keeps the 1000 newest finished tasks, and `tasks/get` for an older one returns task not found. To keep everything, pass `task_store=InMemoryTaskStore()` or a database store, to `to_a2a` or `serve_agent`; the CLI has no such option.
+The default task store keeps the 1000 newest finished tasks with at most 256 MiB of files in them, and `tasks/get` for an older one returns task not found. To keep everything, pass `task_store=InMemoryTaskStore()` or a database store, to `to_a2a` or `serve_agent`; the CLI has no such option.
 
 The app serves JSON-RPC at `/` (A2A 1.0 methods plus the v0.3 names for older clients; with an `A2A-Version: 1.x` header a v0.3 name is unknown, `-32601`; a 1.0 request without an `id` runs but gets HTTP 204 and no body), REST routes, and the AgentCard at `/.well-known/agent-card.json` (also the legacy `/.well-known/agent.json`). On the generated AgentCard, `streaming` is auto-detected and `push_notifications` is off unless you pass `push_notifications=True`. With push off, a message that carries a push config is refused (JSON-RPC `-32003`, HTTP 400 on REST). With push on, URLs on localhost and private or non-public addresses are rejected unless `allow_private_push_urls=True` (JSON-RPC `-32602`, HTTP 400 on REST).
 

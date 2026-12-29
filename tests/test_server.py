@@ -8,6 +8,7 @@ from a2a.server.tasks import InMemoryTaskStore
 from a2a.types import (
     AgentCard,
     AgentCardSignature,
+    Part,
     Task,
     TaskPushNotificationConfig,
     TaskState,
@@ -1881,7 +1882,7 @@ class TestBoundedTaskStore:
         await store.save(self._task("c", self.COMPLETED), bob)
         assert await store.get("a", alice) is None
         assert await store.get("b", bob) is not None
-        assert all(owner.state == {} for owner in store._finished.values())
+        assert all(owner.state == {} for owner, _ in store._finished.values())
 
     async def test_eviction_removes_push_configs(self):
         push = _SafeInMemoryPushNotificationConfigStore(allow_private_urls=True)
@@ -1901,6 +1902,59 @@ class TestBoundedTaskStore:
             for name in ("a", "b", "c"):
                 await store.save(self._task(name, self.COMPLETED), context)
         assert not caplog.records
+
+    @staticmethod
+    def _file_task(task_id: str, size: int, *, where: str = "artifact") -> Task:
+        task = TestBoundedTaskStore._task(task_id, TestBoundedTaskStore.COMPLETED)
+        parts = [Part(text="x" * 100), Part(raw=b"f" * size, media_type="text/csv")]
+        if where == "artifact":
+            task.artifacts.add(artifact_id="r").parts.extend(parts)
+        elif where == "history":
+            task.history.add(message_id="m").parts.extend(parts)
+        else:
+            task.status.message.parts.extend(parts)
+        return task
+
+    @pytest.fixture
+    def _byte_cap(self, monkeypatch):
+        monkeypatch.setattr("a2a_adapter.server._MAX_FINISHED_TASKS", 100)
+        monkeypatch.setattr("a2a_adapter.server._MAX_FINISHED_FILE_BYTES", 10)
+
+    @staticmethod
+    async def _kept(store, context) -> str:
+        return "".join([n for n in "abcdef" if await store.get(n, context) is not None])
+
+    @pytest.mark.parametrize("where", ["artifact", "history", "status"])
+    async def test_file_bytes_evict_the_oldest_tasks(self, _byte_cap, where):
+        push = _SafeInMemoryPushNotificationConfigStore(allow_private_urls=True)
+        store, context = _BoundedInMemoryTaskStore(push), ServerCallContext()
+        await push.set_info("a", TaskPushNotificationConfig(url="http://127.0.0.1:9/h"), context)
+        await store.save(self._task("f", self.WORKING), context)
+        for name in ("a", "b"):
+            await store.save(self._file_task(name, 5, where=where), context)
+        assert await self._kept(store, context) == "abf"  # exactly at the limit
+        await store.save(self._file_task("c", 1, where=where), context)
+        assert await self._kept(store, context) == "bcf"
+        assert await push.get_info("a", context) == []
+        await store.save(self._file_task("d", 4, where=where), context)
+        assert await self._kept(store, context) == "bcdf"  # evicting "a" gave its bytes back
+
+    async def test_the_newest_task_is_kept_even_over_the_byte_limit(self, _byte_cap):
+        store, context = _BoundedInMemoryTaskStore(), ServerCallContext()
+        await store.save(self._file_task("a", 1), context)
+        await store.save(self._file_task("b", 11), context)
+        assert await self._kept(store, context) == "b"
+        await store.save(self._file_task("c", 1), context)
+        assert await self._kept(store, context) == "c"
+
+    async def test_delete_and_a_second_save_correct_the_byte_total(self, _byte_cap):
+        store, context = _BoundedInMemoryTaskStore(), ServerCallContext()
+        for _ in range(3):
+            await store.save(self._file_task("a", 5), context)
+        await store.save(self._file_task("b", 5), context)
+        await store.delete("b", context)
+        await store.save(self._file_task("c", 5), context)
+        assert await self._kept(store, context) == "ac"
 
     async def _send_three(self, app):
         ids = []

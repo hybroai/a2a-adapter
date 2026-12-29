@@ -144,8 +144,10 @@ were sent. Use a new `messageId` for each message: one that repeats an earlier
 id in the task is left out of `history`.
 
 The server keeps the messages as long as the task: in memory, or in your own
-`task_store`. Everyone who can read a task, for example with `ListTasks`, can
-read them. The first push of a task carries the user's message to the receiver.
+`task_store`. In memory it keeps the 1000 newest finished tasks with at most
+256 MiB of files in them; older tasks are removed first. Everyone who can read
+a task, for example with `ListTasks`, can read them. The first push of a task
+carries the user's message to the receiver.
 
 ## Push notifications
 
