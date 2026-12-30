@@ -43,7 +43,7 @@ image-only messages. Shared limits and failure cases are in
 ## PDF files
 
 File input is off by default. With `--file-input`, a message can carry PDFs,
-with or without text:
+with or without text, and [text files](#text-files):
 
 ```bash
 a2a-adapter claude --file-input
@@ -65,12 +65,12 @@ parts = [
 ```
 
 Use Claude Code 2.1.284 or later and a model that reads PDFs. This does not
-need the `images` extra. The Agent Card lists `application/pdf` while the
+need the `images` extra. The Agent Card lists the enabled types while the
 option is on. With `--image-input` as well, one message can hold text, images,
 and PDFs; Claude Code gets them in the order you send them.
 
 Send at most 10 files, 10 MiB per PDF and 16 MiB in total before base64.
-Images count towards both. URLs, other types, and empty, truncated, or
+Images and text files count towards both. URLs, other types, and empty, truncated, or
 mislabeled files fail the whole message before Claude Code runs. Claude does
 not see your filenames, so refer to files by their order ("the second PDF").
 
@@ -87,7 +87,7 @@ which is less than 16 MiB of files in base64.
 
 Before you turn this on:
 
-- A PDF can hold instructions the agent follows. Enable it only for clients
+- A file can hold instructions the agent follows. Enable it only for clients
   you trust.
 - The adapter does not write PDFs to disk, but Claude Code can keep them in its
   own session. Later messages can send them again, so a long conversation can
@@ -96,6 +96,46 @@ Before you turn this on:
   size limit at your proxy.
 - If you supply your own Agent Card, it is not checked against the enabled
   file types.
+
+## Text files
+
+`--file-input` also accepts text files next to a text prompt. To accept only
+some types, name each one:
+
+```bash
+a2a-adapter claude --file-input --file-mime-type text/x-patch --file-mime-type text/x-log
+a2a-adapter claude --file-input --file-mime-type application/pdf    # PDFs only
+```
+
+In Python, use `file_mime_types=["text/x-patch", "text/x-log"]`. The supported
+types are `text/plain`, `text/markdown`, `text/csv`, `application/json`,
+`text/x-log`, `text/x-diff`, and `text/x-patch`.
+
+Each file can have up to 3 MiB, and must be valid UTF-8 without NUL bytes. The
+message must include nonblank text. The limits on count and total size, and the
+rules for files that are refused, are those of PDFs.
+
+Unlike a PDF, a text file is saved to disk: Claude can then search a long log
+instead of taking all of it into the conversation. For each message the adapter
+saves the files in a new private directory, `.a2a-files-<random>`, in the
+working directory, adds their paths to the prompt, and removes the directory
+when the turn ends, including after an error, cancellation, or timeout. The
+working directory must be writable for the server. Git ignores the directory,
+and your own `.gitignore` is not changed.
+
+- Claude Code [reads files in the working directory](https://code.claude.com/docs/en/permissions)
+  without asking. Keep its `Read` tool if you limit the tools, and add no deny
+  rule that covers the directory.
+- Claude must run in the working directory: `--worktree` and `--remote` are
+  refused while text files are on. They still work with PDFs only.
+- The files exist only for that one message. Send a file again if a later
+  message needs it. Claude can keep what it read in its session.
+- If Claude cannot read a file, the adapter does not notice; the prompt asks
+  Claude to say so.
+- Another conversation or program working in the same directory can read the
+  files while the turn runs.
+- If the server is killed with `kill -9`, or the removal fails, a
+  `.a2a-files-*` directory can stay behind. Delete it when no server is running.
 
 ## File output
 

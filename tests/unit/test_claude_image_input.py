@@ -16,6 +16,7 @@ from PIL import Image
 from google.protobuf.struct_pb2 import Value
 
 from a2a_adapter import build_agent_card, load_adapter
+from a2a_adapter._file_input import FILE_SUFFIXES
 from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 from a2a_adapter.integrations.claude_code import ClaudeCodeAdapter
 
@@ -123,7 +124,7 @@ def test_file_config_and_loader(tmp_path):
     config = {"adapter": "claude-code", "working_dir": str(tmp_path)}
     for options, modes in [
         ({}, ["text"]),
-        ({"file_input": True}, ["text", "application/pdf"]),
+        ({"file_input": True}, ["text", "application/pdf", *FILE_SUFFIXES]),
         (
             {
                 "file_input": True,
@@ -139,7 +140,7 @@ def test_file_config_and_loader(tmp_path):
         {"file_input": "false"},
         {"file_mime_types": ["application/pdf"]},
         {"file_input": True, "file_mime_types": []},
-        {"file_input": True, "file_mime_types": ["text/plain"]},
+        {"file_input": True, "file_mime_types": ["image/png"]},
     ]:
         with pytest.raises(ValueError, match="file_"):
             load_adapter(config | options)
@@ -473,14 +474,14 @@ async def test_close_waits_for_decoder_without_spawning(attached, spawn, monkeyp
     loop = asyncio.get_running_loop()
     entered = asyncio.Event()
     release = threading.Event()
-    original = adapter._attachment_message
+    original = adapter._read_message
 
-    def decode(ctx, instruction):
+    def decode(ctx):
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(5)
-        return original(ctx, instruction)
+        return original(ctx)
 
-    monkeypatch.setattr(adapter, "_attachment_message", decode)
+    monkeypatch.setattr(adapter, "_read_message", decode)
     async with asyncio.timeout(5):
         task = asyncio.create_task(adapter.invoke("", context=request(part)))
         await entered.wait()

@@ -12,12 +12,13 @@ import logging
 import os
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
-from contextlib import aclosing, nullcontext
+from contextlib import AsyncExitStack, aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass
 
 from a2a.types import Part
 
+from .._file_input import FILE_SUFFIXES, prompt_with_files, staged_files
 from .._file_output import OUTPUT_TYPES, outbox
 from .._image_input import (
     NO_ATTACHMENTS,
@@ -56,6 +57,7 @@ class _StreamRun:
 
     started: bool = False
     has_attachments: bool = False
+    has_media: bool = False  # sent images or PDFs, which the API can refuse
     file_refused: bool = False
     resumed_session_id: str | None = None
     completed: bool = False
@@ -74,11 +76,12 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
     Args:
         image_input: Accept inline images on a vision-capable Claude Code route.
         image_mime_types: Optional subset of supported static image formats.
-        file_input: Accept inline PDFs. Needs Claude Code 2.1.284 or later.
-            Only enable it for clients you trust: a PDF can hold instructions
-            the agent follows.
-        file_mime_types: Optional subset of the supported file types; today
-            only ``application/pdf``.
+        file_input: Accept inline PDFs, and inline text files next to a text
+            prompt. PDFs need Claude Code 2.1.284 or later. Text files are saved
+            in a private folder in ``working_dir`` for the turn, and Claude gets
+            their paths. Only enable it for clients you trust: a file can hold
+            instructions the agent follows.
+        file_mime_types: Optional subset of the supported file types.
         file_output: Return files placed in a per-turn outbox. Claude must
             already have write permission. Enable only for trusted clients.
         skip_permissions: Enable ``--dangerously-skip-permissions`` flag.
@@ -126,7 +129,12 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         if "--" in (cli_args or []):
             raise ValueError("cli_args must not contain '--'")
         self._image_policy = ImageInputPolicy(image_input, image_mime_types)
-        self._file_types = allowed_types("file", file_input, file_mime_types, PDF_TYPES)
+        self._file_types = allowed_types(
+            "file", file_input, file_mime_types, PDF_TYPES | FILE_SUFFIXES
+        )
+        text_files = any(mime in FILE_SUFFIXES for mime in self._file_types)
+        if text_files and not working_dir:
+            raise ValueError("file_input requires a working_dir for text files.")
         if not isinstance(file_output, bool):
             raise ValueError("file_output must be a boolean.")
         if file_output and not working_dir:
@@ -138,11 +146,12 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 flag = arg.partition("=")[0]
                 if flag in ("--input-format", "--replay-user-messages"):
                     raise ValueError(f"{option} manages input format and forbids user replay")
-                if file_output and (
+                if (file_output or text_files) and (
                     flag in ("--worktree", "--remote", "--teleport") or arg.startswith("-w")
                 ):
                     raise ValueError(
-                        "file_output requires Claude Code to run locally in working_dir."
+                        f"{'file_output' if file_output else 'file_input for text files'} "
+                        "requires Claude Code to run locally in working_dir."
                     )
         if image_input or file_input:
             self._decode_lock = asyncio.Lock()
@@ -255,15 +264,18 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
             finally:
                 await inner.aclose()
 
-    def _attachment_message(self, context, instruction: str) -> str:
-        """Serialize the current message once, including on a stale-session retry."""
+    def _read_message(self, context) -> tuple[list[dict], list[tuple[str, bytes]]]:
+        """Return the message's text, image and PDF blocks, and its text files."""
         request = extract_image_input(context, self._image_policy, file_types=self._file_types)
         assert request is not None
-        content = []
+        content: list[dict] = []
+        files: list[tuple[str, bytes]] = []
         for part in request.parts:
             if isinstance(part, str):
                 if part:
                     content.append({"type": "text", "text": part})
+            elif part.media_type in FILE_SUFFIXES:
+                files.append((part.media_type, part.data))
             else:
                 content.append(
                     {
@@ -275,14 +287,40 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                         },
                     }
                 )
-        if instruction:
-            content.append({"type": "text", "text": instruction.lstrip()})
+        if files and not any(block.get("text", "").strip() for block in content):
+            raise UserFacingError("Claude Code requires a text prompt alongside text files.")
+        return content, files
+
+    @staticmethod
+    def _message_frame(content: list[dict]) -> str:
         message = {
             "type": "user",
             "session_id": "default",
             "message": {"role": "user", "content": content},
         }
         return json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+    async def _attachment_message(
+        self, run: _StreamRun, context, instruction: str, stack: AsyncExitStack
+    ) -> str:
+        """The frame for stdin, also for a stale-session retry. ``stack`` owns saved text files.
+
+        Apart from ``_file_turn``, so that the decoded parts are not kept while Claude runs.
+        """
+        async with self._decode_lock:
+            read = asyncio.to_thread(self._read_message, context)
+            content, files = await await_image_worker(asyncio.create_task(read))
+            run.has_media = any(block["type"] != "text" for block in content)
+            if files:
+                names = await stack.enter_async_context(staged_files(files, self.working_dir))
+                # Absolute, since a session can have moved to a worktree.
+                paths = [os.path.abspath(os.path.join(self.working_dir, name)) for name in names]
+                last = next(b for b in reversed(content) if b["type"] == "text")
+                last["text"] = prompt_with_files(last["text"], paths)
+            if instruction:
+                content.append({"type": "text", "text": instruction.lstrip()})
+            encode = asyncio.to_thread(self._message_frame, content)
+            return await await_image_worker(asyncio.create_task(encode))
 
     async def _file_turn(
         self,
@@ -296,13 +334,13 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
     ) -> AsyncGenerator[str, None]:
         if run.has_attachments and not (self._image_policy.enabled or self._file_types):
             raise UserFacingError(NO_ATTACHMENTS)
-        output = outbox(self.working_dir) if self.file_output else nullcontext()
-        async with lock, output as box:
+        async with lock, AsyncExitStack() as stack:
+            box = None
+            if self.file_output:
+                box = await stack.enter_async_context(outbox(self.working_dir))
             instruction = box.instruction if box else ""
             if run.has_attachments:
-                async with self._decode_lock:
-                    encode = asyncio.to_thread(self._attachment_message, context, instruction)
-                    message = await await_image_worker(asyncio.create_task(encode))
+                message = await self._attachment_message(run, context, instruction, stack)
             else:
                 message = user_input + instruction
 
@@ -454,7 +492,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         if obj_type == "assistant":
             if (
                 run is not None
-                and run.has_attachments
+                and run.has_media
                 and obj.get("error") == "invalid_request"
                 and not obj.get("parent_tool_use_id")
             ):

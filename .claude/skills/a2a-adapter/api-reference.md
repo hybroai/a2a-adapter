@@ -204,7 +204,7 @@ count, dimension and raw byte limits apply as for Claude. No streaming.
 `ClaudeCodeAdapter(working_dir=".", file_output=True)`. Requires trusted
 clients and existing write access. Uses the same outbox and limits as Codex.
 `stream()` yields text first and `raw` parts only after success; `invoke()`
-returns a string with `.files`. Can be combined with PDF or image input.
+returns a string with `.files`. Can be combined with file or image input.
 
 **Codex file output**: `a2a-adapter codex --file-output -- --sandbox workspace-write`
 or `CodexAdapter(working_dir=".", file_output=True, cli_args=["--sandbox", "workspace-write"])`.
@@ -308,8 +308,13 @@ order. Limits: 10 files, 10 MiB per PDF, 16 MiB in total, images included. URLs,
 other types and truncated files fail the message before a turn. If Claude
 refuses an image or a PDF (for example one with a password), the task fails with
 "Claude Code could not process an attached file." and the conversation can go
-on. Enable it only for trusted clients, since a PDF can hold instructions the
+on. Enable it only for trusted clients, since a file can hold instructions the
 agent follows.
+
+**Claude Code text files**: the same option accepts text files next to a nonblank
+text prompt. Types, storage and limits are those of Antigravity above. Not with
+`--worktree` or `--remote`, unless `file_mime_types=["application/pdf"]` leaves
+only PDFs on.
 
 Pi runs one process and one session per A2A `contextId` (stored under `.../pi/<hash>/sessions`): a new context, or none, starts a new session, and a known one continues its session, also after a server restart. At most 8 turns run at once and more wait; at most 4 idle processes stay open, for up to 10 minutes. With `session_id` the server has that one session and serves one conversation: tasks from any other context fail (the client is told that the agent is already in use by another conversation). `enforce_single_context=False` lets every context share one session (`a2a-pi-agent`). After an upgrade from 0.4 or earlier, `session_id="a2a-pi-agent"` continues the old session.
 
@@ -430,7 +435,7 @@ Run it from the project directory the agent should work in. Options before `--` 
 
 Agent-specific options:
 - **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
-- **`claude`:** `--file-input` (accept inline PDFs), `--file-mime-type` (restrict it to a type; today only `application/pdf`).
+- **`claude`:** `--file-input` (accept inline PDFs and text files), `--file-mime-type` (restrict it to a type; repeatable).
 - **`antigravity`, `codex`, `dsh`, `omp`, `pi`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
 - **`antigravity`, `claude`, `codex`, `dsh`, `omp`, `pi`:** `--file-output` (return files from a private folder; requires write access).
 - **`pi`:** `--session-id` (one fixed session for one conversation; default: a session per conversation), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.

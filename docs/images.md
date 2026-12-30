@@ -79,7 +79,8 @@ before a task exists. See [server.md](server.md#attachments).
 
 Five adapters that take images also take other files, each with an option of its own:
 
-- Claude Code: PDFs, see [adapters/claude-code.md](adapters/claude-code.md#pdf-files)
+- Claude Code: [PDFs](adapters/claude-code.md#pdf-files) and
+  [text files](adapters/claude-code.md#text-files)
 - Codex: text files, see [adapters/codex.md](adapters/codex.md#text-files)
 - DeepSeek Harness: text files, see
   [adapters/deepseek-harness.md](adapters/deepseek-harness.md#text-files)

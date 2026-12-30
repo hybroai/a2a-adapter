@@ -339,7 +339,11 @@ def _build_parser() -> argparse.ArgumentParser:
     claude_parser = subparsers.add_parser("claude", help="Serve Claude over A2A", add_help=False)
     _add_server_options(claude_parser)
     _add_image_options(claude_parser)
-    _add_file_options(claude_parser, "inline PDFs", PDF_TYPES)
+    _add_file_options(
+        claude_parser,
+        "inline PDFs, and inline text files next to a text prompt",
+        PDF_TYPES | FILE_SUFFIXES,
+    )
 
     antigravity_parser = subparsers.add_parser(
         "antigravity", help="Serve the Antigravity CLI (agy) over A2A", add_help=False

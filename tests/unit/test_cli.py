@@ -319,7 +319,7 @@ def test_text_file_config_errors_before_serving(tmp_path, agent, flags, message,
 @pytest.mark.parametrize(
     ("flags", "modes"),
     [
-        (["--file-input"], ["text", "application/pdf"]),
+        (["--file-input"], ["text", "application/pdf", *FILE_SUFFIXES]),
         (
             [
                 "--file-input",
@@ -343,7 +343,8 @@ def test_claude_cli_file_modes(tmp_path, flags, modes):
     ("flags", "message"),
     [
         (["--file-mime-type=application/pdf"], "file_mime_types requires file_input=True."),
-        (["--file-input", "--file-mime-type=text/csv"], "only supported file types."),
+        (["--file-input", "--file-mime-type=image/png"], "only supported file types."),
+        (["--file-input", "--", "--worktree"], "locally in working_dir"),
         (["--file-input", "--", "--input-format", "text"], "file_input manages input format"),
     ],
 )
@@ -368,7 +369,7 @@ def test_claude_cli_file_output(tmp_path, capsys, monkeypatch):
         main(["claude", "--cwd", str(tmp_path), "--file-output", "--file-input"])
         agent = serve.call_args.args[0]
         assert agent.get_metadata().output_modes == ["text", *OUTPUT_TYPES]
-        assert agent.get_metadata().input_modes == ["text", "application/pdf"]
+        assert agent.get_metadata().input_modes == ["text", "application/pdf", *FILE_SUFFIXES]
         assert not agent.skip_permissions
         with pytest.raises(SystemExit, match="2"):
             main(["claude", "--cwd", str(tmp_path), "--file-output", "--", "--worktree"])

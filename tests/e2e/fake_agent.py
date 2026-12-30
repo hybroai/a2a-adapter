@@ -144,11 +144,13 @@ def _claude_prompt(argv: list[str], prompt: str, resume: str | None, log: Path) 
             or message.get("role") != "user"
         ):
             raise ValueError("Invalid Claude user envelope")
-        blocks, texts = [], []
+        blocks, texts, files = [], [], []
         for block in message["content"]:
             if block["type"] == "text":
-                texts.append(block["text"])
-                blocks.append(["text", hashlib.sha256(block["text"].encode()).hexdigest()])
+                text, listed = _attached_files(block["text"], absolute=True)
+                files.extend(listed)
+                texts.append(text)
+                blocks.append(["text", hashlib.sha256(text.encode()).hexdigest()])
             elif block["type"] in ("image", "document"):
                 kind, source = block["type"], block["source"]
                 if source["type"] != "base64" or any(source["data"] in arg for arg in argv):
@@ -159,7 +161,7 @@ def _claude_prompt(argv: list[str], prompt: str, resume: str | None, log: Path) 
                 blocks.append([kind, source["media_type"], hashlib.sha256(data).hexdigest()])
             else:
                 raise ValueError("Unexpected Claude block")
-        receipt = {"blocks": blocks}
+        receipt = {"blocks": blocks} | ({"files": files} if files else {})
         prompt = "\n".join(texts)
     with log.open("a") as out:
         out.write(json.dumps({"resume": resume, **receipt}) + "\n")
@@ -169,13 +171,13 @@ def _claude_prompt(argv: list[str], prompt: str, resume: str | None, log: Path) 
 _FILE_LIST = "\n\nThe user attached these files"
 
 
-def _codex_files(prompt: str) -> tuple[str, list[list[str]]]:
-    """The prompt without its file list, and each listed file, read from the working directory."""
+def _attached_files(prompt: str, *, absolute: bool) -> tuple[str, list[list[str]]]:
+    """The prompt without its file list, and each listed file."""
     text, found, listed = prompt.partition(_FILE_LIST)
     files = []
     for line in listed.splitlines()[1:] if found else []:
         path = Path(line.removeprefix("- "))
-        if path.is_absolute() or not path.parent.name.startswith(".a2a-files-"):
+        if path.is_absolute() != absolute or not path.parent.name.startswith(".a2a-files-"):
             raise ValueError("Expected files in a private directory of the working directory")
         modes = [stat.S_IMODE(p.lstat().st_mode) for p in (path.parent, path)]
         if modes != [0o700, 0o600] or (path.parent / ".gitignore").read_text() != "*\n":
@@ -224,7 +226,7 @@ def _codex_prompt(argv: list[str], prompt: str, resume: str | None, log: Path) -
         images.append(["image", mime, hashlib.sha256(data).hexdigest()])
         if "mode:crash" in prompt:
             print(path, base64.b64encode(data).decode("ascii"), file=sys.stderr)
-    prompt, files = _codex_files(prompt)
+    prompt, files = _attached_files(prompt, absolute=False)
     receipt = {
         "resume": resume,
         "stdin": hashlib.sha256(prompt.encode()).hexdigest(),
