@@ -569,7 +569,6 @@ def test_openclaw_cli_maps_owned_options_and_forwards_native_args(tmp_path):
         "agent",
         "--native-option",
         "value",
-        "--local",
         "--message-file",
         "-",
         "--json",
@@ -580,6 +579,15 @@ def test_openclaw_cli_maps_owned_options_and_forwards_native_args(tmp_path):
         "--agent",
         "main",
     ]
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_openclaw_cli_local_option(tmp_path, local):
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["openclaw", "--cwd", str(tmp_path), *(["--local"] if local else [])])
+
+    command = serve.call_args.args[0]._build_command("hello", "session")
+    assert ("--local" in command.args) is local
 
 
 @pytest.mark.parametrize(

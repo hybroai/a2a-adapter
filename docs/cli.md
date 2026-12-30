@@ -61,7 +61,7 @@ Run `a2a-adapter -help` for the supported agents, or
 
 | Server option | Default | Purpose |
 |---|---|---|
-| `--cwd` | current directory | Directory the agent works in |
+| `--cwd` | current directory | Directory the agent works in (OpenClaw works in [its own workspace](adapters/openclaw.md#gateway-or---local)) |
 | `--host` / `--port` | `127.0.0.1` / `9000` | Bind address; use `--host 0.0.0.0` with `--auth-token` to accept remote connections |
 | `--auth-token` | none, or `$A2A_AUTH_TOKEN` | Single shared bearer token required on every request except the Agent Card (not multi-user auth; see [server.md](server.md#bind-address-and-auth)); prefer the variable, since argv is visible in `ps` |
 | `--push-notifications` | off | Accept push-notification configs and POST task updates to them |
@@ -108,10 +108,11 @@ configure it the same way you would without the adapter, in two ways:
   - Antigravity CLI: `~/.gemini/antigravity-cli/settings.json`
   - Pi and omp: their settings and installed extensions
 
-  Claude Code, Codex, Antigravity, and OpenClaw start a fresh process for
-  each request, so changes apply to the next request. Pi and omp keep
-  processes open between messages, so restart the server after changing their
-  config.
+  Claude Code, Codex, and Antigravity start a fresh process for each
+  request, so changes apply to the next request. Pi and omp keep processes
+  open between messages, so restart the server after changing their config.
+  OpenClaw runs in its own Gateway; see
+  [adapters/openclaw.md](adapters/openclaw.md#gateway-or---local).
 - **Native CLI flags after `--`.** Use these for settings that should
   apply only to this server, such as a different model or sandbox mode.
 
