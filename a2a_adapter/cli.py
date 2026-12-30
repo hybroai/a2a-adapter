@@ -376,7 +376,14 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_server_options(dsh_parser)
     _add_image_options(dsh_parser)
     _add_file_options(dsh_parser, "inline text files next to a text prompt", FILE_SUFFIXES)
-    for target in (claude_parser, codex_parser, antigravity_parser, dsh_parser):
+    for target in (
+        claude_parser,
+        codex_parser,
+        antigravity_parser,
+        dsh_parser,
+        pi_parser,
+        omp_parser,
+    ):
         target.add_argument(
             "--file-output",
             action="store_true",
@@ -547,6 +554,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             adapter = PiAdapter(
                 working_dir=working_dir,
                 pi_command=pi_command,
+                file_output=args.file_output,
                 cli_args=agent_args,
                 session_id=args.session_id,
                 session_dir=args.session_dir,
@@ -615,6 +623,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             adapter = OmpAdapter(
                 working_dir=working_dir,
                 omp_command=omp_command,
+                file_output=args.file_output,
                 cli_args=agent_args,
                 session_dir=args.session_dir,
                 model=args.model,

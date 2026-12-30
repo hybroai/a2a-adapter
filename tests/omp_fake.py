@@ -39,7 +39,8 @@ string ``"$PROMPT"`` is replaced by the current prompt id), ``result``
 ``sleep``, ``wait`` (a command matching the given keys, received after the
 current prompt), ``until_abort`` (end the script once an abort arrives),
 ``until_file`` (wait until the named file exists in ``$OMP_FAKE_DIR``),
-``hang``, ``exit``, ``batch`` (the frames of the inner actions in one write),
+``export`` (files, by name, for the outbox the prompt names; ``null`` makes a
+folder), ``hang``, ``exit``, ``batch`` (the frames of the inner actions in one write),
 ``spawn_detached`` / ``spawn_inherit`` (a 60 s sleep in a session of its
 own, with its pid written to the named file; ``spawn_inherit`` keeps the
 fake's stdout and stderr), ``spawn_moved`` (a command in a session of its own
@@ -54,6 +55,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -267,6 +269,18 @@ class _Fake:
                 for inner in action["batch"]:
                     frames.extend(self._frames(inner, prompt_id))
                 self.emit(frames)
+            elif "export" in action:
+                message = self.received[start - 1]["message"]
+                path = Path(re.search(r"`([^`]*\.a2a-out-[^`]+)`", message)[1])
+                if path.resolve().parent.parent != Path.cwd() or path.name != "files":
+                    raise ValueError("Expected a per-turn outbox in the workspace")
+                for name, text in action["export"].items():
+                    if Path(name).name != name or name in ("", ".."):
+                        raise ValueError("Expected a single filename")
+                    if text is None:
+                        (path / name).mkdir()
+                    else:
+                        (path / name).write_bytes(text.encode())
             elif "sleep" in action:
                 time.sleep(action["sleep"])
             elif "wait" in action:
@@ -341,7 +355,8 @@ class _Fake:
         if kind == "prompt":
             prompts = self.scenario.get("prompts", {})
             message = command.get("message")
-            actions = prompts.get(message, prompts.get("*", _DEFAULT_PROMPT))
+            key = message.partition("\n\nIf the user should get a file from you,")[0]
+            actions = prompts.get(key, prompts.get("*", _DEFAULT_PROMPT))
             with self.cond:
                 self.prompt_id = request_id
                 self.prompt_index = len(self.received)

@@ -59,11 +59,13 @@ serve_agent(adapter, port=9015)
 - Work omp keeps running after its reply (background jobs, goals)
   belongs to the task until omp settles, within `--timeout`. If the last
   of those runs fails, so does the task.
-- A turn that ends with no text fails. A local slash command such as
+- A turn that ends with no text fails, unless it returns a
+  [file](#file-output). A local slash command such as
   `/compact` may print nothing.
 - When an omp turn fails, the client gets a generic error. At omp's cost
   cap, that message is the fixed "cost cap" text. omp's message, which
-  can hold provider URLs, goes to the server log.
+  can hold provider URLs, goes to the server log, but not with image input or
+  file output on.
   - omp goes on running. If the turn failed before omp had written any text
     or run a command, for example because its model could not be reached, the
     failed request is taken out of the conversation at once, so that omp does
@@ -125,6 +127,50 @@ a2a-adapter omp --image-input -- --no-extensions
 omp receives text joined by newlines first, then images, and accepts
 image-only messages. Shared limits and failure cases are in
 [../images.md](../images.md).
+
+## File output
+
+Use this only for **trusted clients**. A client can ask omp to copy
+anything it can read. omp must be allowed to write files: an
+`--approval-mode` that asks before a write denies it. The adapter doesn't
+grant permissions.
+
+```bash
+a2a-adapter omp --file-output
+```
+
+In Python, use `OmpAdapter(working_dir=".", file_output=True)`.
+File output is off by default and independent of `--image-input`. It does
+not require the images extra.
+
+Ask, for example, "Export this table as report.csv." The adapter tells
+omp to put files for you in a private, git-ignored folder for this
+message. It does not search the workspace or turn paths in the reply into
+attachments. If omp leaves the folder empty, only text comes back.
+
+- Text streams while omp works. The adapter waits until omp has settled,
+  background jobs included. Then files follow the last message as inline `raw`
+  parts in the same artifact. A file can also be the entire reply. In Python,
+  `stream()` yields strings followed by `Part` objects; read `.files` on the
+  string returned by `invoke()`.
+- Files are considered in filename order: up to 10 regular files, 10 MiB
+  each and 16 MiB total before base64. Links and subdirectories are skipped.
+  You keep the reply and the other files. A note names up to ten skipped
+  entries and explains why.
+- Names and contents are untrusted. Types are inferred from extensions,
+  with `application/octet-stream` for unknown types. The client's
+  [output modes](../server.md#output-modes) can filter files separately.
+- A turn that fails, times out or is canceled sends no files. Already
+  streamed text may remain. `--timeout` also covers waiting for the
+  conversation's earlier messages and for a free place.
+- A message that starts with `/` is sent unchanged, so it cannot return files.
+- omp's own error messages, which can quote the request, are left out of the
+  server log too.
+- omp receives an absolute path, which may remain in its session. Other
+  processes with the same permissions can access the folder while it exists.
+  The adapter removes it before sending files. After a hard kill or cleanup
+  failure, remove leftover `.a2a-out-*` folders when no server is running.
+  Anyone with access to the stored task can read the returned files.
 
 ## Sessions
 

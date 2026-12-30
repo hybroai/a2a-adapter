@@ -14,6 +14,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import suppress
 from typing import Any
 
+from .._file_output import OUTPUT_TYPES
 from .._image_input import (
     ImageInputPolicy,
     RpcTurnGate,
@@ -41,7 +42,7 @@ from ..base_adapter import (
     default_state_dir,
 )
 from ..exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
-from ._rpc_pool import RpcPoolAdapter, digest_name
+from ._rpc_pool import RpcFileTurn, RpcPoolAdapter, digest_name
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +146,7 @@ class PiRpcProcess:
         startup_timeout: float = 30,
         cancel_grace_timeout: float = 10,
         image_mode: bool = False,
+        file_output: bool = False,
         stdout_limit: int | None = None,
         max_input_bytes: int = _DEFAULT_IMAGE_INPUT_LIMIT,
     ) -> None:
@@ -166,7 +168,8 @@ class PiRpcProcess:
         self.timeout = timeout
         self.startup_timeout = startup_timeout
         self.cancel_grace_timeout = cancel_grace_timeout
-        self.image_mode = image_mode
+        self._private_errors = image_mode or file_output
+        self._file_output = file_output
         self.stdout_limit = stdout_limit or (
             _IMAGE_STDOUT_LIMIT if image_mode else 10 * 1024 * 1024
         )
@@ -187,6 +190,9 @@ class PiRpcProcess:
         self._close_task: asyncio.Task[None] | None = None
         self._turn_active = False
         self.run_started = False  # the last prompt is in the session: Pi began to work on it
+        # The last outbox turn's failed attempt, if Pi ended well after it but added no
+        # text: only a file can then be the answer.
+        self.retried_error: PiRpcError | None = None
         self._stderr_tail: deque[bytes] = deque(maxlen=64)
 
     @property
@@ -325,7 +331,7 @@ class PiRpcProcess:
             raise
 
         if not response.get("success", False):
-            if self.image_mode:
+            if self._private_errors:
                 raise PiCommandError("Pi rejected an RPC command")
             error = response.get("error") or "unknown Pi RPC error"
             raise PiCommandError(f"Pi rejected {command.get('type')!r}: {error}")
@@ -346,11 +352,15 @@ class PiRpcProcess:
         image_turn = bool(images)
         image_state = _ImageTurn(len(images), deadline) if image_turn else None
         loop = asyncio.get_running_loop()
+        # Only a turn with an outbox or images has a deadline; a slash command has neither.
+        has_outbox = self._file_output and deadline is not None
         self._turn_active = True
         self.run_started = False
+        self.retried_error = None
         self._image_turn = image_state
         accepted = False
         turn_error: PiRpcError | None = None
+        ended_well = False
         texts = _MessageTexts()
 
         try:
@@ -358,15 +368,15 @@ class PiRpcProcess:
                 command: dict[str, Any] = {"type": "prompt", "message": message}
                 if image_turn:
                     command["images"] = list(images)
+                response = await self.request(
+                    command,
+                    max_bytes=self.max_input_bytes if image_turn else None,
+                    before_write=can_send,
+                    deadline=deadline,
+                )
+                data = response.get("data")
+                disposition = data.get("disposition") if isinstance(data, dict) else None
                 if image_turn:
-                    response = await self.request(
-                        command,
-                        max_bytes=self.max_input_bytes,
-                        before_write=can_send,
-                        deadline=deadline,
-                    )
-                    data = response.get("data")
-                    disposition = data.get("disposition") if isinstance(data, dict) else None
                     if disposition != "started":
                         await self.close()
                         if disposition == "handled":
@@ -378,8 +388,9 @@ class PiRpcProcess:
                                 "Pi queued the image prompt instead of running it."
                             )
                         raise PiImageInputError("Pi did not confirm starting the image prompt.")
-                else:
-                    await self.request(command)
+                elif has_outbox and disposition in ("queued", "handled"):
+                    await self.close()
+                    raise PiCommandError("Pi did not start the file request.")
                 accepted = True
             except (_ProcessExitedError, OSError) as error:
                 if image_turn:
@@ -414,7 +425,7 @@ class PiRpcProcess:
                         turn_deadline, self._on_image_deadline, image_state
                     )
                 deadline = turn_deadline
-            else:
+            elif deadline is None:
                 deadline = None if self.timeout is None else loop.time() + self.timeout
             try:
                 while True:
@@ -448,9 +459,15 @@ class PiRpcProcess:
                         # Pi retries by itself: an error stands until it says more.
                         done = event.get("message")
                         if isinstance(done, dict) and done.get("role") == "assistant":
-                            turn_error = _message_error(done) or turn_error
+                            error = _message_error(done)
+                            ended_well = error is None
+                            turn_error = error or turn_error
                     elif event_type == "agent_settled":
-                        if turn_error:
+                        if has_outbox and event.get("aborted"):
+                            raise PiTurnAbortedError("Pi turn was aborted")
+                        if has_outbox and ended_well:
+                            self.retried_error = turn_error
+                        elif turn_error:
                             raise turn_error
                         return
             except TimeoutError:
@@ -546,7 +563,7 @@ class PiRpcProcess:
                 try:
                     value = json.loads(line.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                    detail = "" if self.image_mode else f": {error}"
+                    detail = "" if self._private_errors else f": {error}"
                     protocol_error = PiProtocolError(f"Pi emitted malformed JSONL{detail}")
                     self._signal_failure(protocol_error)
                     await self.close()
@@ -580,7 +597,7 @@ class PiRpcProcess:
                         )
                     continue
 
-                if self.image_mode:
+                if self._private_errors:
                     image_error = self._image_event_error(value)
                     if image_error is not None:
                         self._signal_failure(image_error)
@@ -591,7 +608,7 @@ class PiRpcProcess:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            detail = "" if self.image_mode else f": {error}"
+            detail = "" if self._private_errors else f": {error}"
             self._signal_failure(PiProtocolError(f"Pi stdout reader failed{detail}"))
 
     def _image_event_error(self, value: dict[str, Any]) -> PiImageInputError | None:
@@ -660,6 +677,8 @@ class PiRpcProcess:
             if isinstance(message, dict):
                 kept = {key: message.get(key) for key in ("role", "stopReason")}
                 return {"type": kind, "message": kept}
+        if kind == "agent_settled" and value.get("aborted"):
+            return {"type": kind, "aborted": True}
         return {"type": kind} if isinstance(kind, str) else {}
 
     async def _read_stderr(self) -> None:
@@ -670,7 +689,7 @@ class PiRpcProcess:
                 chunk = await process.stderr.read(8192)
                 if not chunk:
                     return
-                if not self.image_mode:
+                if not self._private_errors:
                     self._stderr_tail.append(chunk)
         except asyncio.CancelledError:
             raise
@@ -683,7 +702,7 @@ class PiRpcProcess:
         return_code = await process.wait()
         if not self._closing:
             message = f"Pi RPC process exited with code {return_code}"
-            if not self.image_mode:
+            if not self._private_errors:
                 stderr = (
                     b"".join(self._stderr_tail).decode("utf-8", errors="replace")[-2000:].strip()
                 )
@@ -823,6 +842,9 @@ class PiAdapter(RpcPoolAdapter):
     command: Pi would answer that request again. After a turn that failed while Pi went
     on running, the note says that the previous request failed.
 
+    ``file_output=True`` returns files placed in the turn's private outbox
+    after Pi settles. Enable only for trusted clients with workspace write access.
+
     ``session_id`` fixes one session, for one conversation: other contexts are
     refused. ``enforce_single_context=False`` lets all contexts share one session.
     """
@@ -850,6 +872,7 @@ class PiAdapter(RpcPoolAdapter):
         icon_url: str | None = None,
         image_input: bool = False,
         image_mime_types: Sequence[str] | None = None,
+        file_output: bool = False,
         _rpc_factory: Callable[[], PiRpcProcess] | None = None,
     ) -> None:
         if isinstance(pi_command, str):
@@ -858,7 +881,7 @@ class PiAdapter(RpcPoolAdapter):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
         if "--" in (cli_args or []):
             raise ValueError("cli_args must not contain '--'")
-        super().__init__()
+        super().__init__(working_dir, file_output)
         self._image_policy = ImageInputPolicy(image_input, image_mime_types)
         if image_input:
             _validate_pi_image_args(cli_args or ())
@@ -870,7 +893,6 @@ class PiAdapter(RpcPoolAdapter):
                 "and '.', and must start and end with an alphanumeric character"
             )
 
-        self.working_dir = working_dir
         self.pi_command = list(pi_command or ["pi"])
         self.cli_args = list(cli_args or [])
         self.session_id = session_id
@@ -900,6 +922,7 @@ class PiAdapter(RpcPoolAdapter):
             description=self._description or "Pi coding agent",
             streaming=True,
             input_modes=["text", *self._image_policy.mime_types],
+            output_modes=["text", *OUTPUT_TYPES] if self.file_output else ["text"],
             skills=self._skills,
             provider=self._provider,
             documentation_url=self._documentation_url,
@@ -930,6 +953,7 @@ class PiAdapter(RpcPoolAdapter):
             startup_timeout=self.startup_timeout,
             cancel_grace_timeout=self.cancel_grace_timeout,
             image_mode=self._image_policy.enabled,
+            file_output=self.file_output,
         )
 
 
@@ -954,13 +978,19 @@ class _PiConversation:
         self._pending_note = ""  # tells the next message of an unanswered request
 
     async def stream(
-        self, user_input: str, context_id: str | None, context: Any
+        self,
+        user_input: str,
+        context_id: str | None,
+        context: Any,
+        output: RpcFileTurn | None = None,
     ) -> AsyncIterator[str]:
-        task_id = context.task_id if context else (context_id or "_direct")
+        task_id = (
+            output.task_id if output else context.task_id if context else (context_id or "_direct")
+        )
 
         self._raise_if_cancelled(task_id)
-        async with self._turn_gate.enter(
-            task_id, context, self._adapter._image_policy, user_input, self._adapter.timeout
+        async with self._adapter._turn_input(
+            self._turn_gate, task_id, context, user_input, output
         ) as (user_input, image_blocks, deadline):
             self._raise_if_cancelled(task_id)
             self._bind_context(context_id)
@@ -1015,7 +1045,7 @@ class _PiConversation:
                     deadline=deadline,
                     can_send=can_send,
                 )
-                if image_blocks
+                if image_blocks or output is not None
                 else rpc.prompt(user_input)
             )
             try:
@@ -1023,6 +1053,10 @@ class _PiConversation:
                     async for chunk in inner:
                         produced = True
                         yield chunk
+                    if output is not None:
+                        produced = await output.collect()
+                        if rpc.retried_error is not None and not output.files:
+                            raise rpc.retried_error
                     finished = produced
                     if finished and noted:
                         self._pending_note = ""
@@ -1068,7 +1102,7 @@ class _PiConversation:
                 if ended:
                     # Kills what Pi left in its process group.
                     await self._close_rpc(rpc)
-            if not produced:
+            if not finished:
                 # A turn can settle with no text and no error event; an empty
                 # answer must not be reported as success.
                 raise PiRpcError("Pi returned no output")

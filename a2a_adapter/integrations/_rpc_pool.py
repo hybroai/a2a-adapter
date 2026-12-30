@@ -12,13 +12,17 @@ import hashlib
 import logging
 from abc import abstractmethod
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from itertools import islice
 from typing import Any
 from uuid import uuid4
 
-from ..base_adapter import BaseA2AAdapter
+from a2a.types import Part
+
+from .._file_output import Outbox, outbox
+from .._image_input import RpcTurnGate, starts_with_slash_command
+from ..base_adapter import AgentMessages, BaseA2AAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +34,25 @@ def digest_name(context_id: str | None) -> str:
     session after a restart without a stored list.
     """
     return "a2a-" + hashlib.sha256((context_id or uuid4().hex).encode()).hexdigest()[:32]
+
+
+class RpcFileTurn:
+    """One delivery, never shared with the next prompt on the same process."""
+
+    def __init__(self, task_id: str) -> None:
+        self.task_id = task_id
+        self.deadline: float
+        self.box: Outbox
+        self.has_text = False
+        self.files: list[Part] = []
+        self.note = ""
+
+    async def collect(self) -> bool:
+        """After settlement, decide whether this turn has an answer."""
+        self.files, self.note = await self.box.collect()
+        if self.has_text and self.note:
+            self.note = "\n\n" + self.note
+        return self.has_text or bool(self.files or self.note)
 
 
 class RpcPoolAdapter(BaseA2AAdapter):
@@ -46,8 +69,15 @@ class RpcPoolAdapter(BaseA2AAdapter):
     _MAX_IDLE = 4
     _IDLE_SECONDS: float = 600
 
-    def __init__(self) -> None:
+    def __init__(self, working_dir: str, file_output: bool) -> None:
         # Not super().__init__(): that sets up the one-process-per-message runtime.
+        if not isinstance(file_output, bool):
+            raise ValueError("file_output must be a boolean.")
+        if file_output and not working_dir:
+            raise ValueError("file_output requires a working_dir.")
+        self.working_dir = working_dir
+        self.file_output = file_output
+        self._owned_turns: dict[str, asyncio.Task[None]] = {}
         self._conversations: OrderedDict[str, Any] = OrderedDict()  # least recently used first
         self._tasks: dict[str, Any] = {}  # task id -> the conversation it runs or waits in
         self._cancelled_tasks: set[str] = set()
@@ -55,6 +85,11 @@ class RpcPoolAdapter(BaseA2AAdapter):
         self._idle: dict[Any, asyncio.TimerHandle] = {}  # oldest first
         self._closers: set[asyncio.Task[None]] = set()
         self._closed = False
+
+    @property
+    def _closing(self) -> bool:
+        """The owned producer must also stop on the pool's synchronous shutdown."""
+        return self._closed
 
     @abstractmethod
     def _conversation_name(self, context_id: str | None) -> str:
@@ -65,12 +100,28 @@ class RpcPoolAdapter(BaseA2AAdapter):
         """The object that runs the turns of session *name*."""
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
-        chunks = [chunk async for chunk in self.stream(user_input, context_id=context_id, **kwargs)]
-        return "".join(chunks)
+        pieces: list[str] = []
+        messages: list[str] = []
+        files: list[Part] = []
+        async for chunk in self.stream(user_input, context_id=context_id, **kwargs):
+            if isinstance(chunk, Part):
+                files.append(chunk)
+            elif self.file_output and isinstance(chunk, AgentMessages):
+                if pieces:
+                    messages.append("".join(pieces))
+                    pieces.clear()
+                pieces.append(chunk.messages[-1])
+            else:
+                pieces.append(chunk)
+        if not self.file_output:
+            return "".join(pieces)
+        if pieces:
+            messages.append("".join(pieces))
+        return AgentMessages(*messages, files=files)
 
     async def stream(
         self, user_input: str, context_id: str | None = None, **kwargs: Any
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[str | Part]:
         context = kwargs.get("context")
         conversation = self._enter(context_id)
         conversation.turns += 1
@@ -78,13 +129,62 @@ class RpcPoolAdapter(BaseA2AAdapter):
             self._tasks[context.task_id] = conversation
         self._forget_old_conversations()
         try:
-            async with aclosing(conversation.stream(user_input, context_id, context)) as chunks:
+            # Never change a slash command or consume a pending stopped-request note.
+            if not self.file_output or starts_with_slash_command(user_input):
+                async with aclosing(conversation.stream(user_input, context_id, context)) as chunks:
+                    async for chunk in chunks:
+                        yield chunk
+                return
+
+            output = RpcFileTurn(context.task_id if context is not None else uuid4().hex)
+
+            async def run(deadline: float) -> AsyncGenerator[str, None]:
+                output.deadline = deadline
+                inner = conversation.stream(user_input, context_id, context, output)
+                leading = ""  # blank text is no answer, but it can be the answer's indentation
+                async with aclosing(inner):
+                    async for chunk in inner:
+                        if not output.has_text:
+                            if not chunk.strip():
+                                leading += chunk
+                                continue
+                            output.has_text = True
+                            if not isinstance(chunk, AgentMessages):
+                                chunk = leading + chunk
+                        yield chunk
+
+            async with aclosing(self._owned_stream(output.task_id, run)) as chunks:
                 async for chunk in chunks:
                     yield chunk
+            # The conversation gate, pool place and outbox are all released now.
+            if output.note:
+                yield output.note
+            for part in output.files:
+                yield part
         finally:
             conversation.turns -= 1
             if context:
                 self._tasks.pop(context.task_id, None)
+
+    @asynccontextmanager
+    async def _turn_input(
+        self,
+        gate: RpcTurnGate,
+        task_id: str,
+        context: Any,
+        text: str,
+        output: RpcFileTurn | None,
+    ) -> AsyncIterator[tuple[str, tuple[dict[str, str], ...], float | None]]:
+        async with gate.enter(task_id, context, self._image_policy, text, self.timeout) as prepared:
+            if output is None:
+                yield prepared
+                return
+            # Image preparation replaces user_input with the original message text.
+            # Append the instruction only afterwards, and only once we have a place.
+            text, images, _ = prepared
+            async with outbox(self.working_dir) as box:
+                output.box = box
+                yield text + box.absolute_instruction, images, output.deadline
 
     def _enter(self, context_id: str | None) -> Any:
         """Find or make the conversation of a message; it is now the last one used."""
@@ -107,6 +207,10 @@ class RpcPoolAdapter(BaseA2AAdapter):
     async def cancel(self, context_id: str | None = None, **kwargs: Any) -> None:
         context = kwargs.get("context")
         if context is None:
+            return
+        owner = self._owned_turns.get(context.task_id)
+        if owner is not None:
+            await self._stop_turns([owner])
             return
         conversation = self._tasks.get(context.task_id)
         if conversation is None:
@@ -135,6 +239,8 @@ class RpcPoolAdapter(BaseA2AAdapter):
             *(conversation.close() for conversation in self._conversations.values()),
             return_exceptions=True,
         )
+        if self._owned_turns:
+            await self._stop_turns(list(self._owned_turns.values()))
         if self._closers:
             await asyncio.wait(self._closers)
         for result in results:

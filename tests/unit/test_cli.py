@@ -399,6 +399,16 @@ def test_other_agents_reject_file_flags(tmp_path, agent, flag, capsys):
     assert "unrecognized arguments" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("agent", ["pi", "omp"])
+def test_rpc_cli_file_output(tmp_path, agent):
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main([agent, "--cwd", str(tmp_path), "--file-output"])
+    adapter = serve.call_args.args[0]
+    assert adapter.get_metadata().output_modes == ["text", *OUTPUT_TYPES]
+    assert adapter.get_metadata().input_modes == ["text"]
+    assert adapter.cli_args == []
+
+
 def test_antigravity_cli_file_output(tmp_path, monkeypatch):
     monkeypatch.delenv("A2A_ANTIGRAVITY_SKIP_PERMISSIONS", raising=False)
     with patch("a2a_adapter.cli.serve_agent") as serve:

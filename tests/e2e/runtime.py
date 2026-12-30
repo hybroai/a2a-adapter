@@ -28,6 +28,7 @@ from .cli_lifecycle import (
     rpc_executable,
     scenario_antigravity,
     scenario_pi,
+    scenario_rpc_file_output,
 )
 from .contracts import expect_card, expect_failure, expect_refused, expect_reply, raw_part
 from .gateways import (
@@ -820,6 +821,7 @@ SCENARIOS = {
     "codex-file-output": scenario_codex_file_output,
     "omp": scenario_omp,
     "pi": scenario_pi,
+    "rpc-file-output": scenario_rpc_file_output,
     "antigravity": scenario_antigravity,
     "openclaw": scenario_openclaw,
     "dsh": scenario_dsh,
