@@ -255,7 +255,8 @@ A few paths accept more. They check each file themselves, and a wrong type or
 size fails the task:
 
 - Images: [images.md](images.md)
-- Claude Code PDFs: [adapters/claude-code.md](adapters/claude-code.md#pdf-files)
+- Claude Code PDFs and text files:
+  [adapters/claude-code.md](adapters/claude-code.md#pdf-files)
 - Codex text files: [adapters/codex.md](adapters/codex.md#text-files)
 - DeepSeek Harness text files:
   [adapters/deepseek-harness.md](adapters/deepseek-harness.md#text-files)

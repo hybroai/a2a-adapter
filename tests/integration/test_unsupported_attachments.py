@@ -171,17 +171,18 @@ async def test_enabled_text_files_tell_the_client_why(
     [
         ([TEXT, URL], "URL attachments are not supported. Send inline files instead."),
         ([TEXT, RAW], "Invalid, truncated, or incorrectly labeled PDF."),
-        ([TEXT, raw_part(b"a,b", "text/csv")], "Missing or unsupported file MIME type."),
+        ([TEXT, raw_part(b"PK", "application/zip")], "Missing or unsupported file MIME type."),
         (
             [raw_part(b"%PDF-1.7" + b" " * (10 * 1024 * 1024) + b"%%EOF", "application/pdf")],
             "Each PDF is limited to 10485760 bytes.",
         ),
-        # Nothing wrong with it: it gets as far as starting Claude Code.
+        # Nothing wrong with these: they get as far as starting Claude Code.
         ([raw_part(b"%PDF-1.7\n%%EOF", "application/pdf")], None),
+        ([TEXT, raw_part(b"a,b", "text/csv")], None),
     ],
-    ids=["url", "truncated", "type", "oversized", "valid"],
+    ids=["url", "truncated", "type", "oversized", "pdf", "text file"],
 )
-async def test_claude_with_only_pdfs_on(serve, monkeypatch, tmp_path, parts, error):
+async def test_claude_with_only_files_on(serve, monkeypatch, tmp_path, parts, error):
     spawns = []
 
     async def spawn(*argv, **kwargs):

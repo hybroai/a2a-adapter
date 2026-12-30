@@ -181,7 +181,7 @@ async def scenario_claude(ws: Workspace) -> None:
 
 
 async def scenario_claude_pdf(ws: Workspace) -> None:
-    """Claude Code with only PDFs on. Runs without the images extra."""
+    """Claude Code with file input on, sent PDFs. Runs without the images extra."""
     pdf, block = pdf_part()
     log = ws.fake_state / "claude-pdf.jsonl"
     log.touch()
@@ -200,7 +200,7 @@ async def scenario_claude_pdf(ws: Workspace) -> None:
         async with check("claude: PDFs reach the agent byte for byte, new and resumed"):
             card = await expect_card(client, streaming=True)
             modes = card["defaultInputModes"]
-            expect(modes == ["text", "application/pdf"], f"input modes: {modes}")
+            expect(modes[:2] == ["text", "application/pdf"] and len(modes) == 9, f"modes: {modes}")
             first = await send(client, [{"text": "read"}, pdf])
             expect(first["status"]["state"] == "TASK_STATE_COMPLETED", f"{first['status']}")
             expect(pdf["raw"] not in json.dumps(first), "the task holds the PDF")
@@ -248,6 +248,70 @@ async def scenario_claude_pdf(ws: Workspace) -> None:
         expect(bool(output), "no server output captured")
         for marker in (PDF_MARKER, pdf["raw"][16:48], SECRET_STDERR):
             expect(marker not in output, "sensitive data in server output")
+
+
+async def scenario_claude_files(ws: Workspace) -> None:
+    """Claude Code with file input on, sent text files. Runs without the images extra."""
+    marker = "private-file-text-6e90"
+    data = f"a,b\n{marker},1\n".encode()
+    csv, csv_file = raw_part(data, "text/csv"), [".csv", hashlib.sha256(data).hexdigest()]
+    pdf, pdf_block = pdf_part()
+    log = ws.fake_state / "claude-files.jsonl"
+    log.touch()
+
+    async def expect_input(resume: str | None, *blocks: list[str]) -> None:
+        received = [json.loads(line) for line in log.read_text().splitlines()]
+        log.write_text("")
+        wanted = {"resume": resume, "blocks": list(blocks), "files": [csv_file]}
+        expect(received == [wanted], f"input: {received}")
+        # CancelTask can publish its terminal status before the invocation has cleaned up.
+        async with asyncio.timeout(5):
+            while list(ws.cwd.glob(".a2a-files-*")):
+                await asyncio.sleep(0.02)
+
+    def text_block(text: str) -> list[str]:
+        return ["text", hashlib.sha256(text.encode()).hexdigest()]
+
+    args = cli_args("claude", ws, "--file-input", "--expose-error-details", debug=True)
+    server = Server(ws, args, {"FAKE_CLAUDE_INPUT_LOG": str(log)})
+    async with server, client_for(server) as client:
+        async with check("claude: text files reach the agent byte for byte and are removed"):
+            first = await send(client, [{"text": "read"}, csv])
+            expect(first["status"]["state"] == "TASK_STATE_COMPLETED", f"{first['status']}")
+            await expect_input(None, text_block("read"))
+            session, context = session_of(artifact_text(first)), first["contextId"]
+            events: list = []
+            await stream(client, [csv, pdf, {"text": "again"}], events, context_id=context)
+            expect("turn=2" in streamed_text(events), f"no resume: {streamed_text(events)!r}")
+            await expect_input(session, pdf_block, text_block("again"))
+
+        async with check("claude: a failed or canceled text file turn cleans up"):
+            failed = await send(client, [{"text": "mode:crash"}, csv])
+            expect(failed["status"]["state"] == "TASK_STATE_FAILED", "crash reported as success")
+            await expect_input(None, text_block("mode:crash"))
+            text = "mode:child tag:claude-files-cancel"
+            await cancel_mid_stream(ws, client, [{"text": text}, csv], tag="claude-files-cancel")
+            await expect_input(None, text_block(text))
+
+        async with check("claude: stopping the server kills the agent, then removes files"):
+            tag = "claude-files-shutdown"
+            sent = asyncio.create_task(send(client, [{"text": f"mode:child tag:{tag}"}, csv]))
+            try:
+                pids = await ws.pids(tag)
+                expect(bool(list(ws.cwd.glob(".a2a-files-*"))), "no files while the agent runs")
+                expect(await server.stop(), f"server did not stop on SIGINT in {STOP_TIMEOUT}s")
+                alive = await ws.wait_dead(pids)
+                expect(not alive, f"processes still alive after shutdown: {alive}")
+                expect(not list(ws.cwd.glob(".a2a-files-*")), "files left after the shutdown")
+            finally:
+                sent.cancel()
+                await asyncio.gather(sent, return_exceptions=True)
+
+    async with check("claude: the debug log holds no text file path or content"):
+        output = server.log_path.read_text(errors="replace")
+        expect(bool(output), "no server output captured")
+        for private in (marker, csv["raw"], ".a2a-files-", SECRET_STDERR):
+            expect(private not in output, "sensitive data in server output")
 
 
 async def scenario_claude_file_output(ws: Workspace) -> None:
@@ -816,6 +880,7 @@ def serve_input_required(port: int, name: str) -> None:
 SCENARIOS = {
     "claude": scenario_claude,
     "claude-pdf": scenario_claude_pdf,
+    "claude-files": scenario_claude_files,
     "claude-file-output": scenario_claude_file_output,
     "codex": scenario_codex,
     "codex-files": scenario_codex_files,
