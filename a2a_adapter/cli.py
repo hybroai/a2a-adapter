@@ -339,12 +339,6 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_server_options(claude_parser)
     _add_image_options(claude_parser)
     _add_file_options(claude_parser, "inline PDFs", PDF_TYPES)
-    for target in (claude_parser, codex_parser):
-        target.add_argument(
-            "--file-output",
-            action="store_true",
-            help="Return files from an outbox; requires write access and trusted clients",
-        )
 
     antigravity_parser = subparsers.add_parser(
         "antigravity", help="Serve the Antigravity CLI (agy) over A2A", add_help=False
@@ -382,6 +376,12 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_server_options(dsh_parser)
     _add_image_options(dsh_parser)
     _add_file_options(dsh_parser, "inline text files next to a text prompt", FILE_SUFFIXES)
+    for target in (claude_parser, codex_parser, dsh_parser):
+        target.add_argument(
+            "--file-output",
+            action="store_true",
+            help="Return files from an outbox; requires write access and trusted clients",
+        )
     dsh_parser.add_argument("--model", help="Model id (--image-input requires deepseek-flash)")
     dsh_parser.add_argument(
         "--provider", help="Model provider (--image-input requires deepseek-official)"
@@ -658,6 +658,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             adapter = DeepSeekHarnessAdapter(
                 working_dir=working_dir,
                 dsh_home=args.dsh_home,
+                file_output=args.file_output,
                 provider=args.provider,
                 model=args.model,
                 reasoning_effort=args.reasoning_effort,

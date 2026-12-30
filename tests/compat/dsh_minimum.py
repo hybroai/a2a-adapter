@@ -8,9 +8,11 @@ import asyncio
 import base64
 import json
 import os
+import re
 import threading
 from importlib.metadata import version
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -69,6 +71,12 @@ class _Runtime:
                 self.route = params["provider"], params["model"]
             elif method == "session/prompt":
                 self.prompts.append(params)
+                last = params["contentBlocks"][-1].get("text", "")
+                match = re.search(r"`([^`]+\.a2a-out-[^`]+)`", last)
+                if match:
+                    folder = Path(match[1])
+                    assert folder.is_absolute() and folder.parent.parent == self.cwd
+                    (folder / "report.txt").write_text("from runtime")
                 result = {"messageId": f"prompt-{len(self.prompts)}"}
             else:
                 assert method in {"session/resume", "shutdown"}
@@ -109,6 +117,28 @@ def _assert_image(block, part):
     assert block["type"] == "image"
     assert block["mimeType"] == part.media_type
     assert base64.b64decode(block["data"], validate=True) == part.raw
+
+
+async def test_rc2_output_prompt(tmp_path, runtime):
+    runtime.cwd = tmp_path
+    async with DeepSeekHarnessAdapter(
+        working_dir=str(tmp_path),
+        dsh_home=str(tmp_path / "home"),
+        dsh_bin=str(tmp_path / "dsh"),
+        provider="deepseek-official",
+        model="deepseek-flash",
+        file_output=True,
+        file_input=True,
+    ) as adapter:
+        async with asyncio.timeout(5):
+            result = await adapter.invoke("Export", "output")
+            assert result == "answer" and result.files[0].raw == b"from runtime"
+            msg = Message(parts=[Part(text="Copy"), Part(raw=b"file", media_type="text/plain")])
+            ctx = SimpleNamespace(task_id="copy", message=msg)
+            chunks = [c async for c in adapter.stream("", "output", context=ctx)]
+            assert chunks[:2] == ["step", "\n\nanswer"]
+            assert chunks[2].filename == "report.txt" and chunks[2].raw == b"from runtime"
+    assert not list(tmp_path.glob(".a2a-*"))
 
 
 async def test_rc2_session_prompts(tmp_path, runtime):

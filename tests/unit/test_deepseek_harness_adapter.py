@@ -27,6 +27,7 @@ import pytest
 from a2a.types import Message, Part
 
 from a2a_adapter._file_input import FILE_SUFFIXES, prompt_with_files
+from a2a_adapter._file_output import OUTPUT_TYPES
 from a2a_adapter.base_adapter import default_state_dir
 from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 from a2a_adapter.integrations.deepseek_harness import DeepSeekHarnessAdapter
@@ -539,6 +540,223 @@ async def files(tmp_path, workdir, sdk):
         str(workdir), dsh_home=str(tmp_path / "home"), file_input=True
     ) as instance:
         yield instance
+
+
+@pytest.fixture
+async def output(workdir, tmp_path, sdk):
+    async with DeepSeekHarnessAdapter(
+        str(workdir), dsh_home=str(tmp_path / "home"), file_output=True
+    ) as instance:
+        yield instance
+
+
+def _outbox(prompt):
+    text = prompt if isinstance(prompt, str) else prompt[-1]["text"]
+    return Path(re.search(r"`([^`]*\.a2a-out-[^`]+)`", text).group(1))
+
+
+class TestFileOutput:
+    async def test_config_and_card(self, workdir):
+        config = {"adapter": "deepseek-harness", "working_dir": str(workdir)}
+        async with load_adapter(config) as off:
+            assert off.get_metadata().output_modes == ["text"]
+        async with load_adapter(config | {"file_output": True, "model": "any"}) as on:
+            assert on.get_metadata().output_modes == ["text", *OUTPUT_TYPES]
+            assert on._rejects_attachments and on.get_metadata().streaming
+        for bad in ({"file_output": "true"}, {"file_output": True, "working_dir": ""}):
+            with pytest.raises(ValueError, match="file_output"):
+                load_adapter(config | bad)
+
+    async def test_absolute_outbox_per_turn_and_idle_relaunch(self, output, sdk, workdir):
+        def write(prompt):
+            (_outbox(prompt) / "report.csv").write_bytes(b"a,b\n1,2\n")
+
+        sdk.on_run = write
+        for index in range(2):
+            if index:
+                sdk.harness.die()
+            reply = await output.invoke("Export", "same")
+            assert reply == sdk.final_response
+            assert reply.files == (
+                Part(raw=b"a,b\n1,2\n", filename="report.csv", media_type="text/csv"),
+            )
+            assert not list(workdir.iterdir())
+        assert len(sdk.harnesses) == 2 and len(sdk.run_calls) == 2
+        prompts = [p for _, p in sdk.run_calls]
+        assert all(p.startswith("Export\n\n") for p in prompts)
+        assert len({_outbox(p) for p in prompts}) == 2
+        assert all(_outbox(p).parent.parent == workdir for p in prompts)
+
+    async def test_images_and_input_files_with_output(self, sdk, tmp_path, workdir, received):
+        image = _image_context().message.parts[0]
+
+        def write(prompt):
+            received.read(prompt)
+            (_outbox(prompt) / "answer.txt").write_bytes(received.contents[0][0])
+
+        sdk.on_run = write
+        async with DeepSeekHarnessAdapter(
+            str(workdir),
+            dsh_home=str(tmp_path / "home"),
+            file_input=True,
+            file_output=True,
+            **_VISION,
+        ) as both:
+            ctx = _file_context(Part(text="Convert"), _file(b"data"), image)
+            reply = await both.invoke("ignored", context=ctx)
+        prompt = sdk.run_calls[0][1]
+        assert [b["type"] for b in prompt] == ["text", "image", "text"]
+        assert prompt[0]["text"].startswith("Convert\n\n") and "ignored" not in str(prompt)
+        assert reply.files[0].raw == b"data" and not received.left()
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_file_only_skipped_and_empty(self, output, sdk, streaming, monkeypatch):
+        monkeypatch.setattr("a2a_adapter._file_output.MAX_FILE_BYTES", 2)
+        sdk.final_response = ""
+        sdk.on_run = lambda p: (_outbox(p) / "ok").write_bytes(b"ok")
+        if streaming:
+            (file,) = [chunk async for chunk in output.stream("only")]
+        else:
+            reply = await output.invoke("only")
+            assert not reply
+            (file,) = reply.files
+        assert file.filename == "ok" and file.raw == b"ok"
+
+        sdk.on_run = lambda p: (_outbox(p) / "big").write_bytes(b"big")
+        note = "[Not sent: `big` (over 10 MiB)]"
+        if streaming:
+            assert [c async for c in output.stream("too big")] == [note]
+        else:
+            assert await output.invoke("too big") == note
+        sdk.on_run = None
+        with pytest.raises(UserFacingError, match="did not complete"):
+            if streaming:
+                await anext(output.stream("empty"))
+            else:
+                await output.invoke("empty")
+
+    async def test_stream_delivers_files_only_after_cleanup(self, output, sdk, workdir):
+        def write(prompt):
+            folder = _outbox(prompt)
+            (folder / "a").write_bytes(b"ok")
+            (folder / "sub").mkdir()
+
+        sdk.on_run = write
+        gate = threading.Event()
+        sdk.gates = [gate]
+        sdk.notifications = [_assistant("checking"), _assistant("ready")]
+        sdk.final_response = "ready"
+        sdk.notify_before_gate = 1
+        stream = output.stream("export")
+        async with asyncio.timeout(5):
+            try:
+                assert await anext(stream) == "checking"
+                assert list(workdir.glob(".a2a-out-*/files/a"))
+            finally:
+                gate.set()
+            assert await anext(stream) == "\n\nready"
+            assert await anext(stream) == "\n\n[Not sent: `sub` (not a regular file)]"
+            assert (await anext(stream)).raw == b"ok"
+            assert not list(workdir.iterdir())
+            assert [x async for x in stream] == []
+
+    @pytest.mark.parametrize("final", ["", " \n", "ready"])
+    async def test_skipped_file_note_follows_visible_text(self, output, sdk, final):
+        sdk.on_run = lambda p: (_outbox(p) / "sub").mkdir()
+        sdk.notifications = [_assistant("checking"), _assistant(final)]
+        sdk.final_response = final
+        note = "[Not sent: `sub` (not a regular file)]"
+        chunks = [chunk async for chunk in output.stream("export")]
+        visible = "checking\n\nready" if final.strip() else "checking"
+        assert "".join(chunks) == visible + "\n\n" + note
+        # invoke() returns only the final answer, not the streamed progress.
+        expected = "ready\n\n" + note if final.strip() else note
+        assert await output.invoke("export") == expected
+
+    async def test_final_response_after_progress_without_a_final_notification(self, output, sdk):
+        sdk.notifications = [_assistant("checking"), _assistant("  ")]
+        sdk.final_response = "done"
+        assert [chunk async for chunk in output.stream("status")] == ["checking", "\n\ndone"]
+
+    async def test_queued_cancel_cannot_touch_the_active_outbox(self, output, sdk, workdir):
+        gate = threading.Event()
+        sdk.gates = [gate]
+        sdk.on_run = lambda p: (_outbox(p) / "report").write_bytes(b"first")
+        first = asyncio.create_task(output.invoke("one", "same"))
+        try:
+            await _wait_started(sdk)
+            ctx = _context("queued")
+            queued = asyncio.create_task(output.invoke("two", "same", context=ctx))
+            await asyncio.sleep(0)
+            await output.cancel(context=ctx)
+            with pytest.raises(CancelledByAdapterError):
+                await queued
+            assert len(list(workdir.glob(".a2a-out-*"))) == 1
+            assert not sdk.harness.closed and len(sdk.run_calls) == 1
+        finally:
+            gate.set()
+            reply = await first
+        assert reply.files[0].raw == b"first" and not list(workdir.iterdir())
+
+    async def test_no_replay_or_file_after_failure(self, output, sdk, workdir, caplog):
+        def write(prompt):
+            (_outbox(prompt) / "partial").write_bytes(SECRET.encode())
+
+        sdk.on_run = write
+        sdk.notifications = [_assistant("working")]
+        for reason in ("max-tokens", "completed", "transport"):
+            sdk.finish_reason = reason
+            sdk.events = []
+            if reason == "completed":
+                sdk.events = [{"type": "turn/end", "data": {"reason": {"error": {"code": "x"}}}}]
+            if reason == "transport":
+                sdk.run_error = FakeTransportClosedError(f"{workdir}/.a2a-out-test {SECRET}")
+            seen = []
+            with pytest.raises(UserFacingError) as exc:
+                async for chunk in output.stream("export", "ctx"):
+                    seen.append(chunk)
+            assert seen == ["working"] and not list(workdir.iterdir())
+            for private in (SECRET, ".a2a-out-", str(workdir)):
+                assert private not in str(exc.value) + caplog.text
+        assert len(sdk.run_calls) == 3
+
+    @pytest.mark.parametrize("stop", ["close", "cancel", "timeout", "disconnect"])
+    async def test_outbox_outlives_the_runtime(self, output, sdk, workdir, stop, monkeypatch):
+        sdk.gates = [threading.Event()]
+        sdk.notifications = [_assistant("working")]
+        sdk.notify_before_gate = 1
+        sdk.on_run = lambda p: (_outbox(p) / "partial").write_bytes(b"data")
+        if stop == "timeout":
+            output.timeout = 0.4
+        ctx = _context("t")
+        stream = output.stream("export", "ctx", context=ctx)
+        async with asyncio.timeout(5):
+            assert await anext(stream) == "working"
+            closed, original = [], sdk.harness.close
+
+            def close():
+                original()
+                closed.append(bool(list(workdir.glob(".a2a-out-*/files/partial"))))
+
+            monkeypatch.setattr(sdk.harness, "close", close)
+            if stop == "cancel":
+                await output.cancel(context=ctx)
+            elif stop == "close":
+                await output.close()
+            elif stop == "timeout":
+                with pytest.raises(AgentTimeoutError):
+                    await anext(stream)
+            await stream.aclose()
+            assert closed == [True] and not list(workdir.iterdir())
+
+    async def test_late_cancel_stops_pending_files(self, output, sdk):
+        sdk.on_run = lambda p: (_outbox(p) / "report").write_bytes(b"ok")
+        ctx = _context("t")
+        stream = output.stream("export", context=ctx)
+        assert await anext(stream) == sdk.final_response
+        await output.cancel(context=ctx)
+        with pytest.raises(CancelledByAdapterError):
+            await anext(stream)
 
 
 @pytest.mark.asyncio

@@ -71,10 +71,22 @@ class Outbox:
         self._folder = folder
         self._descriptor = descriptor
         self._real = os.path.realpath(folder) if descriptor is None else None
-        root = os.path.basename(os.path.dirname(folder))
-        self.instruction = (
+
+    @property
+    def instruction(self) -> str:
+        root = os.path.basename(os.path.dirname(self._folder))
+        return self._instruction(f"{root}/files")
+
+    @property
+    def absolute_instruction(self) -> str:
+        """For agents whose session can move away from its initial working directory."""
+        return self._instruction(os.path.abspath(self._folder))
+
+    @staticmethod
+    def _instruction(path: str) -> str:
+        return (
             "\n\nIf the user should get a file from you, save the finished file in "
-            f"`{root}/files`. Everything in that folder is sent to the user "
+            f"`{path}`. Everything in that folder is sent to the user "
             "when you finish, and the folder exists only for this message. Leave it empty if no "
             "file is needed. If you cannot write there, say so."
         )

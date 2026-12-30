@@ -63,8 +63,9 @@ under `--dsh-home` (default: `$DSH_HOME`, else
 directory), so it resumes after the server restarts. Turns run one at a
 time across all conversations.
 
-For text, `--timeout` counts only the turn's own run. For images and files it
-also covers queueing, checking and saving them.
+For text alone, `--timeout` counts only the turn's own run. With image or
+file attachments, or with file output enabled, it also covers queueing,
+preparing the input and collecting the reply.
 
 ## Images
 
@@ -158,7 +159,49 @@ Before you turn this on:
   second file"). If it cannot read one, the adapter does not notice; the prompt
   asks the agent to say so. A custom profile must keep a tool that reads files.
 
-PDFs and other binary files are not supported. The SDK takes only text and
+PDFs and other binary files are not supported as input. The SDK takes only text and
 images: its [server](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.5/packages/sdk/server/README.md)
 accepts "raster images, not general file uploads" (checked in 0.2.1-rc.2 and
 0.3.0-rc.5). Headless mode accepts no files.
+
+## File output
+
+Use this only for **trusted clients**. A client can ask the agent to copy
+anything it can read. The default `sdk` profile allows workspace writes;
+if you use a custom profile, it needs a tool that can write files. The
+adapter doesn't change the profile or grant permissions.
+
+```bash
+a2a-adapter dsh --file-output
+```
+
+In Python, use `DeepSeekHarnessAdapter(working_dir=".", file_output=True)`.
+File output is off by default and independent of `--file-input` and
+`--image-input`. It does not require the images extra. The headless adapter
+does not support file output.
+
+Ask, for example, "Export this table as report.csv." The adapter tells
+DeepSeek Harness to put files for you in a private, git-ignored folder for
+this message. It does not search the workspace or turn paths in the reply
+into attachments. If the agent leaves the folder empty, only text comes back.
+
+- Text streams while the agent works. After a successful turn, files follow
+  the last message as inline `raw` parts in the same artifact. A file can also
+  be the entire reply. In Python, `stream()` yields strings followed by
+  `Part` objects; read `.files` on the string returned by `invoke()`.
+- Files are considered in filename order: up to 10 regular files, 10 MiB
+  each and 16 MiB total before base64. Links and subdirectories are skipped.
+  You keep the reply and the other files. A note names up to ten skipped
+  entries and explains why.
+- Names and contents are untrusted. Types are inferred from extensions,
+  with `application/octet-stream` for unknown types. The client's
+  [output modes](../server.md#output-modes) can filter files separately.
+- Incomplete turns fail, even after partial text. Files are not delivered
+  if the runtime fails, times out or is canceled. Already streamed text
+  may remain.
+- The agent receives an absolute path because a session can change directories.
+  That path may remain in its history. Other processes with the same permissions
+  can access the folder while it exists. The adapter removes it before sending
+  files. After a hard kill or cleanup failure, remove leftover `.a2a-out-*`
+  folders when no server is running. Anyone with access to the stored task
+  can read the returned files.

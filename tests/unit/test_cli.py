@@ -790,6 +790,15 @@ def test_dsh_cli_reports_file_config_errors_before_serving(tmp_path, flags, mess
     assert message in capsys.readouterr().err
 
 
+def test_dsh_cli_output_does_not_enable_input_or_change_profile(tmp_path):
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["dsh", "--cwd", str(tmp_path), "--file-output"])
+    adapter = serve.call_args.args[0]
+    assert adapter.profile == "sdk"
+    assert adapter.get_metadata().input_modes == ["text"]
+    assert adapter.get_metadata().output_modes == ["text", *OUTPUT_TYPES]
+
+
 def test_dsh_cli_rejects_native_args_after_separator(tmp_path, capsys):
     with patch("a2a_adapter.cli.serve_agent") as serve:
         with pytest.raises(SystemExit, match="2"):
