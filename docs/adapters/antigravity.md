@@ -47,8 +47,8 @@ new one from then on.
 
 The Antigravity CLI takes its headless prompt only as an argument
 (`agy --print=<prompt>`). Prompts over about 128 KiB (131,063 bytes,
-including the list of attached files) are rejected; the client is told
-the limit and asked to shorten the message.
+including any input file list and file output instructions) are rejected;
+the client is told the limit and asked to shorten the message.
 
 ## Text files
 
@@ -121,6 +121,45 @@ Before you turn this on:
   request size limit at your proxy.
 - An Agent Card you supply yourself is not checked against the enabled
   types.
+
+## File output
+
+Enable this only for **trusted clients**. A client can ask the agent to copy
+anything it can read. `agy` must have permission to write in the working
+directory. The adapter does not change its mode or grant permissions.
+
+```bash
+a2a-adapter antigravity --file-output
+```
+
+In Python, use `AntigravityAdapter(working_dir=".", file_output=True)`.
+File output is off by default. Add `--file-input` independently if you also
+want to send text files to the agent.
+
+Ask, for example, "Export this table as report.csv." The adapter adds a
+private, git-ignored outbox path to the prompt for that message. It sends
+only files that `agy` puts there. If the tool policy skips a write, `agy`
+can still report success. The adapter does not search the project or infer
+a file from the reply.
+
+- Text streams during the turn. After `agy` reports `SUCCESS` and exits
+  with code zero, inline `raw` parts follow the text in the same artifact.
+  Files without text are valid. Python `stream()` yields strings then
+  `Part` objects; `invoke()` returns a string with `.files`.
+- Up to 10 regular files are sent in filename order, at most 10 MiB each
+  and 16 MiB in total before base64. Links and folders are skipped. The
+  reply keeps the other files and names up to ten skipped entries with
+  reasons, followed by the remaining count.
+- Treat filenames and contents as untrusted. Types are inferred from
+  extensions, with `application/octet-stream` for unknown types. The
+  client's [output modes](../server.md#output-modes) apply separately.
+- Failed, canceled or timed-out runs do not return files. Already streamed
+  text may remain. The timeout includes waiting for the conversation lock.
+- As with input files, the folder name is visible in the process list.
+  Other processes with the same permissions can access it during the turn.
+  The adapter removes it before delivery. After a hard kill or cleanup
+  failure, remove leftover `.a2a-out-*` directories when no server is
+  running. Anyone who can read the stored task can read the returned files.
 
 ## Sessions
 

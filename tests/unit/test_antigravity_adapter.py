@@ -30,6 +30,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from a2a.types import Message, Part
 
+from a2a_adapter._file_output import OUTPUT_TYPES
 from a2a_adapter.base_adapter import default_state_dir
 from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 from a2a_adapter.integrations.antigravity import AntigravityAdapter
@@ -1039,6 +1040,7 @@ class FakeAgy:
         self.running = asyncio.Event()  # agy printed ``before`` and is now working
         self.argvs: list[tuple[str, ...]] = []
         self.contents: list[list[bytes]] = []
+        self.outputs: dict[str, bytes] = {}
         self.log: list[tuple[str, bool]] = []
 
     @property
@@ -1051,6 +1053,11 @@ class FakeAgy:
         self.contents.append([path.read_bytes() for path in paths])
         if self.prepare is not None:
             self.prepare(f"{paths[0]}: {SECRET}")
+        if match := re.search(r"`(\.a2a-out-[^/`]+/files)`", argv[-1]):
+            folder = self.workdir / match[1]
+            for name, data in self.outputs.items():
+                (folder / name).write_bytes(data)
+            paths.append(folder)
         process = _FakeProcess(self, paths)
         process.note("spawn")
         if self.spawning is not None:
@@ -1356,6 +1363,176 @@ def _block(monkeypatch, owner, name, applies, *, fail=False):
 
     monkeypatch.setattr(owner, name, blocking)
     return entered, release
+
+
+class TestFileOutput:
+    def test_config_and_card(self, workdir):
+        config = {"adapter": "antigravity", "working_dir": str(workdir)}
+        assert load_adapter(config).get_metadata().output_modes == ["text"]
+        adapter = load_adapter(config | {"file_output": True})
+        card = build_agent_card(adapter)
+        assert list(card.default_output_modes) == ["text", *OUTPUT_TYPES]
+        assert card.capabilities.streaming and adapter._rejects_attachments
+        for bad in ({"file_output": "true"}, {"file_output": 1}, {"working_dir": ""}):
+            with pytest.raises(ValueError, match="file_output"):
+                load_adapter(config | {"file_output": True} | bad)
+
+    async def test_input_and_output_survive_resume_without_reusing_the_outbox(
+        self, make_adapter, agy, workdir, caplog
+    ):
+        adapter = make_adapter(file_output=True)
+        agy.outputs = {"report.csv": SECRET.encode()}
+        agy.after = [_init(), _delta("a"), _delta(" "), _delta("b"), _result("a b")]
+        with caplog.at_level("DEBUG"):
+            first = await adapter.invoke("ignored", "ctx", context=_file_context())
+            agy.outputs = {}
+            agy.after = [_init(), _result("fallback")]
+            second = await adapter.invoke("--help", "ctx")
+        assert first == "a b"
+        assert first.files == (
+            Part(raw=SECRET.encode(), filename="report.csv", media_type="text/csv"),
+        )
+        assert second == "fallback" and not second.files
+        assert agy.contents == [[SECRET.encode()], []]
+        assert agy.prompts[0].index(".a2a-files-") < agy.prompts[0].index(".a2a-out-")
+        assert agy.prompts[1].startswith("--print=--help\n\n")
+        assert [argv.count("--conversation") for argv in agy.argvs] == [0, 1]
+        assert len({p.split(".a2a-out-")[-1] for p in agy.prompts}) == 2
+        assert not list(workdir.iterdir())
+        _expect_private(caplog.text, workdir)
+        assert ".a2a-out-" not in caplog.text
+
+    async def test_stream_keeps_deltas_live_but_sends_files_after_cleanup(
+        self, make_adapter, agy, workdir, monkeypatch
+    ):
+        monkeypatch.setattr("a2a_adapter._file_output.MAX_FILE_BYTES", 2)
+        agy.outputs = {"big": b"big", "small": b"ok"}
+        agy.before = [_init(), _delta("first")]
+        agy.after = [_delta("\n"), _delta("last"), _result()]
+        agy.gate.clear()
+        stream = make_adapter(file_output=True).stream("export")
+        async with asyncio.timeout(5), aclosing(stream):
+            assert await anext(stream) == "first"
+            assert list(workdir.glob(".a2a-out-*/files/small"))
+            agy.gate.set()
+            chunks = [chunk async for chunk in stream]
+        assert "".join(chunks[:-1]) == "\nlast\n\n[Not sent: `big` (over 10 MiB)]"
+        assert chunks[-1].filename == "small" and chunks[-1].raw == b"ok"
+        assert agy.log == [("spawn", True), ("wait", True)]
+        assert not list(workdir.iterdir())
+
+    @pytest.mark.parametrize("blank", [[], [_delta("\n")]])
+    async def test_file_only_and_empty(self, make_adapter, agy, workdir, blank):
+        adapter = make_adapter(file_input=False, file_output=True)
+        agy.after = [_init(), *blank, _result()]
+        agy.outputs = {"out": b"hello"}
+        reply = await adapter.invoke("export")
+        assert not reply and reply.files[0].raw == b"hello"
+        (part,) = [chunk async for chunk in adapter.stream("export")]
+        assert part.filename == "out" and part.raw == b"hello"
+        agy.outputs = {}
+        with pytest.raises(RuntimeError, match="no output"):
+            await adapter.invoke("export")
+        assert not list(workdir.iterdir())
+
+    async def test_leading_whitespace_and_fallback(self, make_adapter, agy):
+        adapter = make_adapter(file_output=True)
+        agy.after = [_init(), _delta("  "), _delta("indented"), _result("duplicate")]
+        assert await adapter.invoke("export") == "  indented"
+        agy.after = [_init(), _delta("\n"), _result("fallback")]
+        assert await adapter.invoke("export") == "fallback"
+
+    async def test_output_alone_does_not_accept_inputs(self, make_adapter, agy, workdir):
+        adapter = make_adapter(file_input=False, file_output=True)
+        with pytest.raises(UserFacingError):
+            await adapter.invoke("export", context=_file_context())
+        assert not agy.argvs and not list(workdir.iterdir())
+
+    async def test_missing_binary_preserves_startup_error(self, make_adapter, workdir):
+        adapter = make_adapter(file_output=True, agy_path="unavailable-agy")
+        with patch(
+            "a2a_adapter.base_adapter.create_subprocess_exec", side_effect=FileNotFoundError
+        ):
+            with pytest.raises(FileNotFoundError, match="Antigravity CLI binary not found"):
+                await adapter.invoke("export")
+        assert not list(workdir.iterdir())
+
+    async def test_only_skipped_files_and_no_text(self, make_adapter, agy, monkeypatch):
+        monkeypatch.setattr("a2a_adapter._file_output.MAX_FILE_BYTES", 2)
+        agy.after = [_init(), _delta("\n"), _result()]
+        agy.outputs = {"big": b"big"}
+        reply = await make_adapter(file_output=True).invoke("export")
+        assert reply == "[Not sent: `big` (over 10 MiB)]" and not reply.files
+
+    async def test_outbox_instruction_counts_against_argv_limit(self, make_adapter, agy, workdir):
+        adapter = make_adapter(file_output=True)
+        text = "界" * ((128 * 1024 - 1 - len("--print=")) // 3)
+        with pytest.raises(UserFacingError, match="too long"):
+            await adapter.invoke(text)
+        assert not agy.argvs and not list(workdir.iterdir())
+
+    @pytest.mark.parametrize("failure", ["ERROR", "WAITING", "exit", "truncated", "silent"])
+    async def test_failed_turn_does_not_send_files_or_retry(
+        self, make_adapter, agy, workdir, failure, caplog
+    ):
+        adapter = make_adapter(file_output=True)
+        adapter._sessions["ctx"] = CONV
+        agy.outputs = {"partial": SECRET.encode()}
+        agy.after = [_init(), _delta("working")]
+        if failure in ("ERROR", "WAITING"):
+            agy.after.append(_result(status=failure, error=SECRET))
+        elif failure == "exit":
+            agy.after.append(_result())
+            agy.code, agy.stderr = 1, SECRET
+        elif failure == "silent":
+            agy.after, agy.code = [], 1
+        seen = []
+        with caplog.at_level("DEBUG"), pytest.raises(RuntimeError) as error:
+            async for chunk in adapter.stream("export", "ctx"):
+                seen.append(chunk)
+        assert seen == ([] if failure == "silent" else ["working"])
+        assert len(agy.argvs) == 1 and not list(workdir.iterdir())
+        shown = _shown(error.value, caplog)
+        _expect_private(shown, workdir)
+        assert ".a2a-out-" not in shown
+
+    @pytest.mark.parametrize("action", ["cancel", "close", "disconnect", "timeout"])
+    async def test_paused_consumer_never_gets_partial_output(
+        self, make_adapter, agy, workdir, action
+    ):
+        adapter = make_adapter(file_output=True, timeout=0.4 if action == "timeout" else 30)
+        ctx = _file_context(Part(text="Export"))
+        agy.outputs = {"partial": b"unfinished"}
+        agy.before = [_init(), _delta("working")]
+        agy.gate.clear()
+        stream = adapter.stream("Export", "ctx", context=ctx)
+        async with asyncio.timeout(5), aclosing(stream):
+            assert await anext(stream) == "working"
+            if action == "cancel":
+                await adapter.cancel(context=ctx)
+            elif action == "close":
+                await adapter.close()
+            elif action == "disconnect":
+                await stream.aclose()
+            else:
+                await asyncio.sleep(0.5)
+                with pytest.raises(AgentTimeoutError):
+                    await anext(stream)
+            assert not list(workdir.iterdir())
+        assert agy.log == [("spawn", True), ("kill", True), ("wait", True)]
+
+    async def test_direct_calls_share_lock_not_turn_owner(self, make_adapter, agy, workdir):
+        adapter = make_adapter(file_output=True)
+        agy.before = [_init(), _delta("working")]
+        async with asyncio.timeout(5), aclosing(adapter.stream("first", "same")) as first:
+            assert await anext(first) == "working"
+            second = asyncio.create_task(adapter.invoke("second", "same"))
+            await asyncio.sleep(0)
+            await adapter.close()
+            with pytest.raises(RuntimeError, match="closed"):
+                await second
+            assert len(agy.argvs) == 1 and not list(workdir.iterdir())
+            assert agy.log[-2:] == [("kill", True), ("wait", True)]
 
 
 class TestStoppingFileTurns:

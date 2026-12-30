@@ -35,6 +35,8 @@ from .contracts import (
 from .harness import (
     Server,
     Workspace,
+    artifact_text,
+    call,
     cancel_mid_stream,
     check,
     cli_args,
@@ -297,6 +299,62 @@ async def scenario_antigravity(ws: Workspace) -> None:
                 await asyncio.gather(streaming, return_exceptions=True)
 
     await _antigravity_files(ws, executable)
+    await _antigravity_output(ws, executable)
+
+
+async def _antigravity_output(ws: Workspace, executable: Path) -> None:
+    args = cli_args(
+        "antigravity", ws, "--file-input", "--file-output", executable=executable, debug=True
+    )
+    csv = raw_part(b"private-agy-export,17\n", "text/csv")
+
+    def files(task):
+        return [p for a in task.get("artifacts", []) for p in a["parts"] if "raw" in p]
+
+    async with Server(ws, args) as server, client_for(server) as client:
+        async with check("antigravity: file-only reply survives GetTask"):
+            card = await expect_card(client, streaming=True)
+            expect("text/csv" in card["defaultOutputModes"], "missing CSV output mode")
+            task = await send(client, "agy-export-only")
+            stored = await call(client, "GetTask", {"id": task["id"]})
+            for result in (task, stored):
+                expect(result["status"]["state"] == "TASK_STATE_COMPLETED", "export failed")
+                expect(not artifact_text(result), "unexpected text for file-only result")
+                expect(files(result) == [{**csv, "filename": "report.csv"}], "wrong CSV")
+
+        async with check("antigravity: streamed export from an input file on resume"):
+            events = []
+            source = raw_part(b"private-agy-copy,42\n", "text/csv")
+            parts = [{"text": "agy-export-mixed"}, source]
+            await stream(client, parts, events, context_id=task["contextId"])
+            expect(final_status(events)["state"] == "TASK_STATE_COMPLETED", "stream failed")
+            text = "resumed: agy-export-mixed\n\n[Not sent: `link` (not a regular file)]"
+            expect(streamed_text(events) == text, "wrong streamed reply or skipped-file notice")
+            updates = [e["artifactUpdate"] for _, e in events if "artifactUpdate" in e]
+            sent = [p for u in updates for p in u["artifact"]["parts"] if "raw" in p]
+            task_id = next(e["task"]["id"] for _, e in events if "task" in e)
+            stored = await call(client, "GetTask", {"id": task_id})
+            expect(sent == files(stored) == [{**source, "filename": "report.csv"}], "wrong file")
+
+        async with check("antigravity: filtered, failed and canceled runs leave no files"):
+            filtered = await send(client, "export", accepted_output_modes=["image/png"])
+            expect(filtered["status"]["state"] == "TASK_STATE_COMPLETED", "filter failed")
+            expect(not files(filtered) and artifact_text(filtered) == "new: export", "filter")
+            only = await send(client, "agy-export-only", accepted_output_modes=["image/png"])
+            expect(only["status"]["state"] == "TASK_STATE_FAILED", "newline bypassed filtering")
+            expect(not only.get("artifacts"), "unexpected content after filtering")
+            failed = await send(client, [{"text": "agy-file-fail"}, csv])
+            expect(failed["status"]["state"] == "TASK_STATE_FAILED", "expected failure")
+            expect(not files(failed), "sent partial files")
+            tag = "agy-out-cancel"
+            await cancel_mid_stream(ws, client, tag, tag=tag)
+            expect(not list(ws.cwd.glob(".a2a-out-*")), "outbox left after cancel")
+            expect(not list(ws.cwd.glob(".a2a-files-*")), "inputs left behind")
+
+    async with check("antigravity: no output data or outbox paths in debug logs"):
+        log = server.log_path.read_text(errors="replace")
+        for private in (".a2a-out-", "private-agy-export", "private-agy-copy", csv["raw"]):
+            expect(bool(log) and private not in log, "file data in logs")
 
 
 async def _antigravity_files(ws: Workspace, executable: Path) -> None:

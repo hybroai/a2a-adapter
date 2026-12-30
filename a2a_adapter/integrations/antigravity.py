@@ -13,15 +13,19 @@ import math
 import os
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, cast
 
+from a2a.types import Part
+
 from .._file_input import FILE_SUFFIXES, prompt_with_files, read_files, staged_files
-from .._image_input import allowed_types, has_attachments, message_text_for_images
+from .._file_output import OUTPUT_TYPES, outbox
+from .._image_input import NO_ATTACHMENTS, allowed_types, has_attachments, message_text_for_images
 from ..base_adapter import (
     AdapterMetadata,
+    AgentMessages,
     BaseA2AAdapter,
     CommandResult,
     ParseResult,
@@ -49,6 +53,7 @@ class _StreamRun:
     result_seen: bool = False
     resumed_id: str | None = None
     any_event: bool = False
+    output: tuple[list[Part], str] | None = None
 
 
 # The stream() run whose step is executing. _handle_stream_line() only sees
@@ -91,6 +96,9 @@ class AntigravityAdapter(BaseA2AAdapter):
         file_mime_types: Optional subset of the supported types: plain text,
             Markdown, CSV, JSON, ``text/x-log``, ``text/x-diff`` and
             ``text/x-patch``. Requires ``file_input=True``.
+        file_output: Return files agy leaves in a private outbox for this
+            message. Requires write permission in ``working_dir``. Enable
+            only for trusted clients: agy can copy any file it can read.
 
     Example::
 
@@ -126,6 +134,7 @@ class AntigravityAdapter(BaseA2AAdapter):
         *,
         file_input: bool = False,
         file_mime_types: Sequence[str] | None = None,
+        file_output: bool = False,
     ) -> None:
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
@@ -134,6 +143,11 @@ class AntigravityAdapter(BaseA2AAdapter):
         self._file_types = allowed_types("file", file_input, file_mime_types, FILE_SUFFIXES)
         if self._file_types and not working_dir:
             raise ValueError("file_input requires a working_dir.")
+        if not isinstance(file_output, bool):
+            raise ValueError("file_output must be a boolean.")
+        if file_output and not working_dir:
+            raise ValueError("file_output requires a working_dir.")
+        self.file_output = file_output
         super().__init__(
             working_dir=working_dir,
             timeout=timeout,
@@ -165,8 +179,19 @@ class AntigravityAdapter(BaseA2AAdapter):
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
         context = kwargs.get("context")
-        if self._file_types and has_attachments(context):
-            return "".join([chunk async for chunk in self.stream(user_input, context_id, **kwargs)])
+        if self.file_output or (self._file_types and has_attachments(context)):
+            text: list[str] = []
+            files: list[Part] = []
+            async for chunk in self.stream(user_input, context_id, **kwargs):
+                if isinstance(chunk, Part):
+                    files.append(chunk)
+                else:
+                    text.append(chunk)
+            if not self.file_output:
+                return "".join(text)
+            if not text:
+                return AgentMessages(files=files)
+            return AgentMessages("".join(text), files=files)
         # As in ClaudeCodeAdapter: the transient key serves only the lock
         # and the task-id fallback; context_id=None resumes nothing and
         # stores nothing (including the empty-output save in
@@ -180,21 +205,36 @@ class AntigravityAdapter(BaseA2AAdapter):
 
     async def stream(
         self, user_input: str, context_id: str | None = None, **kwargs: Any
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[str | Part]:
         context = kwargs.get("context")
-        transient_key = context_id if context_id is not None else uuid.uuid4().hex
-        task_id = context.task_id if context else transient_key
-        if self._file_types and has_attachments(context):
+        task_id = context.task_id if context is not None else uuid.uuid4().hex
+        transient_key = context_id if context_id is not None else task_id
+        run = _StreamRun()
+        attached = has_attachments(context)
+        if self.file_output or (self._file_types and attached):
             turn = self._owned_stream(
                 task_id,
-                lambda _deadline: self._file_turn(context, context_id, transient_key, task_id),
+                lambda _deadline: self._file_turn(
+                    run,
+                    user_input,
+                    context if attached else None,
+                    context_id,
+                    transient_key,
+                    task_id,
+                ),
             )
             async with aclosing(turn):
                 async for chunk in turn:
                     yield chunk
+            # Only a successful owner reaches here, after cleanup and lock release.
+            if run.output is not None:
+                files, note = run.output
+                if note:
+                    yield note
+                for part in files:
+                    yield part
             return
         async with self._get_context_lock(transient_key):
-            run = _StreamRun()
             inner = cast(
                 AsyncGenerator[str, None],
                 self._run_subprocess_streaming(context_id, task_id, user_input=user_input),
@@ -221,25 +261,35 @@ class AntigravityAdapter(BaseA2AAdapter):
 
     async def _file_turn(
         self,
+        run: _StreamRun,
+        text: str,
         context: Any,
         context_id: str | None,
         transient_key: str,
         task_id: str,
     ) -> AsyncGenerator[str, None]:
         # Checked before the lock: a bad message fails without waiting its turn.
-        text = message_text_for_images(context)
-        if not text.strip():
-            raise UserFacingError("Antigravity requires a text prompt alongside files.")
-        files = read_files(context, self._file_types)
-        run = _StreamRun()
+        files = []
+        if context is not None:
+            if not self._file_types:
+                raise UserFacingError(NO_ATTACHMENTS)
+            text = message_text_for_images(context)
+            if not text.strip():
+                raise UserFacingError("Antigravity requires a text prompt alongside files.")
+            files = read_files(context, self._file_types)
+        inputs = staged_files(files, self.working_dir) if files else nullcontext([])
+        output = outbox(self.working_dir) if self.file_output else nullcontext()
         replied = False
         # Leaving these in order kills and reaps agy, removes the files, then
         # lets the context's next turn start.
         async with (
             self._get_context_lock(transient_key),
-            staged_files(files, self.working_dir) as paths,
+            inputs as paths,
+            output as box,
         ):
-            prompt = prompt_with_files(text, paths)
+            prompt = prompt_with_files(text, paths) if paths else text
+            if box is not None:
+                prompt += box.instruction
             token = _stream_run.set(run)
             try:
                 inner = self._run_subprocess_streaming(
@@ -247,6 +297,7 @@ class AntigravityAdapter(BaseA2AAdapter):
                     task_id,
                     user_input="",
                     build_command=lambda: self._build_command(prompt, context_id),
+                    allow_empty_text=box is not None,
                     # Only _owned_stream times this turn. If the base runtime did
                     # too, it could notice the deadline first and kill agy, and
                     # _owned_stream's timer would then cancel its wait for the
@@ -254,12 +305,24 @@ class AntigravityAdapter(BaseA2AAdapter):
                     deadline=math.inf,
                 )
                 async with aclosing(inner):
+                    leading: list[str] = []
                     async for chunk in inner:
+                        # A file-only step can emit just a newline. Don't send
+                        # it as a text part, or let it bypass acceptedOutputModes.
+                        if box is not None and not replied:
+                            if not chunk.strip():
+                                leading.append(chunk)
+                                continue
+                            if leading and not run.result_seen:
+                                yield "".join(leading)
+                            leading.clear()
                         replied = replied or bool(chunk.strip())
                         yield chunk
             except (CancelledByAdapterError, UserFacingError):
                 raise
             except Exception as error:
+                if box is not None and isinstance(error, FileNotFoundError):
+                    raise  # The runtime's missing executable diagnostic names no turn files.
                 # agy's own text, or an OSError, can quote a path or file content.
                 raise RuntimeError(
                     f"Antigravity file request failed ({type(error).__name__})"
@@ -268,7 +331,13 @@ class AntigravityAdapter(BaseA2AAdapter):
                 _stream_run.reset(token)
             if not run.result_seen:
                 raise RuntimeError("Antigravity run ended without a result event")
-            # agy ends each step with a "\n" delta, which the base counts as output.
+            if box is not None:
+                parts, note = await box.collect()
+                if note and replied:
+                    note = "\n\n" + note
+                run.output = parts, note
+                if parts or note:
+                    return
             if not replied:
                 raise RuntimeError("Antigravity returned no output")
 
@@ -277,6 +346,7 @@ class AntigravityAdapter(BaseA2AAdapter):
             name=self._name or "Antigravity",
             description=self._description or "Google Antigravity coding agent",
             input_modes=["text", *self._file_types],
+            output_modes=["text", *OUTPUT_TYPES] if self.file_output else ["text"],
             streaming=True,
             skills=self._skills,
             provider=self._provider,
@@ -288,10 +358,14 @@ class AntigravityAdapter(BaseA2AAdapter):
 
     def _build_command(self, message: str, context_key: str | None) -> CommandResult:
         if len(message.encode("utf-8")) > _MAX_PROMPT_BYTES:
+            contents = (
+                "its text, attached file list and output instructions"
+                if self.file_output
+                else "its text and the list of attached files"
+            )
             raise UserFacingError(
-                "The message is too long for the Antigravity CLI: its text and the list of "
-                f"attached files can take at most {_MAX_PROMPT_BYTES} bytes. Shorten the message "
-                "and send it again."
+                f"The message is too long for the Antigravity CLI: {contents} can take at most "
+                f"{_MAX_PROMPT_BYTES} bytes. Shorten the message and send it again."
             )
         cmd = [
             self.agy_path,
@@ -385,7 +459,7 @@ class AntigravityAdapter(BaseA2AAdapter):
             _warn_if_not_resumed(run.resumed_id, _conversation_id(event))
         text = _agent_delta(event)
         if text:
-            if run is not None:
+            if run is not None and (not self.file_output or text.strip()):
                 run.text_seen = True
             return StreamEvent(text=text)
         return None
