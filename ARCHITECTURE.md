@@ -368,7 +368,7 @@ saves the files and builds the prompt; the checks of the options and of the
 files are shared with image input (`_image_input.py`). Both `invoke` and `stream`
 run one streaming path, `_file_turn`, inside `_owned_stream`, so cancel,
 timeout and close can stop it while a caller holds a chunk. Text-only turns
-keep their own path.
+keep their own path unless file output is enabled.
 
 Each turn has a directory of its own, directly in the working directory:
 
@@ -413,6 +413,23 @@ The adapter does not detect a file that `agy` skipped. The run still exits 0
 and prints a notice on stderr, but its wording is undocumented and covers every
 tool, the agent may have read the file another way, and by then the reply is
 already streamed. The prompt asks the agent to say when it cannot read a file.
+
+### Antigravity file output
+
+`file_output=True` uses `_file_turn` for every message. The adapter creates
+the [shared outbox](#codex-file-output) under the context lock, after any
+input files. Its relative path and instruction follow the input list in the
+same `--print=` argument and count toward the byte limit. The prepared
+command is never logged. A resumed run that fails silently is not replayed.
+Direct calls share a lock for the conversation but have distinct task IDs.
+
+`agy` can end a step with just a newline. The adapter holds initial whitespace
+until a visible delta arrives, so a newline neither hides `result.response`
+nor turns a file-only response into text that bypasses output filtering.
+Collection requires a `SUCCESS` result and exit code zero. Without text,
+files or a skipped-file notice the turn fails. After cleanup and lock release,
+`stream()` sends the notice and `raw` parts; `invoke()` returns the joined
+deltas and notice as a string with `.files`.
 
 ### DeepSeek Harness SDK inline images
 
@@ -713,7 +730,7 @@ Each adapter extends `BaseA2AAdapter` with framework-specific logic:
 | `CrewAIAdapter` | `kickoff_async()` with sync fallback | No |
 | `ClaudeCodeAdapter` | `claude` subprocess + stream-json parsing and resume; optional outbox | Yes |
 | `CodexAdapter` | `codex exec --json` subprocess + thread resume | No |
-| `AntigravityAdapter` | `agy --output-format stream-json --print=<message>` subprocess + `--conversation` resume | Yes |
+| `AntigravityAdapter` | `agy --output-format stream-json --print=<message>` subprocess + `--conversation` resume; optional outbox | Yes |
 | `OpenClawAdapter` | Subprocess exec + JSON parse + cancel (kill); with `media_output`, public `https` media references become URL parts | No |
 | `HermesAdapter` | Gateway pattern: `SessionDB` + `AIAgent.run_conversation()` in a thread pool; requires Hermes on `PYTHONPATH`. A canceled run keeps its conversation's lock until its thread ends, so the next message waits, with no limit, for a tool call that has not returned | Yes (callback → queue) |
 | `OllamaAdapter` | Wraps `OllamaClient` HTTP client (`/api/chat`) | Yes (NDJSON streaming) |

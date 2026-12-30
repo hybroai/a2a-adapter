@@ -15,7 +15,7 @@ from pathlib import Path
 from tests.e2e.fake_agent import STATE, record_pids, start_tool
 
 CONVERSATION = "fake-agy-conversation"
-BLOCKING = ("agy-cancel", "agy-shutdown", "agy-file-cancel", "agy-file-shutdown")
+BLOCKING = ("agy-cancel", "agy-shutdown", "agy-file-cancel", "agy-file-shutdown", "agy-out-cancel")
 FILE_LINE = re.compile(r"^- (\.a2a-files-[^/\s]+/\d+\.\w+)$", re.MULTILINE)
 
 
@@ -40,6 +40,17 @@ def main() -> None:
         with open(STATE / "agy-file-dirs", "a") as record:
             record.write(f"{files[0].parent.resolve()}\n")
         reply = " ".join(hashlib.sha256(path.read_bytes()).hexdigest() for path in files)
+    if match := re.search(r"`(\.a2a-out-[^/`]+/files)`", args.prompt):
+        folder = Path(match[1])
+        reply = tag
+        data = files[0].read_bytes() if files else b"private-agy-export,17\n"
+        (folder / "report.csv").write_bytes(data)
+        if tag == "agy-export-only":
+            emit("step_update", step_update={"step_type": "agent_response", "text_delta": "\n"})
+            emit("result", result={"status": "SUCCESS", "conversation_id": CONVERSATION})
+            return
+        if tag == "agy-export-mixed":
+            (folder / "link").symlink_to(files[0].resolve())
     if tag == "agy-file-fail":
         private = f"{files[0].resolve()}: {files[0].read_text()}"
         print(private, file=sys.stderr, flush=True)

@@ -134,7 +134,8 @@ is only the agent's last message. What the agent says before it, such as "I'll c
 files.", is progress. If you ask for JSON only, the artifact holds the JSON and
 nothing else, as long as the agent ends with it.
 
-- With file output enabled for [Claude Code](adapters/claude-code.md#file-output),
+- With file output enabled for [Antigravity](adapters/antigravity.md#file-output),
+  [Claude Code](adapters/claude-code.md#file-output),
   [Codex](adapters/codex.md#file-output) or
   [DeepSeek Harness](adapters/deepseek-harness.md#file-output), inline files
   follow the final text in the same artifact, not in the status message.

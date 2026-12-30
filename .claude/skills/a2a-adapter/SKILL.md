@@ -40,6 +40,7 @@ a2a-adapter dsh --file-output                                 # files in replies
 a2a-adapter codex --port 9011
 a2a-adapter antigravity --port 9014
 a2a-adapter antigravity --file-input --file-mime-type text/csv  # inline text files, text required
+a2a-adapter antigravity --file-output                         # files in replies, trusted clients only
 a2a-adapter pi --port 9012
 a2a-adapter omp --port 9015
 a2a-adapter dsh --port 9013    # needs [deepseek-harness] and DEEPSEEK_API_KEY
@@ -77,6 +78,7 @@ serve_agent(adapter, host="127.0.0.1", port=9000) # Start A2A server
 | Codex returning files | `CodexAdapter(working_dir=..., file_output=True, cli_args=["--sandbox", "workspace-write"])` for trusted clients only |
 | Antigravity CLI (agy) | `AntigravityAdapter(working_dir=...)` |
 | Antigravity with inline text files | `AntigravityAdapter(working_dir=..., file_input=True)`, trusted clients and a nonblank text prompt |
+| Antigravity returning files | `AntigravityAdapter(working_dir=..., file_output=True)` with write access and trusted clients |
 | Pi coding agent | `PiAdapter(working_dir=...)` |
 | omp (oh-my-pi) coding agent | `OmpAdapter(working_dir=...)` |
 | DeepSeek Harness (dsh) | `DeepSeekHarnessAdapter(working_dir=...)` |

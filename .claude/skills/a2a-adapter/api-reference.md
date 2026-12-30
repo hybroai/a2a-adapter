@@ -175,7 +175,7 @@ codex = CodexAdapter(working_dir="/path/to/project")        # codex_path, cli_ar
                                                             # skip_git_check (needed outside a git repo), env_vars,
                                                             # file_input, file_mime_types, file_output
 agy = AntigravityAdapter(working_dir="/path/to/project")    # agy_path, cli_args, skip_permissions, env_vars,
-                                                            # file_input, file_mime_types
+                                                            # file_input, file_mime_types, file_output
 pi = PiAdapter(working_dir="/path/to/project")              # pi_command, model, model_provider,
                                                             # session_id, session_dir, enforce_single_context
 omp = OmpAdapter(working_dir="/path/to/project")            # omp_command, cli_args, model, approval_mode,
@@ -222,6 +222,13 @@ file_input=True)` or `a2a-adapter dsh --file-input`, with any model. Types,
 storage and limits are those of Antigravity below; images in the same message
 count towards the 10 files and 16 MiB. No PDFs: the SDK takes only text and
 images.
+
+**Antigravity file output**: `a2a-adapter antigravity --file-output` or
+`AntigravityAdapter(working_dir=".", file_output=True)`. Off by default;
+trusted clients and workspace write permission only. The outbox instruction
+counts toward the `--print=` byte limit. Uses the same limits as Codex.
+`stream()` yields text then `raw` parts after success; `invoke()` returns a
+string with `.files`. A skipped write need not cause `agy` to fail.
 
 **Antigravity text files**: `AntigravityAdapter(working_dir=".", file_input=True,
 file_mime_types=["text/csv"])` or `a2a-adapter antigravity --file-input
@@ -409,7 +416,7 @@ Agent-specific options:
 - **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
 - **`claude`:** `--file-input` (accept inline PDFs), `--file-mime-type` (restrict it to a type; today only `application/pdf`).
 - **`antigravity`, `codex`, `dsh`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
-- **`claude`, `codex`, `dsh`:** `--file-output` (return files from a private folder; requires write access).
+- **`antigravity`, `claude`, `codex`, `dsh`:** `--file-output` (return files from a private folder; requires write access).
 - **`pi`:** `--session-id` (one fixed session for one conversation; default: a session per conversation), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
 - **`omp`:** `--model`, `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`), `--session-dir`; `A2A_OMP_COMMAND` selects an omp source command. Session, mode, approval and provider flags after `--` are rejected (give `--model` as `provider/id`), as are a leading omp subcommand such as `acp` and a second `--`.
 - **`dsh`:** `--model`, `--provider`, `--profile`, `--dsh-home`, `--reasoning-effort`, `--max-tokens`, `--startup-timeout`. For images use `--provider deepseek-official --model deepseek-flash --image-input` and optionally repeat `--image-mime-type`.
