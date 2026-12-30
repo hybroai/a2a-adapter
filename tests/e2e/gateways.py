@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import sys
+import uuid
 from pathlib import Path
 
 import httpx
@@ -53,6 +54,14 @@ async def _sessions(client: httpx.AsyncClient) -> None:
     await expect_reply(client, "next", "previous: --help\n你好\n\nnext", context_id="Team")
 
 
+async def _two_at_once(client: httpx.AsyncClient) -> None:
+    async with asyncio.TaskGroup() as group:
+        for name in ("slow-a", "slow-b"):
+            context = f"{name}-{uuid.uuid4().hex[:8]}"
+            expected = f"previous: none\n\n{name}"
+            group.create_task(expect_reply(client, name, expected, context_id=context))
+
+
 async def _expect_media(
     client: httpx.AsyncClient,
     prompt: str,
@@ -89,6 +98,9 @@ async def scenario_openclaw(ws: Workspace) -> None:
             executable=_executable(ws, "openclaw"),
         )
 
+    gateway = ws.fake_state / "openclaw-gateway"  # exists while the fake Gateway runs
+    gateway.parent.mkdir(parents=True, exist_ok=True)
+    gateway.touch()
     async with Server(ws, args()) as server, client_for(server) as client:
         async with check("openclaw: JSON payloads preserve prompt and separate sessions"):
             modes = (await expect_card(client, streaming=False))["defaultOutputModes"]
@@ -98,8 +110,60 @@ async def scenario_openclaw(ws: Workspace) -> None:
             expect_parts(await send(client, "media-mixed"), [{"text": "chart:\n\ndone"}])
         async with check("openclaw: an error in a successful exit overrides visible payloads"):
             await expect_failure(client, "fail")
-        async with check("openclaw: cancel stops the CLI and its child"):
+        async with check("openclaw: conversations run at the same time in the Gateway"):
+            await _two_at_once(client)
+        async with check("openclaw: cancel stops the turn in the Gateway"):
+            await cancel_mid_run(ws, client, "hang", tag="openclaw-gateway-run")
+        async with check("openclaw: Ctrl+C stops the turn in the Gateway"):
+            pids_file = ws.fake_state / "pids" / "openclaw-gateway-run.json"
+            pids_file.unlink()
+            sent = asyncio.create_task(send(client, "hang"))
+            pids = await ws.pids("openclaw-gateway-run")
+            expect(await server.stop(), "server did not stop on SIGINT")
+            await asyncio.gather(sent, return_exceptions=True)
+            expect(not await ws.wait_dead(pids), "the turn outlived the server")
+
+    async with Server(ws, args("--timeout", "2")) as server, client_for(server) as client:
+        async with check("openclaw: a timeout stops the turn in the Gateway"):
+            pids_file.unlink()
+            sent = asyncio.create_task(send(client, "hang"))
+            pids = await ws.pids("openclaw-gateway-run")
+            error = status_text((await sent)["status"])
+            expect("timed out after 2.0 seconds" in error, f"unexpected error: {error!r}")
+            expect(not await ws.wait_dead(pids), "the turn outlived its timeout")
+        async with check("openclaw: without a Gateway the client is told what to do"):
+            gateway.unlink()
+            await expect_user_error(
+                client,
+                "hi",
+                "Could not reach OpenClaw's Gateway. Start it, or start this server with --local.",
+            )
+
+    async with Server(ws, args("--local")) as server, client_for(server) as client:
+        async with check("openclaw: --local needs no Gateway and runs one message at a time"):
+            await _two_at_once(client)
+        async with check("openclaw: --local cancel stops the CLI, its child and its tool"):
             await cancel_mid_run(ws, client, "hang", tag="openclaw-cancel")
+        async with check("openclaw: Ctrl+C starts no message that waits for its turn"):
+            (ws.fake_state / "pids" / "openclaw-cancel.json").unlink()
+            running = asyncio.create_task(send(client, "hang"))
+            pids = await ws.pids("openclaw-cancel")
+            waiting = asyncio.create_task(send(client, "late", context_id="late"))
+            await asyncio.sleep(0.3)
+            expect(await server.stop(), "server did not stop on SIGINT")
+            await asyncio.gather(running, waiting, return_exceptions=True)
+            expect(not await ws.wait_dead(pids), "the turn outlived the server")
+            expect(not (ws.fake_state / "openclaw" / "verify-late").exists(), "it was started")
+
+    async with Server(ws, args("--local")) as server, client_for(server) as client:
+        async with check("openclaw: --local next to a Gateway tells the client what to do"):
+            gateway.touch()
+            await expect_user_error(
+                client,
+                "hi",
+                "OpenClaw refused a --local run, usually because its Gateway or another OpenClaw "
+                "command is running. Stop it, or start this server without --local.",
+            )
 
     png = {"url": PNG, "mediaType": "image/png"}
     async with Server(ws, args("--media-output")) as server, client_for(server) as client:

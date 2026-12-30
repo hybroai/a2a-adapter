@@ -287,7 +287,8 @@ On POSIX, cancel, timeout, and shutdown stop the agent and everything it
 started (shells, MCP servers, tool processes). Finding tool processes that
 an agent runs outside its own process group needs `ps` from procps: slim Linux
 images may lack it (Debian package `procps`). Ctrl+C or closing the
-terminal stops running agents immediately.
+terminal stops running agents immediately; OpenClaw gets up to 5 seconds to stop
+its work in the Gateway.
 
 SIGTERM refuses new connections and lets in-flight requests and streams finish
 before the server exits. Messages that still wait for their turn also start
@@ -297,8 +298,9 @@ messages the shutdown can take several agent timeouts.
 
 There is no other limit: pass `timeout_graceful_shutdown` to `serve_agent` to
 set one, or send SIGINT (Ctrl+C) after the SIGTERM to stop the agents and end
-the server at once. A second SIGTERM also stops the running agents; with Pi and
-omp no waiting message starts after it. Give a process supervisor a stop timeout
+the server at once (with OpenClaw within about 5 seconds). A second SIGTERM also
+stops the running agents; with Pi, omp and OpenClaw no waiting message starts
+after it. Give a process supervisor a stop timeout
 that is long enough: after a SIGKILL nothing stops the agents. This applies to
 the CLI and `serve_agent`. If you serve `to_a2a()` with your own uvicorn,
 SIGTERM cuts streams without a final state.

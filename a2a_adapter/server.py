@@ -763,7 +763,7 @@ class _ReadyServer(uvicorn.Server):
     synchronous) runs inside the signal handler on Ctrl+C (SIGINT), on SIGHUP
     or on a second signal of any kind, at most once. CLI agents run in their own
     process group, so the terminal's Ctrl+C no longer reaches them; this hook
-    kills them so in-flight requests end and uvicorn can finish. A single
+    stops them so in-flight requests end and uvicorn can finish. A single
     SIGTERM keeps uvicorn's graceful drain; the lifespan's ``adapter.close()``
     stops the children afterwards.
 
@@ -927,8 +927,9 @@ def serve_agent(
             import string, not an app object.
 
     Ctrl+C or a terminal hangup stops running CLI agents (and everything they started)
-    immediately; SIGTERM lets in-flight requests and streams finish within
-    uvicorn's ``timeout_graceful_shutdown`` (default: no limit), then stops them.
+    immediately (OpenClaw within 5 seconds); SIGTERM lets in-flight requests and
+    streams finish within uvicorn's ``timeout_graceful_shutdown`` (default: no limit),
+    then stops them.
 
     Example:
         >>> from a2a_adapter import N8nAdapter, serve_agent

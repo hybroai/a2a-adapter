@@ -126,11 +126,23 @@ cancel, timeout, `close()` and shutdown kill the CLI's whole process group
 (shells, MCP servers, tool processes), not only the direct child, also when the
 CLI itself has already exited and left children in the group. A process
 that moves itself into a new session escapes the group, unless the adapter
-sets `_kill_detached_descendants` (Claude Code, Codex and Antigravity do, since
-those CLIs start each tool command outside their own group): on a kill it then
+sets `_kill_detached_descendants` (Claude Code, Codex, Antigravity and OpenClaw
+do, since those CLIs start tool commands outside their own group): on a kill it then
 stops the CLI's group, finds its descendants with `ps`, and kills those outside
 the group first. A process whose parent has already exited is not found.
-Windows still kills only the direct child. `PiAdapter` and `OmpAdapter`, which
+Windows still kills only the direct child.
+
+An adapter whose CLI works in another process sets `_stop_grace`, in seconds.
+`OpenClawAdapter` does, because OpenClaw's Gateway runs the turn, and goes on
+with it when the CLI is killed. The runtime then sends the CLI itself one SIGTERM
+(not its group: a launcher passes the signal on, and a second one would end the
+CLI early), waits up to that long for it to exit, and kills the process group
+after that. This covers cancel, timeout, `close()` and Ctrl+C; `tasks/cancel`
+returns once the CLI has exited. The timeout or interruption of a streaming run
+does not use it. A non-streaming run whose CLI is just starting when the adapter
+closes is stopped as well, in every CLI adapter.
+
+`PiAdapter` and `OmpAdapter`, which
 run their own long-lived process, spawn it the same way. Pi gets SIGTERM first
 (a cancel sends no `abort`), on which it closes its MCP servers and kills each
 command's own process group. A process that a command moved into another group
@@ -676,7 +688,7 @@ Three public functions:
 - **`to_a2a(adapter)`** — adapter → ASGI app (wires executor + handler + Starlette)
 - **`serve_agent(adapter, port)`** — `to_a2a()` + an in-process `uvicorn.Server`.
   Ctrl+C (or a terminal hangup, SIGHUP) stops running CLI agents and everything they started immediately
-  (`adapter.kill_children_now()` from the signal handler); SIGTERM lets
+  (`adapter.kill_children_now()` from the signal handler; a CLI with `_stop_grace` gets that long); SIGTERM lets
   in-flight requests and streams finish within uvicorn's graceful timeout (none
   by default), then the lifespan's `adapter.close()` stops what is left.
   sse-starlette would cut every stream on SIGTERM, so `_ReadyServer` hides the
@@ -797,7 +809,7 @@ Each adapter extends `BaseA2AAdapter` with framework-specific logic:
 | `ClaudeCodeAdapter` | `claude` subprocess + stream-json parsing and resume; optional outbox | Yes |
 | `CodexAdapter` | `codex exec --json` subprocess + thread resume | No |
 | `AntigravityAdapter` | `agy --output-format stream-json --print=<message>` subprocess + `--conversation` resume; optional outbox | Yes |
-| `OpenClawAdapter` | Subprocess exec + JSON parse + cancel (kill); with `media_output`, public `https` media references become URL parts | No |
+| `OpenClawAdapter` | `openclaw agent --json` subprocess; OpenClaw's Gateway runs the turn, and a cancel stops it there. With `local=True` the CLI runs the turn (`--local`), one at a time for the whole server. With `media_output`, public `https` media references become URL parts | No |
 | `HermesAdapter` | Gateway pattern: `SessionDB` + `AIAgent.run_conversation()` in a thread pool; requires Hermes on `PYTHONPATH`. A canceled run keeps its conversation's lock until its thread ends, so the next message waits, with no limit, for a tool call that has not returned | Yes (callback → queue) |
 | `OllamaAdapter` | Wraps `OllamaClient` HTTP client (`/api/chat`) | Yes (NDJSON streaming) |
 | `PiAdapter` | One `pi --mode rpc` process and session per conversation, kept open between turns; optional outbox | Yes (JSONL events) |

@@ -118,6 +118,22 @@ _PRIVATE_MEDIA_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".localdoma
 # (WHATWG "ends in a number"), e.g. 2130706433, 0x7f000001 or 127.1.
 _IPV4_NUMBER_LABEL_RE = re.compile(r"[0-9]+|0x[0-9a-f]*")
 _MEDIA_UNAVAILABLE = "OpenClaw returned media that A2A clients cannot access."
+_GATEWAY_UNREACHABLE = (
+    "Could not reach OpenClaw's Gateway. Start it, or start this server with --local."
+)
+_LOCAL_REFUSED = (
+    "OpenClaw refused a --local run, usually because its Gateway or another OpenClaw "
+    "command is running. Stop it, or start this server without --local."
+)
+# How OpenClaw begins its message about a turn that it did not start.
+_NOT_STARTED = {
+    "Gateway not reachable at ": _GATEWAY_UNREACHABLE,
+    "Cannot admit agent --local": _LOCAL_REFUSED,
+    "Another local OpenClaw command": _LOCAL_REFUSED,
+}
+# Seconds the CLI gets to stop its turn in the Gateway. It normally takes a
+# fraction of one; it tries for longer when the Gateway does not answer.
+_GATEWAY_STOP_GRACE = 5.0
 
 
 def _media_refs(payload: Dict[str, Any]) -> list[str] | None:
@@ -272,6 +288,33 @@ def _extract_openclaw_failure_message(
     return _all_payloads_failed(framework_output)
 
 
+def _openclaw_reply(output: Dict[str, Any]) -> Dict[str, Any]:
+    """The turn's reply in the CLI's JSON, in the form ``--local`` prints it.
+
+    The Gateway's reply holds it under ``result``, next to the ``status`` of
+    the run; one that did not succeed becomes an ``error``. An agent that
+    waited for its subagents answers a second time, in ``followUpPayloads``.
+    """
+    reply = dict(output)
+    result = output.get("result")
+    if isinstance(result, dict):
+        reply = dict(result)
+        if output.get("error"):
+            reply["error"] = output["error"]
+    status = output.get("status")
+    if isinstance(status, str) and status not in ("ok", "completed"):
+        # Last the summary: often it is only "failed".
+        summary = _openclaw_error_text(output.get("summary"))
+        reply["error"] = _extract_openclaw_failure_message(reply) or (
+            f"{status}: {summary}" if summary else f"the run ended with status {status}"
+        )
+    follow_up = output.get("followUpPayloads")
+    payloads = reply.get("payloads", [])
+    if isinstance(follow_up, list) and isinstance(payloads, list):
+        reply["payloads"] = payloads + follow_up
+    return reply
+
+
 def _extract_json_from_output(stdout_text: str) -> dict:
     """Extract JSON object from stdout that may contain prefix text.
 
@@ -355,10 +398,19 @@ def _context_session_id(prefix: str, context_id: str | None) -> str:
 class OpenClawAdapter(BaseA2AAdapter):
     """Adapter for OpenClaw agents via the CLI.
 
-    Wraps the ``openclaw agent --local --json`` command as a subprocess on
+    Wraps the ``openclaw agent --json`` command as a subprocess on
     BaseA2AAdapter's subprocess runtime, parses the JSON output, and returns
     the response text. The runtime tracks one process per task, so
-    ``cancel()`` kills only that task's child and the task ends as canceled.
+    ``cancel()`` stops only that task's child and the task ends as canceled.
+
+    OpenClaw's Gateway must be running: it runs the turns, with its own
+    environment and workspace. On cancel, timeout and shutdown the CLI gets a
+    SIGTERM and a few seconds to stop its turn there; a SIGKILL alone would
+    leave the turn running.
+
+    ``local=True`` runs each turn inside the CLI instead (``--local``), for an
+    OpenClaw without a Gateway. OpenClaw allows only one such run at a time and
+    none next to a Gateway, so turns of all conversations wait for each other.
 
     The prompt is written to the child's stdin (``--message-file -``) rather
     than passed in argv, so prompts larger than the OS argument limit work.
@@ -393,6 +445,9 @@ class OpenClawAdapter(BaseA2AAdapter):
 
     _rejects_attachments = True
 
+    # The CLI may run itself again in a session of its own, and so do its tools.
+    _kill_detached_descendants = True
+
     def __init__(
         self,
         session_id: str | None = None,
@@ -410,6 +465,7 @@ class OpenClawAdapter(BaseA2AAdapter):
         documentation_url: str | None = None,
         icon_url: str | None = None,
         media_output: bool = False,
+        local: bool = False,
     ) -> None:
         """Initialize the OpenClaw adapter.
 
@@ -423,7 +479,8 @@ class OpenClawAdapter(BaseA2AAdapter):
             cli_args: Extra arguments inserted after ``openclaw agent``.
             working_directory: Working directory for the subprocess.
                 Defaults to the current directory at construction time.
-            env_vars: Additional environment variables for the subprocess.
+            env_vars: Additional environment variables for the subprocess (the
+                Gateway does not see them).
             name: Optional agent name for AgentCard generation.
             description: Optional agent description for AgentCard generation.
             skills: Optional list of skill dicts for AgentCard generation.
@@ -434,6 +491,8 @@ class OpenClawAdapter(BaseA2AAdapter):
             media_output: Return media attached to OpenClaw's reply as A2A
                 URL parts and list the media types in the Agent Card's
                 output modes (default: False, text only).
+            local: Run turns inside the CLI, one at a time, instead of in
+                OpenClaw's Gateway (default: False). Needs the Gateway stopped.
         """
         if thinking not in VALID_THINKING_LEVELS:
             raise ValueError(
@@ -465,6 +524,8 @@ class OpenClawAdapter(BaseA2AAdapter):
         self._documentation_url = documentation_url
         self._icon_url = icon_url
         self.media_output = media_output
+        self.local = local
+        self._stop_grace = 0.0 if local else _GATEWAY_STOP_GRACE
 
     async def invoke(
         self, user_input: str, context_id: str | None = None, **kwargs
@@ -473,8 +534,19 @@ class OpenClawAdapter(BaseA2AAdapter):
         context = kwargs.get("context")
         key = self._context_id_to_session_id(context_id)
         task_id = context.task_id if context else key
-        async with self._get_context_lock(key):
+        # No session ID is empty, so "" is one lock for all local turns.
+        async with self._get_context_lock("" if self.local else key):
+            if self._closing:
+                raise RuntimeError("OpenClawAdapter is closed")
             return await self._run_subprocess(key, task_id, user_input=user_input)
+
+    def kill_children_now(self) -> None:
+        """Stop every running turn, and let no waiting message start another.
+
+        The server drains after Ctrl+C, and each stopped turn frees its lock.
+        """
+        self._closing = True
+        super().kill_children_now()
 
     def get_metadata(self) -> AdapterMetadata:
         """Return adapter metadata for AgentCard generation."""
@@ -497,7 +569,7 @@ class OpenClawAdapter(BaseA2AAdapter):
             self.openclaw_path,
             "agent",
             *self.cli_args,
-            "--local",
+            *(["--local"] if self.local else []),
             # The prompt goes through stdin (see CommandResult.stdin).
             "--message-file",
             "-",
@@ -519,6 +591,7 @@ class OpenClawAdapter(BaseA2AAdapter):
         parsed = _extract_json_from_output(stdout_text.strip())
         if not isinstance(parsed, dict):
             raise RuntimeError(f"OpenClaw returned unexpected JSON: {stdout_text[:200]}")
+        parsed = _openclaw_reply(parsed)
         failure = _extract_openclaw_failure_message(parsed)
         if failure:
             raise RuntimeError(f"OpenClaw reported a failure: {failure}")
@@ -575,13 +648,22 @@ class OpenClawAdapter(BaseA2AAdapter):
         return ParseResult(text="\n\n".join(texts), parts=tuple(parts))
 
     def _extract_error(self, stdout_text: str) -> str | None:
+        """The error of a failed run. Raises what the client can do if none was started."""
         try:
             parsed = _extract_json_from_output(stdout_text.strip())
         except RuntimeError:
             return None
         if not isinstance(parsed, dict):
             return None
-        return _extract_openclaw_failure_message(parsed, exit_failed=True)
+        # The CLI's own error, never the agent's output. A run ID means that the
+        # Gateway had accepted the turn, so it may have run.
+        if parsed.get("ok") is False and "runId" not in parsed:
+            message = _openclaw_error_text(parsed.get("error")) or ""
+            for start, advice in _NOT_STARTED.items():
+                if message.startswith(start):
+                    logger.warning("OpenClaw did not start a turn: %s", message)
+                    raise UserFacingError(advice)
+        return _extract_openclaw_failure_message(_openclaw_reply(parsed), exit_failed=True)
 
     def _binary_not_found_message(self) -> str:
         return (
