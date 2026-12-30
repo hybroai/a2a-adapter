@@ -61,8 +61,9 @@ You can also run `python examples/single_agent_client.py`.
 
 ## Bind address and auth
 
-`serve_agent()` binds `127.0.0.1` by default. To accept remote
-connections, bind all interfaces and require a token:
+`serve_agent()` binds `127.0.0.1` by default and accepts requests without
+credentials. To accept remote connections, bind all interfaces and require a
+token:
 
 ```python
 import os
@@ -75,7 +76,34 @@ On the CLI, use `--host 0.0.0.0` with `--auth-token`. Prefer
 every request except the Agent Card.
 
 Without a token on a non-loopback address, anyone who can reach the
-port can run the agent.
+port can run the agent (and `serve_agent()` logs a warning). On a shared
+multi-user machine, set `auth_token` even on `127.0.0.1` (or bind a Unix
+domain socket with restricted permissions), since other local users can reach
+loopback ports.
+
+### Single-tenant trust boundary
+
+`a2a-adapter` is a single-tenant wrapper around an underlying agent.
+`auth_token` is a single shared secret for one trust boundary (for example,
+one operator or a trusted upstream gateway or control plane), not multi-user
+authentication.
+
+Every caller who can access a server instance — whether unauthenticated or
+holding the shared `auth_token` — shares:
+
+- **One task namespace:** any caller can list (`ListTasks`), read (including
+  prompts in `history`, artifacts, and inline files), subscribe to, cancel, or
+  manage push configs for any task in the store.
+- **One conversation (`contextId`) namespace:** stateful adapters (such as
+  OpenClaw, Claude Code, Codex, Antigravity, Pi, omp, DeepSeek Harness, Hermes,
+  and LangGraph) key sessions by `contextId` without a per-caller prefix, so
+  two callers sending the same `contextId` share that underlying session.
+- **The agent's local environment:** CLI adapters run as one OS user in one
+  working directory with shared files, tools, and credentials.
+
+Multi-user authentication, per-caller authorization, and tenant isolation
+belong in an upstream service, reverse proxy, or control plane — which should
+also isolate `contextId`s or run separate `a2a-adapter` instances per tenant.
 
 ## Messages to a running task
 

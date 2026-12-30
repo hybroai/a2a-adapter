@@ -54,14 +54,21 @@ Your agent is now an A2A server at `http://localhost:9000`, with its Agent
 Card at `http://localhost:9000/.well-known/agent-card.json`. To mount it in an
 existing ASGI app instead, use `to_a2a(adapter)`.
 
-`serve_agent()` binds `127.0.0.1` by default. To accept remote connections,
-bind all interfaces and require a token:
+`serve_agent()` binds `127.0.0.1` by default without authentication. To accept
+remote connections, bind all interfaces and require a token:
 
 ```python
 import os
 
 serve_agent(adapter, host="0.0.0.0", auth_token=os.environ["A2A_AUTH_TOKEN"])
 ```
+
+`a2a-adapter` is a single-tenant wrapper: `auth_token` is one shared secret for
+a single trust boundary (one owner or a trusted upstream gateway), not
+multi-user auth. Every caller who can access the server shares one task and
+session namespace (including `ListTasks` and task history) and the agent's
+workspace. Handle multi-user authentication and tenant isolation in an upstream
+service or run separate instances per tenant.
 
 Push notifications are off by default. Most built-in adapters read only
 text; a message with a file is refused unless that adapter enables attachments.
@@ -168,6 +175,7 @@ fails, see [docs/troubleshooting.md](https://github.com/hybroai/a2a-adapter/blob
 - [Architecture](https://github.com/hybroai/a2a-adapter/blob/main/ARCHITECTURE.md) - SDK delegation, request flow, and internals
 - [Changelog](https://github.com/hybroai/a2a-adapter/blob/main/CHANGELOG.md) - release notes and migration history
 - [Contributing](https://github.com/hybroai/a2a-adapter/blob/main/CONTRIBUTING.md) - development setup and contribution guide
+- [Security Policy](https://github.com/hybroai/a2a-adapter/blob/main/SECURITY.md) - reporting vulnerabilities and trust boundary
 
 ## Star History
 

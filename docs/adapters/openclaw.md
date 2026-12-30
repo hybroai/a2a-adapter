@@ -31,7 +31,9 @@ serve_agent(adapter, port=9000)
 Each A2A context gets its own OpenClaw session. When the context id is
 valid as it is and the result fits in 64 characters, the session id is
 `<session_id>-<context_id>`. Otherwise it is a readable head plus a
-digest.
+digest. Session IDs are keyed only by `session_id` and `contextId` within the
+server's single trust boundary, so callers who share a server and `contextId`
+share that session (see [../server.md](../server.md#single-tenant-trust-boundary)).
 
 A saved session starts fresh on its next message in either of these
 cases:
