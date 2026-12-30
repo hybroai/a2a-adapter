@@ -206,7 +206,7 @@ Pi repeats a failed model request by itself. So an assistant message that ended
 with an error (`stopReason` in `message_end`) fails the task, also when text was
 already sent, unless Pi says something after it and that message ends well.
 Pi's `errorMessage` is part of the error, which only the server log shows by
-default; image mode drops it. Pi keeps running, and the adapter does not send
+default; image mode and file output drop it. Pi keeps running, and the adapter does not send
 the prompt again.
 
 A cancel that finds no running CLI queues a per-task marker; the executor
@@ -545,6 +545,33 @@ the lifetime of an image-enabled process. Pi and
 omp do not replay accepted turns. Their paused streams release resources on
 close before the generator is resumed.
 
+### Pi and omp RPC file output
+
+With `file_output=True`, `RpcPoolAdapter` runs each message under
+`_owned_stream`, whose one deadline covers queueing, startup, the turn and
+collection. A message that starts with `/` keeps the plain path: it must reach
+the agent unchanged. `_turn_input` creates the
+[shared outbox](#codex-file-output) once the turn holds its conversation's gate
+and a place, and appends the absolute path after the text (with images, after
+image preparation has replaced the text). `RpcFileTurn` holds what belongs to
+one message, since the process and its session go on to the next one.
+
+There is no process exit to wait for, so the agent's own end of the turn permits
+collection: Pi's `agent_settled` without `aborted`, or omp's completed
+`prompt_result` and, if the session was not settled then, its later settlement
+with no failed background run. The outbox is read before the gate is released.
+Without text, files or a skipped-file notice the turn fails. If Pi retried a
+failed model request and then ended well without new text, only a file counts as
+the answer; otherwise the error stands. Pi must have started the prompt:
+`handled` or `queued` closes the process. A cancel or timeout stops the
+owner, which ends the agent's turn and process before the outbox is removed, also
+while the caller is paused. Outbox, place and gate are released before `stream()`
+yields the notice and the `raw` parts; `invoke()` returns `AgentMessages` with
+`.files`. As in image mode, the process never reports or logs the agent's
+diagnostics, which could quote the prompt. The deadline also covers taking a
+failed request out of omp's session: at the deadline omp is closed instead, the
+task is reported as timed out, and the next start takes the request out.
+
 ### CLI session persistence and resume
 
 The saved session store keeps the 10,000 most recently used conversations and
@@ -734,8 +761,8 @@ Each adapter extends `BaseA2AAdapter` with framework-specific logic:
 | `OpenClawAdapter` | Subprocess exec + JSON parse + cancel (kill); with `media_output`, public `https` media references become URL parts | No |
 | `HermesAdapter` | Gateway pattern: `SessionDB` + `AIAgent.run_conversation()` in a thread pool; requires Hermes on `PYTHONPATH`. A canceled run keeps its conversation's lock until its thread ends, so the next message waits, with no limit, for a tool call that has not returned | Yes (callback → queue) |
 | `OllamaAdapter` | Wraps `OllamaClient` HTTP client (`/api/chat`) | Yes (NDJSON streaming) |
-| `PiAdapter` | One `pi --mode rpc` process and session per conversation, kept open between turns | Yes (JSONL events) |
-| `OmpAdapter` | One `omp --mode rpc` process and session per conversation, kept open between turns; the stdout reader drives each turn's state, one abort per turn, then a kill | Yes (JSONL events) |
+| `PiAdapter` | One `pi --mode rpc` process and session per conversation, kept open between turns; optional outbox | Yes (JSONL events) |
+| `OmpAdapter` | One `omp --mode rpc` process and session per conversation, kept open between turns; the stdout reader drives each turn's state, one abort per turn, then a kill; optional outbox | Yes (JSONL events) |
 | `DeepSeekHarnessAdapter` | One `deepseek-harness-sdk` runtime (`dsh` over stdio JSON-RPC) on a single worker thread; one durable session per `context_id`; streams each assistant message | Yes |
 | `DeepSeekHarnessHeadlessAdapter` | `dsh --profile headless` subprocess, task on stdin; stateless by design, every turn is a fresh dsh session | No |
 | `CallableAdapter` | Direct function call | Optional |

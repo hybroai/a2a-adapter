@@ -136,8 +136,9 @@ nothing else, as long as the agent ends with it.
 
 - With file output enabled for [Antigravity](adapters/antigravity.md#file-output),
   [Claude Code](adapters/claude-code.md#file-output),
-  [Codex](adapters/codex.md#file-output) or
-  [DeepSeek Harness](adapters/deepseek-harness.md#file-output), inline files
+  [Codex](adapters/codex.md#file-output),
+  [DeepSeek Harness](adapters/deepseek-harness.md#file-output),
+  [omp](adapters/omp.md#file-output) or [Pi](adapters/pi.md#file-output), inline files
   follow the final text in the same artifact, not in the status message.
 - Progress is sent as a `working` status with a message, and stays in the
   task's `history`. A push receiver gets it too.

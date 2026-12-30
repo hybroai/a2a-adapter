@@ -262,6 +262,97 @@ async def scenario_pi(ws: Workspace) -> None:
             expect(argv[argv.index("--session-id") + 1] == "mine", f"wrong session: {argv}")
 
 
+async def scenario_rpc_file_output(ws: Workspace) -> None:
+    """Pi and omp: the process outlives the turn, its outbox does not."""
+    for name in ("pi", "omp"):
+        await _rpc_output(ws, name)
+
+
+async def _rpc_output(ws: Workspace, name: str) -> None:
+    data = "item,qty\nprivate-rpc-export,17\n"
+    exported = {**raw_part(data.encode(), "text/csv"), "filename": "report.csv"}
+    ack, export = {"reply": {}}, {"export": {"report.csv": data}}
+    error = "private-rpc-error"
+    if name == "pi":
+        ending = [{"frame": SETTLED}]
+        failing = [{"frame": ended("error", error)}, *ending]
+    else:
+        ending = [{"result": {}}]
+        failing = [{"result": {"status": "error", "error": {"message": error}}}]
+    fake = FakeOmp(
+        ws.root / f"{name}-output",
+        {
+            "startup": {"no_ready": name == "pi"},
+            "prompts": {
+                "only": [ack, export, *ending],
+                "mixed": [
+                    ack,
+                    {"frame": START},
+                    {"delta": "checking"},
+                    export,
+                    {"export": {"nested": None}},
+                    {"frame": START},
+                    {"delta": "ready"},
+                    *ending,
+                ],
+                "fail": [ack, export, {"delta": "partial"}, *failing],
+                "slow": [ack, export, {"delta": "partial"}, {"until_abort": True}],
+                "*": [ack, {"delta": "ok"}, *ending],
+            },
+        },
+    )
+    sessions = ("--session-dir", str(ws.root / f"{name}-output-sessions"))
+    executable = rpc_executable(ws, fake)
+    args = cli_args(name, ws, "--file-output", *sessions, executable=executable, debug=True)
+
+    def files(task):
+        return [p for a in task.get("artifacts", []) for p in a["parts"] if "raw" in p]
+
+    async with Server(ws, args, fake.env) as server, client_for(server) as client:
+        async with check(f"{name}: a file without text survives GetTask"):
+            card = await expect_card(client, streaming=True)
+            expect("text/csv" in card["defaultOutputModes"], "missing file output mode")
+            task = await send(client, "only")
+            stored = await call(client, "GetTask", {"id": task["id"]})
+            for result in (task, stored):
+                expect(result["status"]["state"] == "TASK_STATE_COMPLETED", "export failed")
+                expect(not artifact_text(result), "unexpected text for file-only result")
+                expect(files(result) == [exported], "wrong file-only output")
+        context = task["contextId"]
+
+        async with check(f"{name}: a file follows the last message of a reused process"):
+            events: list = []
+            await stream(client, "mixed", events, context_id=context)
+            expect(final_status(events)["state"] == "TASK_STATE_COMPLETED", "stream failed")
+            text = "ready\n\n[Not sent: `nested` (not a regular file)]"
+            expect(streamed_text(events) == text, "wrong streamed reply or skipped-file notice")
+            updates = [e["artifactUpdate"] for _, e in events if "artifactUpdate" in e]
+            sent = [p for u in updates for p in u["artifact"]["parts"] if "raw" in p]
+            task_id = next(e["task"]["id"] for _, e in events if "task" in e)
+            stored = await call(client, "GetTask", {"id": task_id})
+            expect(sent == files(stored) == [exported], "wrong streamed file")
+            expect(stored["history"][-1]["parts"][0]["text"] == "checking", "lost progress")
+            expect(not files(await expect_reply(client, "plain", "ok", context_id=context)), "old")
+            expect(len(fake.pids) == 1, f"expected one process: {fake.pids}")
+
+        async with check(f"{name}: filtered, failed and canceled turns send no files"):
+            filtered = await send(client, "mixed", accepted_output_modes=["image/png"])
+            expect(filtered["status"]["state"] == "TASK_STATE_COMPLETED", "filter failed")
+            expect(not files(filtered), "sent a file the client does not accept")
+            failed = await send(client, "fail")
+            expect(failed["status"]["state"] == "TASK_STATE_FAILED", "success after failure")
+            expect(not files(failed), "failed turn returned a file")
+            await cancel_mid_stream(ws, client, "slow", context_id=context)
+            expect(not await ws.wait_dead([fake.pids[0]]), "the process survived the cancel")
+            expect(not list(ws.cwd.glob(".a2a-out-*")), "outbox left behind")
+            await expect_reply(client, "after cancel", "ok", context_id=context)
+
+    async with check(f"{name}: output data and outbox paths stay out of the debug log"):
+        log = server.log_path.read_text(errors="replace")
+        for private in (".a2a-out-", "private-rpc-export", error, exported["raw"]):
+            expect(bool(log) and private not in log, "private output in debug log")
+
+
 async def scenario_antigravity(ws: Workspace) -> None:
     script = ws.root / "fake_agy.py"
     script.symlink_to(Path(__file__).with_name("fake_agy.py"))
