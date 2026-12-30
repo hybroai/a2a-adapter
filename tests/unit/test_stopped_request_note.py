@@ -215,7 +215,7 @@ async def test_a_message_with_an_image_carries_the_note(adapter, sent, monkeypat
     monkeypatch.setattr(
         _image_input,
         "extract_image_input",
-        lambda *_: _image_input.ImageInput((_image_input.InlineImage(b"x", "image/png"),)),
+        lambda *_, **__: _image_input.ImageInput((_image_input.InlineImage(b"x", "image/png"),)),
     )
     await run(adapter, "cancel")
     parts = [Part(text="look"), Part(raw=b"x", media_type="image/png")]

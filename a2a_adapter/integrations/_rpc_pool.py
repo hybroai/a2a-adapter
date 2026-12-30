@@ -10,18 +10,26 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 from abc import abstractmethod
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import aclosing, asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from itertools import islice
 from typing import Any
 from uuid import uuid4
 
 from a2a.types import Part
 
+from .._file_input import FILE_SUFFIXES, prompt_with_files, staged_files
 from .._file_output import Outbox, outbox
-from .._image_input import RpcTurnGate, starts_with_slash_command
+from .._image_input import (
+    ImageInputPolicy,
+    RpcTurnGate,
+    allowed_types,
+    has_attachments,
+    starts_with_slash_command,
+)
 from ..base_adapter import AgentMessages, BaseA2AAdapter
 
 logger = logging.getLogger(__name__)
@@ -37,19 +45,20 @@ def digest_name(context_id: str | None) -> str:
 
 
 class RpcFileTurn:
-    """One delivery, never shared with the next prompt on the same process."""
+    """A turn with files in or an outbox; never shared with the next prompt on the process."""
 
     def __init__(self, task_id: str) -> None:
         self.task_id = task_id
         self.deadline: float
-        self.box: Outbox
+        self.box: Outbox | None = None  # only with file_output
         self.has_text = False
         self.files: list[Part] = []
         self.note = ""
 
     async def collect(self) -> bool:
         """After settlement, decide whether this turn has an answer."""
-        self.files, self.note = await self.box.collect()
+        if self.box is not None:
+            self.files, self.note = await self.box.collect()
         if self.has_text and self.note:
             self.note = "\n\n" + self.note
         return self.has_text or bool(self.files or self.note)
@@ -69,12 +78,23 @@ class RpcPoolAdapter(BaseA2AAdapter):
     _MAX_IDLE = 4
     _IDLE_SECONDS: float = 600
 
-    def __init__(self, working_dir: str, file_output: bool) -> None:
+    _image_policy: ImageInputPolicy
+
+    def __init__(
+        self,
+        working_dir: str,
+        file_input: bool,
+        file_mime_types: Sequence[str] | None,
+        file_output: bool,
+    ) -> None:
         # Not super().__init__(): that sets up the one-process-per-message runtime.
         if not isinstance(file_output, bool):
             raise ValueError("file_output must be a boolean.")
         if file_output and not working_dir:
             raise ValueError("file_output requires a working_dir.")
+        self._file_types = allowed_types("file", file_input, file_mime_types, FILE_SUFFIXES)
+        if self._file_types and not working_dir:
+            raise ValueError("file_input requires a working_dir.")
         self.working_dir = working_dir
         self.file_output = file_output
         self._owned_turns: dict[str, asyncio.Task[None]] = {}
@@ -129,8 +149,10 @@ class RpcPoolAdapter(BaseA2AAdapter):
             self._tasks[context.task_id] = conversation
         self._forget_old_conversations()
         try:
+            attached = self._file_types and has_attachments(context)
             # Never change a slash command or consume a pending stopped-request note.
-            if not self.file_output or starts_with_slash_command(user_input):
+            # With attachments the gate refuses one.
+            if not attached and (not self.file_output or starts_with_slash_command(user_input)):
                 async with aclosing(conversation.stream(user_input, context_id, context)) as chunks:
                     async for chunk in chunks:
                         yield chunk
@@ -156,7 +178,7 @@ class RpcPoolAdapter(BaseA2AAdapter):
             async with aclosing(self._owned_stream(output.task_id, run)) as chunks:
                 async for chunk in chunks:
                     yield chunk
-            # The conversation gate, pool place and outbox are all released now.
+            # The conversation gate, pool place and the turn's folders are all released now.
             if output.note:
                 yield output.note
             for part in output.files:
@@ -175,16 +197,26 @@ class RpcPoolAdapter(BaseA2AAdapter):
         text: str,
         output: RpcFileTurn | None,
     ) -> AsyncIterator[tuple[str, tuple[dict[str, str], ...], float | None]]:
-        async with gate.enter(task_id, context, self._image_policy, text, self.timeout) as prepared:
+        async with (
+            gate.enter(
+                task_id, context, self._image_policy, text, self.timeout, self._file_types
+            ) as (text, images, files, deadline),
+            AsyncExitStack() as stack,
+        ):
             if output is None:
-                yield prepared
+                yield text, images, deadline
                 return
-            # Image preparation replaces user_input with the original message text.
-            # Append the instruction only afterwards, and only once we have a place.
-            text, images, _ = prepared
-            async with outbox(self.working_dir) as box:
-                output.box = box
-                yield text + box.absolute_instruction, images, output.deadline
+            # The gate replaces user_input with the original message text. Append to it
+            # only afterwards, and write files only once we have a place.
+            if files:
+                names = await stack.enter_async_context(staged_files(files, self.working_dir))
+                # Absolute, since a session can have moved to another working directory.
+                root = os.path.abspath(self.working_dir)
+                text = prompt_with_files(text, [os.path.join(root, name) for name in names])
+            if self.file_output:
+                output.box = await stack.enter_async_context(outbox(self.working_dir))
+                text += output.box.absolute_instruction
+            yield text, images, output.deadline
 
     def _enter(self, context_id: str | None) -> Any:
         """Find or make the conversation of a message; it is now the last one used."""

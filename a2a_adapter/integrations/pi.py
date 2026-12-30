@@ -146,7 +146,7 @@ class PiRpcProcess:
         startup_timeout: float = 30,
         cancel_grace_timeout: float = 10,
         image_mode: bool = False,
-        file_output: bool = False,
+        file_mode: bool = False,
         stdout_limit: int | None = None,
         max_input_bytes: int = _DEFAULT_IMAGE_INPUT_LIMIT,
     ) -> None:
@@ -168,8 +168,8 @@ class PiRpcProcess:
         self.timeout = timeout
         self.startup_timeout = startup_timeout
         self.cancel_grace_timeout = cancel_grace_timeout
-        self._private_errors = image_mode or file_output
-        self._file_output = file_output
+        self._private_errors = image_mode or file_mode
+        self._file_mode = file_mode
         self.stdout_limit = stdout_limit or (
             _IMAGE_STDOUT_LIMIT if image_mode else 10 * 1024 * 1024
         )
@@ -352,8 +352,8 @@ class PiRpcProcess:
         image_turn = bool(images)
         image_state = _ImageTurn(len(images), deadline) if image_turn else None
         loop = asyncio.get_running_loop()
-        # Only a turn with an outbox or images has a deadline; a slash command has neither.
-        has_outbox = self._file_output and deadline is not None
+        # Only a turn with files, an outbox or images has a deadline; a slash command has none.
+        file_turn = self._file_mode and deadline is not None
         self._turn_active = True
         self.run_started = False
         self.retried_error = None
@@ -388,7 +388,7 @@ class PiRpcProcess:
                                 "Pi queued the image prompt instead of running it."
                             )
                         raise PiImageInputError("Pi did not confirm starting the image prompt.")
-                elif has_outbox and disposition in ("queued", "handled"):
+                elif file_turn and disposition in ("queued", "handled"):
                     await self.close()
                     raise PiCommandError("Pi did not start the file request.")
                 accepted = True
@@ -463,9 +463,9 @@ class PiRpcProcess:
                             ended_well = error is None
                             turn_error = error or turn_error
                     elif event_type == "agent_settled":
-                        if has_outbox and event.get("aborted"):
+                        if file_turn and event.get("aborted"):
                             raise PiTurnAbortedError("Pi turn was aborted")
-                        if has_outbox and ended_well:
+                        if file_turn and ended_well:
                             self.retried_error = turn_error
                         elif turn_error:
                             raise turn_error
@@ -842,6 +842,11 @@ class PiAdapter(RpcPoolAdapter):
     command: Pi would answer that request again. After a turn that failed while Pi went
     on running, the note says that the previous request failed.
 
+    ``file_input=True`` accepts inline text files next to a text prompt, with any
+    model. They are saved in a private folder in ``working_dir`` for the turn, and Pi
+    gets their paths, so it needs a tool that reads files. ``file_mime_types`` limits
+    the types. Enable only for trusted clients: a file can hold instructions.
+
     ``file_output=True`` returns files placed in the turn's private outbox
     after Pi settles. Enable only for trusted clients with workspace write access.
 
@@ -872,6 +877,8 @@ class PiAdapter(RpcPoolAdapter):
         icon_url: str | None = None,
         image_input: bool = False,
         image_mime_types: Sequence[str] | None = None,
+        file_input: bool = False,
+        file_mime_types: Sequence[str] | None = None,
         file_output: bool = False,
         _rpc_factory: Callable[[], PiRpcProcess] | None = None,
     ) -> None:
@@ -881,7 +888,7 @@ class PiAdapter(RpcPoolAdapter):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
         if "--" in (cli_args or []):
             raise ValueError("cli_args must not contain '--'")
-        super().__init__(working_dir, file_output)
+        super().__init__(working_dir, file_input, file_mime_types, file_output)
         self._image_policy = ImageInputPolicy(image_input, image_mime_types)
         if image_input:
             _validate_pi_image_args(cli_args or ())
@@ -921,7 +928,7 @@ class PiAdapter(RpcPoolAdapter):
             name=self._name or "Pi",
             description=self._description or "Pi coding agent",
             streaming=True,
-            input_modes=["text", *self._image_policy.mime_types],
+            input_modes=["text", *self._image_policy.mime_types, *self._file_types],
             output_modes=["text", *OUTPUT_TYPES] if self.file_output else ["text"],
             skills=self._skills,
             provider=self._provider,
@@ -953,7 +960,7 @@ class PiAdapter(RpcPoolAdapter):
             startup_timeout=self.startup_timeout,
             cancel_grace_timeout=self.cancel_grace_timeout,
             image_mode=self._image_policy.enabled,
-            file_output=self.file_output,
+            file_mode=self.file_output or bool(self._file_types),
         )
 
 

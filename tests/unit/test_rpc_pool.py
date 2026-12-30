@@ -201,7 +201,7 @@ async def world(request, tmp_path, monkeypatch):
     monkeypatch.setattr(
         _image_input,
         "extract_image_input",
-        lambda *_: _image_input.ImageInput((_image_input.InlineImage(b"x", "image/png"),)),
+        lambda *_, **__: _image_input.ImageInput((_image_input.InlineImage(b"x", "image/png"),)),
     )
     yield world
     for gate in (world.start_gate, world.close_gate):

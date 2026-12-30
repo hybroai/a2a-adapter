@@ -300,7 +300,7 @@ async def await_image_worker(worker: asyncio.Future[_T]) -> _T:
 
 
 class RpcTurnGate:
-    """Serialize RPC turns. Image queueing and preparation are interruptible.
+    """Serialize RPC turns. Queueing and preparing attachments are interruptible.
 
     ``place`` returns the context manager of a turn's place among the running
     ones. It is entered after the lock, so a queued turn takes no place.
@@ -331,26 +331,34 @@ class RpcTurnGate:
         policy: ImageInputPolicy,
         text: str,
         timeout: float | None,
-    ) -> AsyncIterator[tuple[str, tuple[dict[str, str], ...], float | None]]:
+        file_types: Sequence[str] = (),
+    ) -> AsyncIterator[
+        tuple[str, tuple[dict[str, str], ...], list[tuple[str, bytes]], float | None]
+    ]:
+        """Yield the turn's text, image blocks, files as ``(media type, bytes)`` and deadline."""
         if not has_attachments(context):
             async with self._lock, self._place():
-                yield text, (), None
+                yield text, (), [], None
             return
-        if not policy.enabled:
+        if not policy.enabled and not file_types:
             raise UserFacingError(NO_ATTACHMENTS)
         if self._closed:
             raise RuntimeError("Adapter is closed")
         deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
         text = message_text_for_images(context)
         if starts_with_slash_command(text):
-            raise UserFacingError("Image requests cannot start with a slash command.")
+            kind = "File" if file_types else "Image"
+            raise UserFacingError(f"{kind} requests cannot start with a slash command.")
 
-        def encode() -> tuple[dict[str, str], ...]:
-            message = extract_image_input(context, policy)
+        def encode() -> tuple[tuple[dict[str, str], ...], list[tuple[str, bytes]]]:
+            message = extract_image_input(context, policy, file_types=file_types)
             assert message is not None
-            return image_content_blocks(message)
+            files = [(p.media_type, p.data) for p in message.parts if isinstance(p, InlineFile)]
+            if files and not text.strip():
+                raise UserFacingError("Send a text prompt alongside files.")
+            return image_content_blocks(message), files
 
-        async def prepare() -> tuple[dict[str, str], ...]:
+        async def prepare() -> tuple[tuple[dict[str, str], ...], list[tuple[str, bytes]]]:
             async with asyncio.timeout_at(deadline):
                 # Queue before decoding: only running turns retain encoded images.
                 await stack.enter_async_context(self._lock)
@@ -363,7 +371,7 @@ class RpcTurnGate:
             task = asyncio.create_task(prepare())
             self._pending[task_id] = task
             try:
-                images = await task
+                images, files = await task
             except asyncio.CancelledError:
                 caller = asyncio.current_task()
                 if caller is not None and caller.cancelling():
@@ -375,7 +383,7 @@ class RpcTurnGate:
                 raise AgentTimeoutError(f"Command timed out after {timeout} seconds") from None
             finally:
                 self._pending.pop(task_id, None)
-            yield text, images, deadline
+            yield text, images, files, deadline
 
 
 def _decode_error(image: InlineImage, policy: ImageInputPolicy) -> str | None:

@@ -10,7 +10,7 @@ The result is Pi's last message; earlier ones are sent as progress. See
 Pi repeats a failed model request by itself. If it still gets no answer, the
 task fails, also when Pi had already said something. The client gets a generic
 error. Pi's own message, which can hold provider URLs, goes to the server log;
-with image input or file output on it is left out there too.
+with image, file input or file output on it is left out there too.
 
 ## CLI
 
@@ -51,6 +51,71 @@ Pi receives text joined by newlines first, then images, and accepts
 image-only messages. Shared limits and failure cases are in
 [../images.md](../images.md).
 
+## Text files
+
+File input is off by default. With `--file-input`, a message can carry text
+files next to its text. It works with any model and does not need `[images]`:
+
+```bash
+a2a-adapter pi --file-input
+a2a-adapter pi --file-input --file-mime-type text/x-patch --file-mime-type text/x-log
+```
+
+The same in Python, and the parts an A2A client would send:
+
+```python
+from pathlib import Path
+from a2a.types import Part
+from a2a_adapter import PiAdapter
+
+pi = PiAdapter(
+    working_dir=".", file_input=True, file_mime_types=["text/x-patch", "text/x-log"]
+)
+parts = [
+    Part(text="Does the patch fix the error in the log?"),
+    Part(raw=Path("fix.patch").read_bytes(), media_type="text/x-patch"),
+    Part(raw=Path("server.log").read_bytes(), media_type="text/x-log"),
+]
+```
+
+Without a type list, all supported types are accepted: `text/plain`,
+`text/markdown`, `text/csv`, `application/json`, `text/x-log`, `text/x-diff`,
+and `text/x-patch`. The Agent Card lists the enabled ones. With
+`--image-input` as well, one message can hold both.
+
+Send at most 10 files, 3 MiB each and 16 MiB in total before base64. Images
+count towards the 10 and the 16 MiB. Files must be valid UTF-8 without NUL
+bytes. The message must include nonblank text that does not start with `/`.
+URLs, other types, and invalid files fail the whole message before it reaches
+Pi.
+
+For each message the adapter saves the files in a new private directory,
+`.a2a-files-<random>`, in the working directory, adds their paths to the
+prompt, and removes the directory when the turn ends, including after an
+error, cancellation, or timeout. The working directory must be writable for
+the server. Git ignores the directory, and your own `.gitignore` is not
+changed. For a message with files, `--timeout` also covers waiting for the
+conversation's earlier messages and for a free place.
+
+Before you turn this on:
+
+- A file can hold instructions the agent follows. Enable it only for clients
+  you trust.
+- Pi needs a tool that reads files. Its `read` tool is on unless you changed the
+  tools, for example with `--no-tools`.
+- Pi does not see your filenames, so refer to files by their order ("the
+  second file"). If it cannot read one, the adapter does not notice; the prompt
+  asks Pi to say so.
+- The files exist only for that one message. Send a file again if a later
+  message needs it.
+- Another conversation or program working in the same directory can read the
+  files while the turn runs. Pi can keep what it read in its session after
+  the files are gone.
+- If the server is killed with `kill -9`, or the removal fails, a
+  `.a2a-files-*` directory can stay behind. Delete it when no server is running.
+- Pi's own error messages, which can quote the request, are left out of the
+  server log.
+
 ## File output
 
 Use this only for **trusted clients**. A client can ask Pi to copy
@@ -62,8 +127,8 @@ a2a-adapter pi --file-output
 ```
 
 In Python, use `PiAdapter(working_dir=".", file_output=True)`.
-File output is off by default and independent of `--image-input`. It does
-not require the images extra.
+File output is off by default and independent of `--file-input` and
+`--image-input`. It does not require the images extra.
 
 Ask, for example, "Export this table as report.csv." The adapter tells
 Pi to put files for you in a private, git-ignored folder for this

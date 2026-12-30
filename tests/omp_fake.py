@@ -39,7 +39,8 @@ string ``"$PROMPT"`` is replaced by the current prompt id), ``result``
 ``sleep``, ``wait`` (a command matching the given keys, received after the
 current prompt), ``until_abort`` (end the script once an abort arrives),
 ``until_file`` (wait until the named file exists in ``$OMP_FAKE_DIR``),
-``export`` (files, by name, for the outbox the prompt names; ``null`` makes a
+``read_files`` (a delta with the suffix and a digest of each file the prompt
+lists), ``export`` (files, by name, for the outbox the prompt names; ``null`` makes a
 folder), ``hang``, ``exit``, ``batch`` (the frames of the inner actions in one write),
 ``spawn_detached`` / ``spawn_inherit`` (a 60 s sleep in a session of its
 own, with its pid written to the named file; ``spawn_inherit`` keeps the
@@ -53,6 +54,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -262,6 +264,16 @@ class _Fake:
             return [self.response(self.abort_id, "abort", **fields)]
         return []
 
+    def _attached(self, start: int) -> str:
+        """Read the files the prompt lists, as an agent whose session moved elsewhere would."""
+        paths = re.findall(r"^- (.*\.a2a-files-.*)$", self.received[start - 1]["message"], re.M)
+        if not paths or not all(os.path.isabs(path) for path in paths):
+            raise ValueError("Expected absolute paths of attached files")
+        return " ".join(
+            f"{Path(path).suffix}:{hashlib.sha256(Path(path).read_bytes()).hexdigest()[:12]}"
+            for path in paths
+        )
+
     def run(self, actions: list[dict[str, Any]], prompt_id: str | None, start: int) -> None:
         for action in actions:
             if "batch" in action:
@@ -281,6 +293,8 @@ class _Fake:
                         (path / name).mkdir()
                     else:
                         (path / name).write_bytes(text.encode())
+            elif "read_files" in action:
+                self.emit(self._frames({"delta": self._attached(start)}, prompt_id))
             elif "sleep" in action:
                 time.sleep(action["sleep"])
             elif "wait" in action:
@@ -355,7 +369,11 @@ class _Fake:
         if kind == "prompt":
             prompts = self.scenario.get("prompts", {})
             message = command.get("message")
-            key = message.partition("\n\nIf the user should get a file from you,")[0]
+            key = re.split(
+                r"\n\n(?:The user attached these files|If the user should get a file from you),",
+                message,
+                maxsplit=1,
+            )[0]
             actions = prompts.get(key, prompts.get("*", _DEFAULT_PROMPT))
             with self.cond:
                 self.prompt_id = request_id

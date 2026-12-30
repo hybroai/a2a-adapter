@@ -353,6 +353,88 @@ async def _rpc_output(ws: Workspace, name: str) -> None:
             expect(bool(log) and private not in log, "private output in debug log")
 
 
+async def scenario_rpc_files(ws: Workspace) -> None:
+    """Pi and omp: text files reach the agent, and are gone before its process is."""
+    for name in ("pi", "omp"):
+        await _rpc_files(ws, name)
+
+
+async def _rpc_files(ws: Workspace, name: str) -> None:
+    marker, error = "private-rpc-file", "private-rpc-error"
+    data = f"a,b\n{marker},1\n".encode()
+    csv, digest = raw_part(data, "text/csv"), f".csv:{hashlib.sha256(data).hexdigest()[:12]}"
+    ack, read = {"reply": {}}, {"read_files": True}
+    if name == "pi":
+        ending = [{"frame": SETTLED}]
+        failing = [{"frame": ended("error", error)}, *ending]
+    else:
+        ending = [{"result": {}}]
+        failing = [{"result": {"status": "error", "error": {"message": error}}}]
+    fake = FakeOmp(
+        ws.root / f"{name}-files",
+        {
+            "startup": {"no_ready": name == "pi"},
+            "prompts": {
+                "read": [ack, read, *ending],
+                "fail": [ack, read, {"stderr": error}, *failing],
+                "slow": [ack, read, {"until_abort": True}],
+                "*": [ack, {"delta": "ok"}, *ending],
+            },
+        },
+    )
+    sessions = ("--session-dir", str(ws.root / f"{name}-files-sessions"))
+    executable = rpc_executable(ws, fake)
+    args = cli_args(name, ws, "--file-input", *sessions, executable=executable, debug=True)
+
+    async def expect_removed() -> None:
+        # CancelTask can publish its terminal status before the invocation has cleaned up.
+        async with asyncio.timeout(5):
+            while list(ws.cwd.glob(".a2a-files-*")):
+                await asyncio.sleep(0.02)
+
+    async with Server(ws, args, fake.env) as server, client_for(server) as client:
+        async with check(f"{name}: text files reach a reused process and are removed"):
+            modes = (await expect_card(client, streaming=True))["defaultInputModes"]
+            expect(modes[0] == "text" and len(modes) == 8, f"input modes: {modes}")
+            await expect_reply(client, [{"text": "read"}, csv], digest, context_id="files")
+            await expect_removed()
+            await expect_stream(client, [csv, {"text": "read"}], digest, context_id="files")
+            await expect_removed()
+            await expect_reply(client, "plain", "ok", context_id="files")
+            expect(len(fake.pids) == 1, f"expected one process: {fake.pids}")
+
+        async with check(f"{name}: a refused, failed or canceled file turn leaves no files"):
+            sent = len(fake.received("prompt"))
+            refused = await send(client, [{"text": "read"}, raw_part(b"%PDF-", "application/pdf")])
+            expect("unsupported file MIME" in status_text(refused["status"]), f"{refused}")
+            expect(len(fake.received("prompt")) == sent, "a refused message reached the agent")
+            failed = await send(client, [{"text": "fail"}, csv], context_id="files")
+            expect(failed["status"]["state"] == "TASK_STATE_FAILED", "success after failure")
+            await expect_removed()
+            pid = fake.pids[0]
+            await cancel_mid_stream(ws, client, [{"text": "slow"}, csv], context_id="files")
+            expect(not await ws.wait_dead([pid]), "the process survived the cancel")
+            await expect_removed()
+            await expect_reply(client, "after cancel", "ok", context_id="files")
+
+        async with check(f"{name}: stopping the server mid-turn removes the files"):
+            running = asyncio.create_task(stream(client, [{"text": "slow"}, csv], []))
+            try:
+                async with asyncio.timeout(5):
+                    while not list(ws.cwd.glob(".a2a-files-*/0.csv")):
+                        await asyncio.sleep(0.02)
+            finally:
+                running.cancel()
+                await asyncio.gather(running, return_exceptions=True)
+            expect(await server.stop(), "server did not stop on SIGINT")
+            expect(not list(ws.cwd.glob(".a2a-files-*")), "files left after the shutdown")
+
+    async with check(f"{name}: file data and paths stay out of the debug log"):
+        log = server.log_path.read_text(errors="replace")
+        for private in (".a2a-files-", marker, error, csv["raw"]):
+            expect(bool(log) and private not in log, "private input in debug log")
+
+
 async def scenario_antigravity(ws: Workspace) -> None:
     script = ws.root / "fake_agy.py"
     script.symlink_to(Path(__file__).with_name("fake_agy.py"))

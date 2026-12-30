@@ -260,6 +260,8 @@ size fails the task:
 - DeepSeek Harness text files:
   [adapters/deepseek-harness.md](adapters/deepseek-harness.md#text-files)
 - Antigravity text files: [adapters/antigravity.md](adapters/antigravity.md)
+- Pi text files: [adapters/pi.md](adapters/pi.md#text-files)
+- omp text files: [adapters/omp.md](adapters/omp.md#text-files)
 - `N8nAdapter(multimodal_mode=True)`: [adapters/n8n.md](adapters/n8n.md)
 - An adapter you write directly on `BaseA2AAdapter` receives every
   message and can read the files from `kwargs["context"].message.parts`.
