@@ -2,6 +2,8 @@ version: 2
 updates:
   - package-ecosystem: "uv"
     directory: "/"
+    # Never change the published ranges in pyproject.toml.
+    versioning-strategy: "lockfile-only"
     schedule:
       interval: "weekly"
     cooldown:
