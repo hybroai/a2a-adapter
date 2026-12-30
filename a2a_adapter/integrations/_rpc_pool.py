@@ -211,8 +211,8 @@ class RpcPoolAdapter(BaseA2AAdapter):
             if files:
                 names = await stack.enter_async_context(staged_files(files, self.working_dir))
                 # Absolute, since a session can have moved to another working directory.
-                root = os.path.abspath(self.working_dir)
-                text = prompt_with_files(text, [os.path.join(root, name) for name in names])
+                paths = [os.path.abspath(os.path.join(self.working_dir, name)) for name in names]
+                text = prompt_with_files(text, paths)
             if self.file_output:
                 output.box = await stack.enter_async_context(outbox(self.working_dir))
                 text += output.box.absolute_instruction

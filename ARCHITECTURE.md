@@ -231,8 +231,8 @@ in the same artifact.
 ### Claude Code inline images and PDFs
 
 `ClaudeCodeAdapter` reads the original `context.message.parts` only when
-attachments are present. `image_input` and `file_input` turn on images and PDFs
-separately. The optional `images` extra supplies Pillow for images; the
+attachments are present. `image_input` turns on images, `file_input` PDFs and
+[text files](#claude-code-text-files). The optional `images` extra supplies Pillow for images; the
 shared policy checks MIME, count, bytes, dimensions and static image data
 before the first CLI call. The same MIME set drives the default Agent Card.
 A prebuilt card or skill may advertise fewer image types, not more; narrowing
@@ -249,7 +249,7 @@ later turn of the session fail.
 
 Both `invoke` and `stream` use one streaming subprocess path for attachments.
 It sends one ordered user message on stdin with `--input-format stream-json`,
-then EOF. No file or prompt argument is created. The wire reference is
+then EOF. No prompt argument is created, and no file for an image or a PDF. The wire reference is
 the [Python Agent SDK bundling Claude Code 2.1.347](https://github.com/anthropics/claude-agent-sdk-python/blob/33f3d43a285ee8ac8b1605a9074fb6d7a2970a03/src/claude_agent_sdk/_cli_version.py)
 and its [user-message transport](https://github.com/anthropics/claude-agent-sdk-python/blob/33f3d43a285ee8ac8b1605a9074fb6d7a2970a03/src/claude_agent_sdk/client.py#L307-L326).
 The offline fixture checks that contract, not a live CLI or model.
@@ -266,12 +266,31 @@ the executor sees them, including on requests rejected by the SDK.
 When the API refuses a file, Claude Code (2.1.358, live check) removes it from
 the session, goes on without it and ends with `is_error: false`. The only sign
 is an `assistant` event with `error: "invalid_request"`. In a turn with
-attachments the adapter then sends nothing more, lets Claude end, and fails the
+images or PDFs the adapter then sends nothing more, lets Claude end, and fails the
 task. Claude must not be stopped at the event: it saves the removal later, so
 the file would stay in the session and be refused again with the next file
 (seen live). A cancel or timeout after the event has that effect; the next turn
 that runs to its end clears it. A subagent's event does not count, nor does one
-in a text-only turn, where the file is from an earlier message.
+in a turn without images and PDFs, where the file is from an earlier message.
+
+### Claude Code text files
+
+Text files use `staged_files` (see [Antigravity text files](#antigravity-text-files)),
+not the API's `document` block with a plain text source. A block would put the
+whole file into the conversation and keep it there, so one long log could fill the
+context for every later message. From a file Claude can read pages or search.
+That a text source works in Claude Code's stream input was not checked.
+
+The files are written under the context lock and the turn's one deadline, after
+the whole message is checked. Their absolute paths follow the last text block;
+the frame is then the same for a stale-session retry. They are removed after
+Claude is reaped and before the lock is released. At the deadline the wait for the
+exit can be cut short, since the base runtime and `_owned_stream` both time the
+turn: Claude has been sent SIGKILL by then. Claude Code allows reads in the
+working directory without approval, so options that run it elsewhere
+(`--worktree`, `--remote`, `--teleport`) are refused at startup, unless only PDFs
+are on. Claude Code 2.1.358 read the files without approval, also in a resumed
+session and with a symlinked working directory (live check).
 
 ### Claude Code file output
 
@@ -815,7 +834,7 @@ a2a_adapter/
 ├── adapter.py           # [deprecated] v0.1 BaseAgentAdapter
 ├── client.py            # [deprecated] v0.1 server helpers
 ├── _image_input.py      # Inline image checks and the shared attachment helpers
-├── _file_input.py       # Private storage and prompt for text files (Antigravity, Codex, DeepSeek Harness, Pi, omp)
+├── _file_input.py       # Private storage and prompt for text files (Claude Code, Codex, Antigravity, DeepSeek Harness, Pi, omp)
 ├── _file_output.py      # Per-turn outbox for files sent back to the client
 └── integrations/
     ├── __init__.py      # Lazy exports for all adapters

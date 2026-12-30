@@ -177,7 +177,10 @@ async def scenario_claude(ws: Workspace) -> None:
         async with check("claude: text, images and PDFs in one message keep their order"):
             pdf, pdf_block = pdf_part()
             card = await expect_card(client, streaming=True)
-            expect(card["defaultInputModes"] == [*modes, "application/pdf"], "wrong mixed modes")
+            expect(
+                card["defaultInputModes"][: len(modes) + 1] == [*modes, "application/pdf"],
+                "wrong mixed modes",
+            )
             task = await send(client, [pdf, {"text": "compare"}, png, pdf])
             expect(task["status"]["state"] == "TASK_STATE_COMPLETED", "mixed turn failed")
             blocks = [pdf_block, _text_block("compare"), png_block, pdf_block]
