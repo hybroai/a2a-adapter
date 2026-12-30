@@ -327,6 +327,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pi_parser = subparsers.add_parser("pi", help="Serve Pi over A2A", add_help=False)
     _add_server_options(pi_parser)
     _add_image_options(pi_parser)
+    _add_file_options(pi_parser, "inline text files next to a text prompt", FILE_SUFFIXES)
     pi_parser.add_argument("--session-id")
     pi_parser.add_argument("--session-dir")
 
@@ -349,6 +350,7 @@ def _build_parser() -> argparse.ArgumentParser:
     omp_parser = subparsers.add_parser("omp", help="Serve omp (oh-my-pi) over A2A", add_help=False)
     _add_server_options(omp_parser)
     _add_image_options(omp_parser)
+    _add_file_options(omp_parser, "inline text files next to a text prompt", FILE_SUFFIXES)
     omp_parser.add_argument("--model", help="omp model (default: omp's own default)")
     omp_parser.add_argument(
         "--approval-mode",
@@ -563,6 +565,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 description=description,
                 skills=skills,
                 **_image_options(args),
+                **_file_options(args),
             )
         except ValueError as error:
             parser.error(str(error))
@@ -633,6 +636,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 description=description,
                 skills=skills,
                 **_image_options(args),
+                **_file_options(args),
             )
         except ValueError as error:
             parser.error(str(error))

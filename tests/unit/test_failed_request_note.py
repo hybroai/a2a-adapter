@@ -126,7 +126,7 @@ async def test_only_the_next_message_carries_the_note(start, name, turn):
 @both
 async def test_a_failed_image_turn_leaves_the_note(start, name, monkeypatch):
     image = _image_input.ImageInput((_image_input.InlineImage(b"x", "image/png"),))
-    monkeypatch.setattr(_image_input, "extract_image_input", lambda *_: image)
+    monkeypatch.setattr(_image_input, "extract_image_input", lambda *_, **__: image)
     reply, run, *rest = FAILURE[name]
     agent = start(name, job=[reply, run, {"frame": IMAGE}, *rest])
     await agent.fail("job", image=True)

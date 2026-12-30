@@ -177,10 +177,11 @@ codex = CodexAdapter(working_dir="/path/to/project")        # codex_path, cli_ar
 agy = AntigravityAdapter(working_dir="/path/to/project")    # agy_path, cli_args, skip_permissions, env_vars,
                                                             # file_input, file_mime_types, file_output
 pi = PiAdapter(working_dir="/path/to/project")              # pi_command, model, model_provider,
-                                                            # session_id, session_dir, enforce_single_context, file_output
+                                                            # session_id, session_dir, enforce_single_context,
+                                                            # file_input, file_mime_types, file_output
 omp = OmpAdapter(working_dir="/path/to/project")            # omp_command, cli_args, model, approval_mode,
                                                             # session_dir, cancel_grace_timeout, enforce_single_context,
-                                                            # file_output
+                                                            # file_input, file_mime_types, file_output
 hermes = HermesAdapter(model=None, provider=None)           # enabled_toolsets, max_workers
 dsh = DeepSeekHarnessAdapter(working_dir="/path/to/project")
 dsh_headless = DeepSeekHarnessHeadlessAdapter(working_dir="/path/to/project")
@@ -237,6 +238,13 @@ string with `.files`. A skipped write need not cause `agy` to fail.
 same outbox and limits as Codex. `stream()` yields text, then `raw` parts once the
 agent has settled; `invoke()` returns a string with `.files`. A message that starts
 with `/` returns no files.
+
+**Pi and omp text files**: `a2a-adapter pi --file-input`,
+`a2a-adapter omp --file-input`, or `file_input=True` on `PiAdapter` or
+`OmpAdapter`, with any model. Types, storage and limits are those of Antigravity
+below; images in the same message count towards the 10 files and 16 MiB. The text
+must not start with `/`. The agent needs its file-reading tool; omp's approval
+mode `always-ask-cached` denies it.
 
 **Antigravity text files**: `AntigravityAdapter(working_dir=".", file_input=True,
 file_mime_types=["text/csv"])` or `a2a-adapter antigravity --file-input
@@ -423,7 +431,7 @@ Run it from the project directory the agent should work in. Options before `--` 
 Agent-specific options:
 - **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
 - **`claude`:** `--file-input` (accept inline PDFs), `--file-mime-type` (restrict it to a type; today only `application/pdf`).
-- **`antigravity`, `codex`, `dsh`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
+- **`antigravity`, `codex`, `dsh`, `omp`, `pi`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
 - **`antigravity`, `claude`, `codex`, `dsh`, `omp`, `pi`:** `--file-output` (return files from a private folder; requires write access).
 - **`pi`:** `--session-id` (one fixed session for one conversation; default: a session per conversation), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
 - **`omp`:** `--model`, `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`), `--session-dir`; `A2A_OMP_COMMAND` selects an omp source command. Session, mode, approval and provider flags after `--` are rejected (give `--model` as `provider/id`), as are a leading omp subcommand such as `acp` and a second `--`.

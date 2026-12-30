@@ -74,22 +74,23 @@ A Claude Code task also fails when Claude refuses a file that passed these
 checks: "Claude Code could not process an attached file." The conversation can
 go on.
 
-While image input is off, a message with any file is refused before a task
-exists. See [server.md](server.md#attachments).
+While image and file input are both off, a message with any file is refused
+before a task exists. See [server.md](server.md#attachments).
 
-Three adapters also take other files, each with an option of its own:
+Five adapters that take images also take other files, each with an option of its own:
 
 - Claude Code: PDFs, see [adapters/claude-code.md](adapters/claude-code.md#pdf-files)
 - Codex: text files, see [adapters/codex.md](adapters/codex.md#text-files)
 - DeepSeek Harness: text files, see
   [adapters/deepseek-harness.md](adapters/deepseek-harness.md#text-files)
+- Pi: text files, see [adapters/pi.md](adapters/pi.md#text-files)
+- omp: text files, see [adapters/omp.md](adapters/omp.md#text-files)
 
 ## Limits
 
 Send at most 10 images, 3 MiB each and 16 MiB total before base64, up to
-8,000 pixels per side and 16 million pixels per image. PDFs sent to Claude
-Code and text files sent to Codex or DeepSeek Harness count towards the 10 and
-the 16 MiB.
+8,000 pixels per side and 16 million pixels per image. PDFs and
+text files in the same message count towards the 10 and the 16 MiB.
 
 Pi and omp image JSON frames use a 64 MiB project input cap. Pi raises
 its stdout reader limit to 128 MiB for image mode. These are safety

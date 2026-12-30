@@ -65,7 +65,7 @@ async def test_close_interrupts_model_check_without_reporting_a_capability_error
     monkeypatch.setattr(
         _image_input,
         "extract_image_input",
-        lambda *_: _image_input.ImageInput((_image_input.InlineImage(b"test", "image/png"),)),
+        lambda *_, **__: _image_input.ImageInput((_image_input.InlineImage(b"test", "image/png"),)),
     )
     async with asyncio.timeout(3):
         pending = asyncio.create_task(adapter.invoke("", context=_request("checking")))
@@ -107,7 +107,7 @@ async def test_waiters_finish_independently_of_suspended_stream(adapter):
 async def test_second_cancel_cannot_release_slot_while_decoder_runs(adapter, monkeypatch):
     entered, release = threading.Event(), threading.Event()
 
-    def blocked(*args):
+    def blocked(*args, **_):
         entered.set()
         assert release.wait(3)
         return _image_input.ImageInput((_image_input.InlineImage(b"test", "image/png"),))
@@ -133,7 +133,7 @@ async def test_second_cancel_cannot_release_slot_while_decoder_runs(adapter, mon
 async def test_close_joins_decoder_and_prevents_dispatch(adapter, monkeypatch):
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
 
-    def blocked(*args):
+    def blocked(*args, **_):
         entered.set()
         assert release.wait(3)
         finished.set()

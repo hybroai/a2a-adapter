@@ -235,7 +235,7 @@ class _Turn:
 
         Once an abort was requested the outcome is always an abort, or the
         timeout that requested it. A run without text fails unless the caller
-        will check the outbox. A local command may print nothing.
+        judges the answer (``allow_empty_text``). A local command may print nothing.
         """
         if self.done:
             return False
@@ -360,7 +360,7 @@ class OmpRpcProcess:
         startup_timeout: float = 30,
         cancel_grace_timeout: float = 10,
         image_mode: bool = False,
-        file_output: bool = False,
+        file_mode: bool = False,
         max_input_bytes: int = _DEFAULT_IMAGE_INPUT_LIMIT,
     ) -> None:
         if isinstance(command, str):
@@ -386,8 +386,8 @@ class OmpRpcProcess:
         self.timeout = timeout
         self.startup_timeout = startup_timeout
         self.cancel_grace_timeout = cancel_grace_timeout
-        self._private_errors = image_mode or file_output
-        self._file_output = file_output
+        self._private_errors = image_mode or file_mode
+        self._file_mode = file_mode
         self.max_input_bytes = max_input_bytes
 
         self.session_id: str | None = None
@@ -740,10 +740,8 @@ class OmpRpcProcess:
             raise self._process_lost(self._failure or self._not_running_error(), accepted=False)
 
         loop = asyncio.get_running_loop()
-        turn = _Turn(
-            self._next_id(),
-            allow_empty_text=self._file_output and not starts_with_slash_command(message),
-        )
+        # A turn with files or an outbox has a deadline, and the adapter judges its answer.
+        turn = _Turn(self._next_id(), allow_empty_text=self._file_mode and deadline is not None)
         self._active = turn
         self.run_started = False
         turn.images_expected = len(images or ())
@@ -814,7 +812,7 @@ class OmpRpcProcess:
                 if can_send is not None:
                     can_send()
                 if (
-                    images or self._file_output
+                    images or self._file_mode
                 ) and asyncio.get_running_loop().time() >= turn.deadline:
                     turn.finish(OmpTurnTimeoutError("omp turn timed out"))
                     return
@@ -1394,7 +1392,13 @@ class OmpAdapter(RpcPoolAdapter):
       once its process is closed, the next request starts a new session.
     - Work omp runs after a reply (background jobs, goals) is part of the
       task until omp settles, bounded by ``timeout``; the task fails if the
-      last such run fails. With ``file_output=True`` files from a private
+      last such run fails.
+    - ``file_input=True`` accepts inline text files next to a text prompt, with
+      any model. They are saved in a private folder in ``working_dir`` for the
+      turn, and omp gets their paths, so it needs a tool that reads files.
+      ``file_mime_types`` limits the types. Enable only for trusted clients: a
+      file can hold instructions.
+    - With ``file_output=True`` files from a private
       outbox can be the entire reply. Enable only for trusted clients.
       A local slash command may print nothing and gets no outbox.
     - A failed turn raises ``OmpTurnError``: the client gets a generic error
@@ -1444,6 +1448,8 @@ class OmpAdapter(RpcPoolAdapter):
         icon_url: str | None = None,
         image_input: bool = False,
         image_mime_types: Sequence[str] | None = None,
+        file_input: bool = False,
+        file_mime_types: Sequence[str] | None = None,
         file_output: bool = False,
         _rpc_factory: Callable[[], OmpRpcProcess] | None = None,
     ) -> None:
@@ -1454,7 +1460,7 @@ class OmpAdapter(RpcPoolAdapter):
         if "--" in (cli_args or []):
             # The adapter's own flags follow cli_args: omp would read them as prompt text.
             raise ValueError("cli_args must not contain '--'")
-        super().__init__(working_dir, file_output)
+        super().__init__(working_dir, file_input, file_mime_types, file_output)
         self._image_policy = ImageInputPolicy(image_input, image_mime_types)
         if image_input:
             _validate_omp_image_args(cli_args or ())
@@ -1486,7 +1492,7 @@ class OmpAdapter(RpcPoolAdapter):
             name=self._name or "omp",
             description=self._description or "omp (oh-my-pi) coding agent",
             streaming=True,
-            input_modes=["text", *self._image_policy.mime_types],
+            input_modes=["text", *self._image_policy.mime_types, *self._file_types],
             output_modes=["text", *OUTPUT_TYPES] if self.file_output else ["text"],
             skills=self._skills,
             provider=self._provider,
@@ -1516,7 +1522,7 @@ class OmpAdapter(RpcPoolAdapter):
             startup_timeout=self.startup_timeout,
             cancel_grace_timeout=self.cancel_grace_timeout,
             image_mode=self._image_policy.enabled,
-            file_output=self.file_output,
+            file_mode=self.file_output or bool(self._file_types),
         )
 
 

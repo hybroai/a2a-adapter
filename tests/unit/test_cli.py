@@ -390,7 +390,7 @@ def test_codex_cli_file_output(tmp_path, capsys):
     assert "file output requires local exec in working_dir" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("agent", ["pi", "omp", "openclaw"])
+@pytest.mark.parametrize("agent", ["openclaw"])
 @pytest.mark.parametrize("flag", ["--file-input", "--file-mime-type=text/csv"])
 def test_other_agents_reject_file_flags(tmp_path, agent, flag, capsys):
     with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
@@ -407,6 +407,14 @@ def test_rpc_cli_file_output(tmp_path, agent):
     assert adapter.get_metadata().output_modes == ["text", *OUTPUT_TYPES]
     assert adapter.get_metadata().input_modes == ["text"]
     assert adapter.cli_args == []
+
+
+@pytest.mark.parametrize("agent", ["pi", "omp"])
+def test_rpc_cli_file_input(tmp_path, agent):
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main([agent, "--cwd", str(tmp_path), "--file-input", "--file-mime-type", "text/csv"])
+    metadata = serve.call_args.args[0].get_metadata()
+    assert (metadata.input_modes, metadata.output_modes) == (["text", "text/csv"], ["text"])
 
 
 def test_antigravity_cli_file_output(tmp_path, monkeypatch):

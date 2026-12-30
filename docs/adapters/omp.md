@@ -64,8 +64,8 @@ serve_agent(adapter, port=9015)
   `/compact` may print nothing.
 - When an omp turn fails, the client gets a generic error. At omp's cost
   cap, that message is the fixed "cost cap" text. omp's message, which
-  can hold provider URLs, goes to the server log, but not with image input or
-  file output on.
+  can hold provider URLs, goes to the server log, but not with image input,
+  file input or file output on.
   - omp goes on running. If the turn failed before omp had written any text
     or run a command, for example because its model could not be reached, the
     failed request is taken out of the conversation at once, so that omp does
@@ -128,6 +128,73 @@ omp receives text joined by newlines first, then images, and accepts
 image-only messages. Shared limits and failure cases are in
 [../images.md](../images.md).
 
+## Text files
+
+File input is off by default. With `--file-input`, a message can carry text
+files next to its text. It works with any model and does not need `[images]`:
+
+```bash
+a2a-adapter omp --file-input
+a2a-adapter omp --file-input --file-mime-type text/x-patch --file-mime-type text/x-log
+```
+
+The same in Python, and the parts an A2A client would send:
+
+```python
+from pathlib import Path
+from a2a.types import Part
+from a2a_adapter import OmpAdapter
+
+omp = OmpAdapter(
+    working_dir=".", file_input=True, file_mime_types=["text/x-patch", "text/x-log"]
+)
+parts = [
+    Part(text="Does the patch fix the error in the log?"),
+    Part(raw=Path("fix.patch").read_bytes(), media_type="text/x-patch"),
+    Part(raw=Path("server.log").read_bytes(), media_type="text/x-log"),
+]
+```
+
+Without a type list, all supported types are accepted: `text/plain`,
+`text/markdown`, `text/csv`, `application/json`, `text/x-log`, `text/x-diff`,
+and `text/x-patch`. The Agent Card lists the enabled ones. With
+`--image-input` as well, one message can hold both.
+
+Send at most 10 files, 3 MiB each and 16 MiB in total before base64. Images
+count towards the 10 and the 16 MiB. Files must be valid UTF-8 without NUL
+bytes. The message must include nonblank text that does not start with `/`.
+URLs, other types, and invalid files fail the whole message before it reaches
+omp.
+
+For each message the adapter saves the files in a new private directory,
+`.a2a-files-<random>`, in the working directory, adds their paths to the
+prompt, and removes the directory when the turn ends, including after an
+error, cancellation, or timeout. The working directory must be writable for
+the server. Git ignores the directory, and your own `.gitignore` is not
+changed. For a message with files, `--timeout` also covers waiting for the
+conversation's earlier messages and for a free place.
+
+Before you turn this on:
+
+- A file can hold instructions the agent follows. Enable it only for clients
+  you trust.
+- omp needs a tool that reads files, and permission to use it. The approval mode
+  `always-ask-cached` asks before it reads a file, so the read is denied. The
+  other [approval modes](https://github.com/can1357/oh-my-pi/blob/v19.8.15/docs/approval-mode.md)
+  allow it.
+- omp does not see your filenames, so refer to files by their order ("the
+  second file"). If it cannot read one, the adapter does not notice; the prompt
+  asks omp to say so.
+- The files exist only for that one message, background jobs included. Send a
+  file again if a later message needs it.
+- Another conversation or program working in the same directory can read the
+  files while the turn runs. omp can keep what it read in its session after
+  the files are gone.
+- If the server is killed with `kill -9`, or the removal fails, a
+  `.a2a-files-*` directory can stay behind. Delete it when no server is running.
+- omp's own error messages, which can quote the request, are left out of the
+  server log.
+
 ## File output
 
 Use this only for **trusted clients**. A client can ask omp to copy
@@ -140,8 +207,8 @@ a2a-adapter omp --file-output
 ```
 
 In Python, use `OmpAdapter(working_dir=".", file_output=True)`.
-File output is off by default and independent of `--image-input`. It does
-not require the images extra.
+File output is off by default and independent of `--file-input` and
+`--image-input`. It does not require the images extra.
 
 Ask, for example, "Export this table as report.csv." The adapter tells
 omp to put files for you in a private, git-ignored folder for this

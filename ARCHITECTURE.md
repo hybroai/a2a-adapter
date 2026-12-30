@@ -545,6 +545,26 @@ the lifetime of an image-enabled process. Pi and
 omp do not replay accepted turns. Their paused streams release resources on
 close before the generator is resumed.
 
+### Pi and omp RPC text files
+
+Pi's and omp's RPC prompts carry only text and images. With `file_input=True`,
+`RpcPoolAdapter` therefore saves text files with `staged_files` (see
+[Antigravity text files](#antigravity-text-files)) and appends their paths to the
+text. The paths are absolute, because a session can have moved to another working
+directory. Messages without attachments keep their own path unless file output is
+enabled.
+
+While file input is on, a message with attachments, images included, runs under
+`_owned_stream`, like one with an outbox (below):
+`RpcTurnGate` checks the whole message once the turn holds its conversation's gate
+and a place, `_turn_input` then writes the files, and both happen before a process
+is started or used. A turn that fails while the process goes on running, or
+succeeds, removes the files once the agent has ended the turn; any other end stops
+the process first. Then place and gate are released. As with an outbox, Pi must
+have started the prompt, a turn without text fails, and the process never reports
+or logs the agent's diagnostics. That holds for the process's whole life, so for
+messages without files too.
+
 ### Pi and omp RPC file output
 
 With `file_output=True`, `RpcPoolAdapter` runs each message under
@@ -552,8 +572,8 @@ With `file_output=True`, `RpcPoolAdapter` runs each message under
 collection. A message that starts with `/` keeps the plain path: it must reach
 the agent unchanged. `_turn_input` creates the
 [shared outbox](#codex-file-output) once the turn holds its conversation's gate
-and a place, and appends the absolute path after the text (with images, after
-image preparation has replaced the text). `RpcFileTurn` holds what belongs to
+and a place, and appends the absolute path after the text and the paths of
+attached files (the gate has replaced the text by then if there are attachments). `RpcFileTurn` holds what belongs to
 one message, since the process and its session go on to the next one.
 
 There is no process exit to wait for, so the agent's own end of the turn permits
@@ -620,7 +640,7 @@ counts as work started, so invoke and stream cannot drift apart.
 Bridge between `BaseA2AAdapter` and A2A SDK's `AgentExecutor`:
 
 - Extracts `user_input` from `RequestContext.get_user_input()`
-- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, `AntigravityAdapter` unless `file_input` is on, `ClaudeCodeAdapter`, `CodexAdapter` and `DeepSeekHarnessAdapter` unless `image_input` or `file_input` is on, and every other adapter with an `_image_policy` that is off. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
+- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, `AntigravityAdapter` unless `file_input` is on, and `ClaudeCodeAdapter`, `CodexAdapter`, `DeepSeekHarnessAdapter`, `PiAdapter` and `OmpAdapter` unless `image_input` or `file_input` is on. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
 - Puts a copy of the user's message into the `history` of the new task it enqueues, with the content or link of each file emptied (the name and type stay; a link can hold a signature). The SDK adds the rest: a follow-up message as it was sent, with its files, and each earlier status message when the next status arrives. So `history` holds, in order, the user's message, the agent's progress messages, and after a question the question and the reply; the last answer or open question is only in `status.message`. A message that reuses a `messageId` already in the history is not added
 - Calls `adapter.invoke()` or `adapter.stream()`
 - Converts results to A2A events via `TaskUpdater`
@@ -795,7 +815,7 @@ a2a_adapter/
 ├── adapter.py           # [deprecated] v0.1 BaseAgentAdapter
 ├── client.py            # [deprecated] v0.1 server helpers
 ├── _image_input.py      # Inline image checks and the shared attachment helpers
-├── _file_input.py       # Private storage and prompt for text files (Antigravity, Codex, DeepSeek Harness)
+├── _file_input.py       # Private storage and prompt for text files (Antigravity, Codex, DeepSeek Harness, Pi, omp)
 ├── _file_output.py      # Per-turn outbox for files sent back to the client
 └── integrations/
     ├── __init__.py      # Lazy exports for all adapters
