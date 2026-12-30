@@ -338,8 +338,9 @@ class _BearerAuthMiddleware:
     Only GET/HEAD on the two agent-card paths stay public, so routes the SDK
     adds later are protected by default. Card paths are matched exactly:
     behind a proxy prefix or uvicorn ``root_path`` they need the token too.
-    Pure ASGI, and it never sets ``scope["user"]``: the SDK keys push configs
-    by user, and the push sender looks them up anonymously.
+    Pure ASGI; checks a single shared secret and does not set ``scope["user"]``
+    because ``a2a-adapter`` is a single-tenant wrapper (multi-user auth belongs
+    in an upstream service).
     """
 
     def __init__(self, app: Any, token: str, on_reject=None) -> None:
@@ -643,11 +644,14 @@ def to_a2a(
             or a database store.
         activity: Optional ActivityLog that prints one row per A2A
             operation and task state change (used by the CLI).
-        auth_token: Optional bearer token. When set, every request except
-            GET/HEAD of the agent card needs ``Authorization: Bearer <token>``
-            (401 otherwise), and an auto-generated card declares the bearer
-            scheme. A card passed in is served as given. None (default)
-            leaves the server open.
+        auth_token: Optional single shared bearer token. When set, every
+            request except GET/HEAD of the agent card needs
+            ``Authorization: Bearer <token>`` (401 otherwise), and an
+            auto-generated card declares the bearer scheme. A card passed in
+            is served as given. None (default) leaves the server open. This is
+            a single-tenant gate, not multi-user auth: all holders share one
+            task and ``contextId`` session namespace; handle multi-user auth
+            in an upstream service.
         push_notifications: Accept push-notification configs and POST task
             updates to them. Off by default; a card passed in decides
             instead (passing a value that disagrees with it raises
@@ -899,9 +903,11 @@ def serve_agent(
             ``auth_token``.
         port: Port to listen on (default: 9000).
         log_level: Logging level (default: "info").
-        auth_token: Optional bearer token required on every request except
-            the agent card (see :func:`to_a2a`). Serving a non-loopback host
-            without one logs a warning.
+        auth_token: Optional single shared bearer token required on every
+            request except the agent card (see :func:`to_a2a`). Serving a
+            non-loopback host without one logs a warning. All holders share
+            one task and session namespace; multi-user auth belongs in an
+            upstream service.
         push_notifications: Enable push notifications (default off; see
             :func:`to_a2a`). Enabling them without ``auth_token`` logs a
             warning.

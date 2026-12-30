@@ -616,7 +616,7 @@ for two JSON-RPC rules:
   while the run goes on. An error is logged as one warning with its code. A 0.3
   request without an `id` keeps its error, because the SDK cannot run it.
 
-`serve_agent()` binds `127.0.0.1` by default. `to_a2a(auth_token=...)` /
+`serve_agent()` binds `127.0.0.1` by default (unauthenticated). `to_a2a(auth_token=...)` /
 `serve_agent(auth_token=...)` add a pure-ASGI bearer-token middleware,
 outermost (before the activity middleware, which buffers and may log request
 bodies). Only GET/HEAD of the two agent-card paths stay public; every other
@@ -624,7 +624,11 @@ route, including ones the SDK adds later, needs `Authorization: Bearer
 <token>` and gets 401 otherwise. The generated card declares the bearer
 scheme. Serving a non-loopback host without a token logs a warning. The
 token never reaches CLI children: `A2A_AUTH_TOKEN` is removed from their
-environment unless the adapter's own `env_vars` set it.
+environment unless the adapter's own `env_vars` set it. The server is
+single-tenant: `auth_token` is one shared secret and does not set
+`scope["user"]`, so all authorized callers share one task store and one
+`contextId` session namespace; multi-user authentication and tenant isolation
+belong in an upstream service.
 
 Push notifications are opt-in (`push_notifications=True`). The card's
 `capabilities.push_notifications` is the single switch: when it is off,

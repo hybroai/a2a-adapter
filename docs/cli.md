@@ -63,7 +63,7 @@ Run `a2a-adapter -help` for the supported agents, or
 |---|---|---|
 | `--cwd` | current directory | Directory the agent works in |
 | `--host` / `--port` | `127.0.0.1` / `9000` | Bind address; use `--host 0.0.0.0` with `--auth-token` to accept remote connections |
-| `--auth-token` | none, or `$A2A_AUTH_TOKEN` | Require `Authorization: Bearer <token>` on every request except the Agent Card; prefer the variable, since argv is visible in `ps` |
+| `--auth-token` | none, or `$A2A_AUTH_TOKEN` | Single shared bearer token required on every request except the Agent Card (not multi-user auth; see [server.md](server.md#bind-address-and-auth)); prefer the variable, since argv is visible in `ps` |
 | `--push-notifications` | off | Accept push-notification configs and POST task updates to them |
 | `--allow-private-push-urls` | off | With `--push-notifications`, also allow receivers on localhost and private networks |
 | `--expose-error-details` | off | Send exception text to clients, for local debugging only |
@@ -126,7 +126,9 @@ working directory gets its own store.
 With Claude Code, Codex, Antigravity, Pi, and omp, each A2A conversation
 (`contextId`) resumes the same agent session after the server restarts.
 A request without a `contextId` starts a new session; to continue it, send
-the `contextId` from the reply.
+the `contextId` from the reply. All callers of one server instance share the
+same `contextId` namespace (see
+[server.md](server.md#single-tenant-trust-boundary)).
 
 Pi and omp also keep a process per conversation open for a while; see
 [adapters/pi.md](adapters/pi.md#sessions) and
