@@ -531,12 +531,13 @@ class HermesAdapter(BaseA2AAdapter):
     # ──── Optional: cleanup ────
 
     async def close(self) -> None:
-        """Interrupt running agents, then shut down the thread pool.
+        """Drop the queued turns, then interrupt the running agents.
 
-        Without the interrupt a run keeps its worker thread busy, and the
-        interpreter waits for pool threads at exit.
+        In this order: an interrupt frees a worker, which would otherwise take a
+        queued turn. Without the interrupt a run keeps its worker thread busy, and
+        the interpreter waits for pool threads at exit.
         """
+        self._executor.shutdown(wait=False, cancel_futures=True)
         for turn in list(self._turns.values()):
             turn.interrupt("Interrupting a Hermes run on close failed")
-        self._executor.shutdown(wait=False, cancel_futures=True)
         self._session_locks.clear()

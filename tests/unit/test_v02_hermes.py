@@ -1026,3 +1026,37 @@ class TestCloseInterrupts:
             assert agent.interrupts == 1
             agent.release.set()
             await asyncio.wait_for(turn, 5)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [True, False])
+    async def test_close_starts_no_queued_turn(self, single_worker, blocking_agents, streaming):
+        """The interrupt frees the only worker while close() is still at work."""
+        adapter = single_worker
+
+        class EndsDuringInterrupt(_BlockingAgent):
+            def interrupt(self):
+                super().interrupt()
+                self.release.set()
+                # Long enough for the freed worker to take the next turn.
+                queued_ran.wait(0.5)
+
+        queued_ran = threading.Event()
+        running, queued = blocking_agents(EndsDuringInterrupt), _make_mock_agent()
+        queued.run_conversation.side_effect = lambda **_: queued_ran.set() or {}
+        with patch.object(adapter, "_make_agent", side_effect=[running, queued]) as make:
+            first = asyncio.create_task(adapter.invoke("x", context_id="other"))
+            await _started(running)
+            coro = (
+                _collect(adapter.stream("y", context_id="ctx-1"))
+                if streaming
+                else adapter.invoke("y", context_id="ctx-1")
+            )
+            second = asyncio.create_task(coro)
+            await _until(lambda: make.call_count == 2)
+            await adapter.close()
+
+            with pytest.raises(RuntimeError, match="closed before the turn started"):
+                await asyncio.wait_for(second, 5)
+            assert await asyncio.wait_for(first, 5) == "done"
+        assert running.interrupts == 1
+        queued.run_conversation.assert_not_called()
