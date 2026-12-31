@@ -33,7 +33,9 @@ partial output. The `codex` scenario checks Agent Card modes, image-only
 rejection, private file permissions, ordered bytes and stdin on new and
 resumed turns, path reuse on stale retry, and cleanup after success, failure,
 timeout and cancellation. It checks that debug logs expose neither image
-data nor temporary paths. Missing image codecs fail the check. The core job uses
+data nor temporary paths. The `antigravity` scenario checks images, a PDF and a
+text file in one message by order and digest, resume, rejection before `agy`
+starts, and cleanup and log privacy. Missing image codecs fail the check. The core job uses
 `uv sync --locked` without extras and checks that enabling images without
 Pillow gives installation instructions.
 

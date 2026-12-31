@@ -39,9 +39,8 @@ a2a-adapter codex --image-input --image-mime-type image/png
 Codex receives the images first, then the text joined by newlines.
 **Codex requires nonblank text.**
 
-Codex is the only image-capable adapter here that needs temporary image
-files. Run it locally, and use a private system temporary location
-without commas. Codex treats a comma as a path separator. Don't pass
+Codex needs temporary image files. Run it locally, and use a private
+system temporary location without commas. Codex treats a comma as a path separator. Don't pass
 `--image`, `-i`, or remote options after `--` in image mode.
 
 The adapter ignores client filenames and removes its task directory after

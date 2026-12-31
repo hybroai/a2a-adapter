@@ -349,7 +349,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "antigravity", help="Serve the Antigravity CLI (agy) over A2A", add_help=False
     )
     _add_server_options(antigravity_parser)
-    _add_file_options(antigravity_parser, "inline text files next to a text prompt", FILE_SUFFIXES)
+    _add_image_options(antigravity_parser)
+    _add_file_options(
+        antigravity_parser,
+        "inline PDFs and text files next to a text prompt",
+        PDF_TYPES | FILE_SUFFIXES,
+    )
 
     omp_parser = subparsers.add_parser("omp", help="Serve omp (oh-my-pi) over A2A", add_help=False)
     _add_server_options(omp_parser)
@@ -624,6 +629,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 name=name,
                 description=description,
                 skills=skills,
+                **_image_options(args),
                 **_file_options(args),
             )
         except ValueError as error:

@@ -1,9 +1,11 @@
 # Image input
 
-Image input is off by default. It is available for Claude Code, Codex,
-Pi, omp, and DeepSeek Harness. Use a vision-capable model, and enable it
+Image input is off by default. It is available for Antigravity CLI, Claude
+Code, Codex, Pi, omp, and DeepSeek Harness. Use a vision-capable model, and enable it
 only for formats your route accepts:
 
+- Antigravity CLI: `agy` 1.6.1 or later, see
+  [adapters/antigravity.md](adapters/antigravity.md#images-and-pdfs)
 - Claude Code: [streaming input](https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode)
 - Codex: local `exec` and `exec resume` with `--image`
 - Pi 1.10
@@ -14,6 +16,7 @@ only for formats your route accepts:
 pip install "a2a-adapter[images]"
 a2a-adapter claude --image-input --image-mime-type image/png --image-mime-type image/jpeg
 a2a-adapter codex --image-input --image-mime-type image/png
+a2a-adapter antigravity --image-input
 a2a-adapter pi --image-input -- --no-extensions
 a2a-adapter omp --image-input -- --no-extensions
 ```
@@ -23,12 +26,19 @@ The same configuration in Python, and the parts an A2A client would send:
 ```python
 from pathlib import Path
 from a2a.types import Part
-from a2a_adapter import ClaudeCodeAdapter, CodexAdapter, OmpAdapter, PiAdapter
+from a2a_adapter import (
+    AntigravityAdapter,
+    ClaudeCodeAdapter,
+    CodexAdapter,
+    OmpAdapter,
+    PiAdapter,
+)
 
 claude = ClaudeCodeAdapter(
     working_dir=".", image_input=True, image_mime_types=["image/png", "image/jpeg"]
 )
 codex = CodexAdapter(working_dir=".", image_input=True, image_mime_types=["image/png"])
+agy = AntigravityAdapter(working_dir=".", image_input=True)
 pi = PiAdapter(
     working_dir=".", cli_args=["--no-extensions"], image_input=True
 )
@@ -60,9 +70,11 @@ How each adapter receives the parts:
 - Claude Code and DeepSeek Harness: text and inline images, in order
 - Pi and omp: text joined by newlines first, then images
 - Codex: images first, then the text joined by newlines
+- Antigravity: the text joined by newlines, then a list of the saved image
+  files, in order
 
-**Codex requires nonblank text.** The other four accept image-only
-messages.
+**Antigravity and Codex require nonblank text.** The other four accept
+image-only messages.
 
 These fail the whole request, rather than running just its text:
 
@@ -72,13 +84,17 @@ These fail the whole request, rather than running just its text:
 
 A Claude Code task also fails when Claude refuses a file that passed these
 checks: "Claude Code could not process an attached file." The conversation can
-go on.
+go on. If the model refuses a file with Antigravity, the next message starts
+without the earlier history: see
+[adapters/antigravity.md](adapters/antigravity.md#sessions).
 
 While image and file input are both off, a message with any file is refused
 before a task exists. See [server.md](server.md#attachments).
 
-Five adapters that take images also take other files, each with an option of its own:
+These adapters also take other files, each with an option of its own:
 
+- Antigravity: PDFs and text files, see
+  [adapters/antigravity.md](adapters/antigravity.md#images-and-pdfs)
 - Claude Code: [PDFs](adapters/claude-code.md#pdf-files) and
   [text files](adapters/claude-code.md#text-files)
 - Codex: text files, see [adapters/codex.md](adapters/codex.md#text-files)
@@ -108,9 +124,11 @@ parses the body before image validation. Native agent sessions may retain
 inputs. The server's [task history](server.md#task-history) keeps the text, not
 the images.
 
-## Codex image files
+## Image files on disk
 
-Codex is the only adapter here that needs temporary image files.
+Antigravity and Codex need temporary image files. Antigravity's are in the
+working directory: see [adapters/antigravity.md](adapters/antigravity.md#text-files).
+The rest of this section is about Codex.
 
 Run it locally, and use a private system temporary location without
 commas. Codex treats a comma as a path separator. Don't pass `--image`,

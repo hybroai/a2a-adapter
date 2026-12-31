@@ -2,8 +2,8 @@
 
 Covers: _build_command, _parse_invoke_output, _handle_stream_line, the
 error hooks, invoke and stream with a mocked subprocess, resuming a
-conversation, session persistence, metadata, loader, flat import, and text
-file input (options, prompt, cleanup order on every way a turn can end).
+conversation, session persistence, metadata, loader, flat import, and file
+and image input (options, prompt, order, cleanup on every way a turn can end).
 
 The event shapes follow what agy 1.5.13 printed in live runs, trimmed: the
 helpers omit the "\n" delta each agent step ends with, except in the
@@ -19,10 +19,12 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import traceback
 from contextlib import aclosing
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -33,9 +35,10 @@ from a2a.types import Message, Part
 from a2a_adapter._file_output import OUTPUT_TYPES
 from a2a_adapter.base_adapter import default_state_dir
 from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
+from a2a_adapter.integrations import antigravity
 from a2a_adapter.integrations.antigravity import AntigravityAdapter
 from a2a_adapter.loader import load_adapter
-from a2a_adapter.server import build_agent_card
+from a2a_adapter.server import build_agent_card, to_a2a
 
 # ──── Helpers ────
 
@@ -991,7 +994,7 @@ class TestSessionsAndMetadata:
         assert Flat is Pkg is AntigravityAdapter
 
 
-# ──── Text file input ────
+# ──── File and image input ────
 
 FILE_TYPES = [
     "text/plain",
@@ -1002,13 +1005,36 @@ FILE_TYPES = [
     "text/x-diff",
     "text/x-patch",
 ]
+IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"]
 SECRET = "private-content-7c1e"
 FOLDER = re.compile(r"\.a2a-files-[^/\s]+")
 OK = [_init(), _delta("done"), _result("done")]
+ENCRYPTED = "Encrypted PDFs are not supported. Send a copy without a password or restrictions."
 
 
 def _file(data=SECRET.encode(), media_type="text/plain"):
     return Part(raw=data, media_type=media_type, filename="../private-name.txt")
+
+
+def _pdf(body=SECRET.encode()):
+    data = b"%PDF-1.7\n" + body + b"\n%%EOF\n"
+    return Part(raw=data, media_type="application/pdf")
+
+
+def _image(fmt="PNG", *, frames=1):
+    pytest.importorskip("PIL")
+    from PIL import Image, PngImagePlugin
+
+    options = {}
+    if fmt == "PNG":
+        options["pnginfo"] = PngImagePlugin.PngInfo()
+        options["pnginfo"].add_text("Comment", SECRET)
+    if frames > 1:
+        rest = [Image.new("RGB", (3, 2), "blue") for _ in range(frames - 1)]
+        options |= {"save_all": True, "append_images": rest}
+    buffer = BytesIO()
+    Image.new("RGB", (3, 2), "gold").save(buffer, fmt, **options)
+    return Part(raw=buffer.getvalue(), media_type=f"image/{fmt.lower()}")
 
 
 def _file_context(*parts, task_id="task-1"):
@@ -1155,7 +1181,8 @@ class TestFileOptions:
 
     def test_on_lists_the_types_on_the_card(self, make_adapter):
         on = make_adapter()
-        assert list(build_agent_card(on).default_input_modes) == ["text", *FILE_TYPES]
+        modes = ["text", "application/pdf", *FILE_TYPES]
+        assert list(build_agent_card(on).default_input_modes) == modes
         assert on._rejects_attachments is False
         some = make_adapter(file_mime_types=["text/csv", "TEXT/Plain", "text/csv"])
         assert some.get_metadata().input_modes == ["text", "text/plain", "text/csv"]
@@ -1167,12 +1194,55 @@ class TestFileOptions:
             ({"file_input": False, "file_mime_types": ["text/csv"]}, "requires file_input=True."),
             ({"file_mime_types": []}, "file_mime_types must be a non-empty sequence"),
             ({"file_mime_types": "text/csv"}, "file_mime_types must be a non-empty sequence"),
-            ({"file_mime_types": ["application/pdf"]}, "only supported file types."),
+            ({"file_mime_types": ["application/zip"]}, "only supported file types."),
+            ({"image_input": 1}, "image_input must be a boolean."),
+            ({"image_mime_types": ["image/png"]}, "requires image_input=True."),
+            (
+                {"image_input": True, "image_mime_types": ["image/heic"]},
+                "only supported image types.",
+            ),
         ],
     )
     def test_bad_options_fail_at_startup(self, make_adapter, options, error):
         with pytest.raises(ValueError, match=re.escape(error)):
             make_adapter(**options)
+
+    def test_images_on_the_card(self, make_adapter):
+        pytest.importorskip("PIL")
+        only = make_adapter(file_input=False, image_input=True)
+        assert list(build_agent_card(only).default_input_modes) == ["text", *IMAGE_TYPES]
+        assert only._rejects_attachments is False
+        some = make_adapter(
+            image_input=True,
+            image_mime_types=["image/webp", "IMAGE/PNG"],
+            file_mime_types=["text/csv", "application/pdf"],
+        )
+        modes = ["text", "image/png", "image/webp", "application/pdf", "text/csv"]
+        assert some.get_metadata().input_modes == modes
+
+    def test_only_images_need_pillow(self, make_adapter, monkeypatch):
+        monkeypatch.setitem(sys.modules, "PIL", None)
+        assert "application/pdf" in make_adapter().get_metadata().input_modes
+        with pytest.raises(ValueError, match=re.escape("a2a-adapter[images]")):
+            make_adapter(image_input=True)
+
+    def test_a_card_lists_only_accepted_image_types(self, make_adapter, workdir):
+        pytest.importorskip("PIL")
+        on = make_adapter(image_input=True, image_mime_types=["image/png"])
+        card = build_agent_card(on)
+        to_a2a(on, agent_card=card)
+        with pytest.raises(ValueError, match="exceeds the image input policy"):
+            to_a2a(make_adapter(), agent_card=card)
+
+        class Lists(AntigravityAdapter):
+            def get_metadata(self):
+                meta = super().get_metadata()
+                meta.input_modes = ["text", "image/png"]
+                return meta
+
+        to_a2a(Lists(str(workdir), image_input=True))
+        with pytest.raises(ValueError, match="exceeds the image input policy"):
+            to_a2a(Lists(str(workdir)))
 
     def test_options_are_keyword_only(self, workdir):
         with pytest.raises(TypeError):
@@ -1190,6 +1260,9 @@ class TestFileOptions:
         config = {"adapter": "antigravity", "working_dir": working_dir}
         with pytest.raises(ValueError, match="file_input requires a working_dir."):
             load_adapter({**config, "file_input": True})
+        pytest.importorskip("PIL")
+        with pytest.raises(ValueError, match="image_input requires a working_dir."):
+            load_adapter({**config, "image_input": True})
         load_adapter(config)  # text only: unchanged
 
     def test_subclass_can_still_read_files_itself(self, workdir):
@@ -1261,11 +1334,10 @@ class TestFileTurn:
         [
             ([_file()], "Antigravity requires a text prompt alongside files."),
             ([Part(text=" \n"), _file()], "Antigravity requires a text prompt alongside files."),
-            ([Part(text="hi"), _file(), _file(b"\0")], "Files must be valid UTF-8 text"),
-            ([Part(text="hi"), Part(url="")], "URL attachments are not supported."),
+            ([_pdf()], "Antigravity requires a text prompt alongside files."),
         ],
     )
-    async def test_bad_message_fails_without_waiting_for_its_turn(
+    async def test_missing_text_fails_without_waiting_for_its_turn(
         self, make_adapter, agy, workdir, mode, parts, error
     ):
         adapter = make_adapter()
@@ -1273,6 +1345,104 @@ class TestFileTurn:
             with pytest.raises(UserFacingError, match=re.escape(error)):
                 await _run(adapter, mode, _file_context(*parts), text="not a substitute")
         assert agy.argvs == [] and list(workdir.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        ("part", "error"),
+        [
+            (lambda: _file(b"\0"), "Files must be valid UTF-8 text without NUL bytes."),
+            (lambda: Part(url=""), "URL attachments are not supported. Send inline files instead."),
+            (
+                lambda: Part(raw=b"%PDF-1.7 cut", media_type="application/pdf"),
+                "Invalid, truncated, or incorrectly labeled PDF.",
+            ),
+            (lambda: _image("GIF", frames=2), "Only static images are supported."),
+            (
+                lambda: Part(raw=_image("GIF").raw, media_type="image/png"),
+                "Invalid, truncated, or incorrectly labeled image.",
+            ),
+            (lambda: _pdf(b"trailer\n<< /Size 9 /Encrypt 5 0 R >>"), ENCRYPTED),
+            (lambda: _pdf(b"<</Type/XRef/Encrypt 5 0 R/Length 1>>stream\nx\nendstream"), ENCRYPTED),
+        ],
+        ids=["text", "url", "pdf", "animated", "label", "encrypted", "encrypted-xref-stream"],
+    )
+    async def test_bad_file_fails_when_its_turn_comes(
+        self, make_adapter, agy, workdir, mode, part, error
+    ):
+        context = _file_context(Part(text="hi"), _file(), part())
+        images = "image" in error
+        adapter = make_adapter(image_input=images)
+        adapter._sessions["ctx"] = CONV
+        async with asyncio.timeout(5):
+            async with adapter._get_context_lock("ctx"):
+                job = asyncio.create_task(_run(adapter, mode, context))
+                await asyncio.sleep(0.05)
+                assert not job.done()
+            with pytest.raises(UserFacingError) as caught:
+                await job
+        assert str(caught.value) == error
+        assert agy.argvs == [] and list(workdir.iterdir()) == []
+        assert adapter._sessions == {"ctx": CONV}
+
+    @pytest.mark.parametrize("resumed", [False, True])
+    async def test_images_pdfs_and_text_files_in_one_message(
+        self, make_adapter, agy, workdir, mode, resumed
+    ):
+        adapter = make_adapter(image_input=True)
+        if resumed:
+            adapter._sessions["ctx"] = CONV
+        # Only PDFs are searched for /Encrypt.
+        files = [_image("JPEG"), _pdf(), _file(b"a,/Encrypt", "text/csv"), _image("PNG")]
+        parts = [files[0], Part(text="Compare"), files[1], files[2], Part(text="now"), files[3]]
+        assert await _run(adapter, mode, _file_context(*parts)) == "done"
+
+        (argv,) = agy.argvs
+        folder = FOLDER.search(argv[-1]).group()
+        listed = [f"{folder}/{name}" for name in ("0.jpg", "1.pdf", "2.csv", "3.png")]
+        assert argv[-1] == "--print=" + antigravity.prompt_with_files("Compare\nnow", listed)
+        assert ("--conversation" in argv) is resumed
+        assert agy.contents == [[part.raw for part in files]]
+        assert agy.log == [("spawn", True), ("wait", True)]
+        assert list(workdir.iterdir()) == []
+
+    async def test_only_the_enabled_kind_is_accepted(self, make_adapter, agy, workdir, mode):
+        text, image = Part(text="Look"), _image()
+        images = make_adapter(file_input=False, image_input=True)
+        assert await _run(images, mode, _file_context(text, image)) == "done"
+        with pytest.raises(UserFacingError, match="^Missing or unsupported image MIME type.$"):
+            await _run(images, mode, _file_context(text, _pdf()))
+        with pytest.raises(UserFacingError, match="requires a text prompt alongside images.$"):
+            await _run(images, mode, _file_context(image))
+        files = make_adapter()
+        assert await _run(files, mode, _file_context(text, _pdf())) == "done"
+        with pytest.raises(UserFacingError, match="^Missing or unsupported file MIME type.$"):
+            await _run(files, mode, _file_context(text, image))
+        assert len(agy.argvs) == 2 and list(workdir.iterdir()) == []
+
+    async def test_failed_media_turn_stays_private(self, make_adapter, agy, workdir, mode, caplog):
+        def prepare(private):
+            agy.stderr = private
+            agy.after = [_init(), _result(status="ERROR", error=private)]
+
+        agy.prepare = prepare
+        context = _file_context(Part(text="Read it"), _image(), _pdf())
+        with caplog.at_level("DEBUG"), pytest.raises(RuntimeError) as caught:
+            await _run(make_adapter(image_input=True), mode, context)
+        assert str(caught.value) == "Antigravity file request failed (RuntimeError)"
+        assert len(agy.argvs) == 1 and list(workdir.iterdir()) == []
+        _expect_private(_shown(caught.value, caplog), workdir)
+
+    async def test_refused_pdf_drops_the_conversation_and_its_files(
+        self, make_adapter, agy, workdir, mode
+    ):
+        adapter = make_adapter()
+        adapter._sessions["ctx"] = CONV
+        agy.after = [_init(), _result(status="ERROR", error=API_REFUSAL)]
+        agy.code, agy.stderr = 3, f"error: {API_REFUSAL}"
+        with pytest.raises(UserFacingError) as caught:
+            await _run(adapter, mode, _file_context(Part(text="Read it"), _pdf()))
+        assert str(caught.value) == BLOCKED
+        assert agy.log == [("spawn", True), ("kill", True), ("wait", True)]
+        assert adapter._sessions == {} and list(workdir.iterdir()) == []
 
     async def test_type_outside_the_subset_fails(self, make_adapter, agy, mode):
         with pytest.raises(UserFacingError, match="MIME"):
@@ -1346,6 +1516,95 @@ class TestFileTurn:
         _expect_private(_shown(caught.value, caplog), workdir)
 
 
+# What agy 1.6.6 prints when the model API refuses a file that is in the conversation
+# (a PDF with a password): in that turn and, since agy keeps the file, in each later one.
+API_REFUSAL = (
+    "INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is "
+    "empty, corrupted, or malformed."
+)
+BLOCKED = (
+    "Antigravity could not process a file in this conversation. Send your message again "
+    "without that file. It starts without the earlier history."
+)
+
+
+@pytest.mark.parametrize("mode", ["invoke", "stream"])
+@pytest.mark.parametrize("attached", [False, True], ids=["text", "file"])
+class TestBlockedConversation:
+    @staticmethod
+    def _spawn(events, *, code=0, stderr=""):
+        """A process for either path: invoke() of a text turn reads it as a whole."""
+        proc = _stream_proc(events, stderr=stderr.encode(), returncode=code)
+        proc.communicate = AsyncMock(return_value=(_stdout(*events).encode(), stderr.encode()))
+        return proc
+
+    def _refused(self, error=API_REFUSAL):
+        events = [_init(), _result(status="ERROR", error=error)]
+        return self._spawn(events, code=3, stderr=f"error: {error}")
+
+    @staticmethod
+    def _context(attached):
+        return _file_context(*[Part(text="Read it"), _file()][: 1 + attached])
+
+    async def test_it_is_dropped_and_the_next_message_starts_fresh(
+        self, make_adapter, workdir, tmp_path, mode, attached, caplog
+    ):
+        adapter = make_adapter()
+        adapter._remember_session("ctx", CONV)
+        adapter._remember_session("other", "kept")
+        fresh = self._spawn([_init("new"), _delta("done"), _result("done", conversation_id="new")])
+        with (
+            caplog.at_level("INFO"),
+            patch(
+                "a2a_adapter.base_adapter.create_subprocess_exec",
+                side_effect=[self._refused(), fresh],
+            ) as spawn,
+        ):
+            with pytest.raises(UserFacingError) as caught:
+                await _run(adapter, mode, self._context(attached))
+            assert str(caught.value) == BLOCKED
+            assert spawn.call_count == 1  # no retry
+            assert adapter._sessions == {"other": "kept"}
+            assert json.loads((tmp_path / "sessions.json").read_text()) == {"other": "kept"}
+            assert await _run(adapter, mode, self._context(attached)) == "done"
+        assert ["--conversation" in call.args for call in spawn.call_args_list] == [True, False]
+        assert adapter._sessions["ctx"] == "new"
+        shown = _shown(caught.value, caplog)
+        _expect_private(shown, workdir)
+        assert "INVALID_ARGUMENT" not in shown
+        assert [r.levelname for r in caplog.records if "file" in r.getMessage()] == ["WARNING"]
+
+    @pytest.mark.parametrize("context_id", ["ctx", None])
+    async def test_nothing_stored(self, make_adapter, tmp_path, mode, attached, context_id):
+        adapter = make_adapter()
+        with patch("a2a_adapter.base_adapter.create_subprocess_exec", return_value=self._refused()):
+            with pytest.raises(UserFacingError, match=re.escape(BLOCKED)):
+                await _run(adapter, mode, self._context(attached), context_id)
+        assert adapter._sessions == {} and not (tmp_path / "sessions.json").exists()
+
+    async def test_another_invalid_argument_keeps_it(self, make_adapter, mode, attached):
+        adapter = make_adapter()
+        adapter._remember_session("ctx", CONV)
+        proc = self._refused("INVALID_ARGUMENT (code 400): Request contains an invalid argument.")
+        with patch("a2a_adapter.base_adapter.create_subprocess_exec", return_value=proc):
+            with pytest.raises(RuntimeError) as caught:
+                await _run(adapter, mode, self._context(attached))
+        assert not isinstance(caught.value, UserFacingError)
+        assert adapter._sessions == {"ctx": CONV}
+
+    async def test_the_same_words_in_a_reply_or_tool_output_keep_it(
+        self, make_adapter, mode, attached
+    ):
+        adapter = make_adapter()
+        adapter._remember_session("ctx", CONV)
+        proc = self._spawn(
+            [_init(), _tool_step(API_REFUSAL), _delta(API_REFUSAL), _result(API_REFUSAL)]
+        )
+        with patch("a2a_adapter.base_adapter.create_subprocess_exec", return_value=proc):
+            assert await _run(adapter, mode, self._context(attached)) == API_REFUSAL
+        assert adapter._sessions == {"ctx": CONV}
+
+
 def _block(monkeypatch, owner, name, applies, *, fail=False):
     """Hold ``owner.name`` in its worker thread until released, then maybe fail."""
     loop = asyncio.get_running_loop()
@@ -1401,6 +1660,14 @@ class TestFileOutput:
         assert not list(workdir.iterdir())
         _expect_private(caplog.text, workdir)
         assert ".a2a-out-" not in caplog.text
+
+    async def test_pdf_in_and_file_out(self, make_adapter, agy, workdir):
+        agy.outputs = {"table.csv": b"a,b"}
+        context = _file_context(Part(text="Export the table"), _pdf())
+        reply = await make_adapter(file_output=True).invoke("ignored", "ctx", context=context)
+        assert reply == "done" and [part.raw for part in reply.files] == [b"a,b"]
+        assert agy.contents == [[_pdf().raw]]
+        assert not list(workdir.iterdir())
 
     async def test_stream_keeps_deltas_live_but_sends_files_after_cleanup(
         self, make_adapter, agy, workdir, monkeypatch
@@ -1539,7 +1806,17 @@ class TestStoppingFileTurns:
     @pytest.mark.parametrize("action", ["cancel", "close"])
     @pytest.mark.parametrize(
         "when",
-        ["mkdtemp", "write", "failed-write", "spawn", "run", "linger", "removal", "failed-removal"],
+        [
+            "decode",
+            "mkdtemp",
+            "write",
+            "failed-write",
+            "spawn",
+            "run",
+            "linger",
+            "removal",
+            "failed-removal",
+        ],
     )
     async def test_stop_waits_for_the_cleanup(
         self, make_adapter, agy, workdir, monkeypatch, caplog, when, action
@@ -1548,7 +1825,10 @@ class TestStoppingFileTurns:
         context = _file_context()
         entered, release = agy.running, threading.Event()
         expected = [("spawn", True), ("kill", True), ("wait", True)]
-        if when == "mkdtemp":
+        if when == "decode":
+            entered, release = _block(monkeypatch, antigravity, "read_files", lambda *_: True)
+            expected = []
+        elif when == "mkdtemp":
             entered, release = _block(monkeypatch, tempfile, "mkdtemp", lambda *_: True)
             expected = []
         elif when in ("write", "failed-write"):
@@ -1589,7 +1869,7 @@ class TestStoppingFileTurns:
             with caplog.at_level("DEBUG"):
                 job = asyncio.create_task(_run(adapter, "stream", context))
                 await entered.wait()
-                assert when == "mkdtemp" or list(workdir.iterdir())
+                assert when in ("decode", "mkdtemp") or list(workdir.iterdir())
                 # Late, so a stop that does not wait returns before it.
                 asyncio.get_running_loop().call_later(0.05, release.set)
                 if action == "cancel":
@@ -1635,6 +1915,48 @@ class TestStoppingFileTurns:
                     await asyncio.sleep(0.01)
             assert list(workdir.iterdir()) == []
         assert agy.log == [("spawn", True), ("kill", True), ("wait", True)]
+
+    async def test_timeout_while_a_file_is_checked(self, make_adapter, agy, workdir, monkeypatch):
+        entered, release = _block(monkeypatch, antigravity, "read_files", lambda *_: True)
+        asyncio.get_running_loop().call_later(0.4, release.set)
+        async with asyncio.timeout(10):
+            with pytest.raises(AgentTimeoutError, match="timed out after 0.2 seconds"):
+                await _run(make_adapter(timeout=0.2), "stream")
+        assert entered.is_set() and release.is_set()  # the worker was waited for
+        assert agy.argvs == [] and list(workdir.iterdir()) == []
+
+    async def test_messages_keep_their_order_while_an_image_is_decoded(
+        self, make_adapter, agy, workdir, monkeypatch
+    ):
+        adapter = make_adapter(image_input=True)
+        decoded = []
+        entered, release = _block(
+            monkeypatch,
+            antigravity,
+            "read_files",
+            lambda context, *_: decoded.append(context.task_id) or True,
+        )
+
+        def send(name, context_id, *parts):
+            context = _file_context(Part(text=name), *parts, task_id=name)
+            job = asyncio.create_task(_run(adapter, "stream", context, context_id, name))
+            return context, job
+
+        async with asyncio.timeout(10):
+            _, first = send("image", "same", _image())
+            await entered.wait()
+            _, second = send("text", "same")
+            waiting, third = send("other-image", "third", _image())
+            assert await send("other", "second")[1] == "done"  # not held up by the decoder
+            assert decoded == ["image"]
+            await adapter.cancel(context=waiting)
+            with pytest.raises(CancelledByAdapterError):
+                await third
+            release.set()
+            assert await first == await second == "done"
+        order = [prompt.splitlines()[0] for prompt in agy.prompts]
+        assert order == ["--print=other", "--print=image", "--print=text"]
+        assert decoded == ["image"] and list(workdir.iterdir()) == []
 
     async def test_timeout_during_a_burst_of_output_reaps_agy_before_the_removal(
         self, make_adapter, agy, workdir

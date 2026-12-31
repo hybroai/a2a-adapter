@@ -449,6 +449,51 @@ and prints a notice on stderr, but its wording is undocumented and covers every
 tool, the agent may have read the file another way, and by then the reply is
 already streamed. The prompt asks the agent to say when it cannot read a file.
 
+### Antigravity images and PDFs
+
+`file_input` also takes PDFs, and `image_input` takes images. Both are saved,
+listed in the prompt and removed exactly like text files, in one numbering
+(`0.png`, `1.pdf`, `2.csv`): `agy --print` and its stream-json input carry only
+text, and `read_file` opens images and PDFs since `agy` 1.6.1 (its changelog). `agy acp` takes
+real attachments, but is another protocol with sessions and permission requests
+of its own.
+
+`_staged_inputs` checks the files in a worker thread, since decoding an image can
+take long, and one message at a time, so that only one is being decoded. It does
+so under the context lock: before it, the conversation's next message could
+overtake this one. A bad file therefore fails when its turn comes. Missing text
+and "not enabled" are still checked before the lock.
+
+`_checked_files` refuses a PDF that contains `/Encrypt`, before `agy` starts,
+because a locked one blocks the conversation (next section). The entry stands
+unencrypted in the trailer or the cross-reference stream's dictionary. A PDF that
+opens without a password but restricts printing is refused too, since telling them
+apart needs decryption, and so is one with that word in an uncompressed part. The check is not in the shared `_image_input.py`: Claude Code
+takes a refused file out of its session itself.
+
+Live check on 2026-12-30 with `agy` 1.6.6 (macOS, consumer login, a Gemini model):
+`read_file` opened PNG, JPEG, WebP and GIF files, a PDF with 260 pages of pictures
+(in page ranges) and one of 10 MB, all in the git-ignored directory. Other accounts
+and models were not checked.
+
+### Antigravity blocked conversations
+
+When the model API refuses a file, `agy` 1.6.6 ends with `ERROR` and exit code 3
+but keeps the file in its history and sends it again with every message, so a
+text-only message fails the same way (live check with a password-protected PDF;
+[antigravity-cli#2965](https://github.com/google-antigravity/antigravity-cli/issues/2965)).
+Headless `agy` can neither fork nor rewind a conversation. On that error
+`_drop_blocked_conversation` removes the stored conversation, under the context lock,
+and fails the task with a `UserFacingError`; the next message starts a new one. It
+covers every run, with or without attachments: `agy` can open such a file in the
+project itself, and a canceled turn can leave one behind. The message is not sent
+again automatically, since the turn may have run tools and a reply without the history
+would look normal.
+
+The match is one phrase of the API's own text. Some files are refused with only
+"Request contains an invalid argument.", which other faults share, so those
+conversations stay blocked and the client has to start a new one.
+
 ### Antigravity file output
 
 `file_output=True` uses `_file_turn` for every message. The adapter creates
@@ -675,7 +720,7 @@ counts as work started, so invoke and stream cannot drift apart.
 Bridge between `BaseA2AAdapter` and A2A SDK's `AgentExecutor`:
 
 - Extracts `user_input` from `RequestContext.get_user_input()`
-- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, `AntigravityAdapter` unless `file_input` is on, and `ClaudeCodeAdapter`, `CodexAdapter`, `DeepSeekHarnessAdapter`, `PiAdapter` and `OmpAdapter` unless `image_input` or `file_input` is on. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
+- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, and `AntigravityAdapter`, `ClaudeCodeAdapter`, `CodexAdapter`, `DeepSeekHarnessAdapter`, `PiAdapter` and `OmpAdapter` unless `image_input` or `file_input` is on. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
 - Puts a copy of the user's message into the `history` of the new task it enqueues, with the content or link of each file emptied (the name and type stay; a link can hold a signature). The SDK adds the rest: a follow-up message as it was sent, with its files, and each earlier status message when the next status arrives. So `history` holds, in order, the user's message, the agent's progress messages, and after a question the question and the reply; the last answer or open question is only in `status.message`. A message that reuses a `messageId` already in the history is not added
 - Calls `adapter.invoke()` or `adapter.stream()`
 - Converts results to A2A events via `TaskUpdater`
@@ -850,7 +895,7 @@ a2a_adapter/
 ├── adapter.py           # [deprecated] v0.1 BaseAgentAdapter
 ├── client.py            # [deprecated] v0.1 server helpers
 ├── _image_input.py      # Inline image checks and the shared attachment helpers
-├── _file_input.py       # Private storage and prompt for text files (Claude Code, Codex, Antigravity, DeepSeek Harness, Pi, omp)
+├── _file_input.py       # Private storage and prompt for files (text; for Antigravity also images and PDFs) (Claude Code, Codex, Antigravity, DeepSeek Harness, Pi, omp)
 ├── _file_output.py      # Per-turn outbox for files sent back to the client
 └── integrations/
     ├── __init__.py      # Lazy exports for all adapters
@@ -884,7 +929,7 @@ a2a_adapter/
   against fake CLIs, a local DeepSeek SDK double and local HTTP backends.
   `tests/e2e/contracts.py` checks the same public A2A responses over both transports.
 - **Image loopback** (`uv run --extra images python -m tests.image_runtime`)
-  checks Claude, Codex, Pi, omp and dsh separately from the core-only scenarios.
+  checks Antigravity, Claude, Codex, Pi, omp and dsh separately from the core-only scenarios.
 - **Live compatibility** (`.claude/skills/verify-live/`) — manual checks against
   installed CLIs, never part of pytest or CI.
 
