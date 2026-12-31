@@ -142,8 +142,9 @@ are listed before the SIGTERM, and those that still run are killed too. This
 covers cancel, timeout, `close()` and Ctrl+C; `tasks/cancel` returns once the CLI
 has exited and its output is closed. A CLI that was asked to stop is not run again as one with a stale
 session. The timeout or interruption of a streaming run does not use the grace.
-A non-streaming run whose CLI is just starting when the adapter closes is stopped
-as well, in every CLI adapter.
+A run whose CLI is just starting at `close()` or Ctrl+C is stopped as well,
+streaming or not, in every adapter built on this runtime. New turns that run under
+`_owned_stream` (file input or output) are refused after either.
 
 `PiAdapter` and `OmpAdapter`, which
 run their own long-lived process, spawn it the same way. Pi gets SIGTERM first
