@@ -683,6 +683,10 @@ class _MessageTexts:
         return AgentMessages("", text)
 
 
+class _AdapterClosedError(RuntimeError):
+    """The adapter was stopped (close, Ctrl+C) before this turn ended. Quotes nothing private."""
+
+
 class BaseA2AAdapter(ABC):
     """The only interface framework developers need to implement.
 
@@ -766,8 +770,8 @@ class BaseA2AAdapter(ABC):
             weakref.WeakKeyDictionary()
         )
         self._owned_turns: dict[str, asyncio.Task[None]] = {}
-        # How often the adapter was stopped (close, Ctrl+C): a run whose spawn sees it
-        # change is stopped too. Later runs may go on, so a flag would miss the next stop.
+        # How often the adapter was stopped (close, Ctrl+C); see _check_open(). Later
+        # turns may go on, so a flag would miss the next stop.
         self._closing = 0
         self._cancelled_tasks: set[str] = set()
         self._killed_tasks: set[str] = set()
@@ -997,8 +1001,8 @@ class BaseA2AAdapter(ABC):
         Called from the server's signal handler on Ctrl+C, so it does no
         awaiting and clears no state; in-flight requests then fail promptly
         and ``close()`` does the rest. A CLI that is just starting is killed
-        once its spawn returns, and new prepared turns are refused; one that
-        is still being prepared is not stopped here and may start its CLI.
+        once its spawn returns. New prepared turns are refused, and turns that
+        wait or are still being prepared fail at their next ``_check_open()``.
         With ``_stop_grace`` the CLIs get a SIGTERM now and the SIGKILL after
         it. No-op for non-CLI adapters.
         """
@@ -1075,7 +1079,8 @@ class BaseA2AAdapter(ABC):
         cap. The caller keeps any transient identity (for the per-context
         lock and the task-id fallback) separate from this key.
         """
-        stops = self._closing
+        # An owned turn began before any stop, maybe long before this run.
+        stops = 0 if task_id in self._owned_turns else self._closing
         # 1. Cancel check
         if task_id in self._cancelled_tasks:
             self._cancelled_tasks.discard(task_id)
@@ -1093,6 +1098,7 @@ class BaseA2AAdapter(ABC):
         # 3. An owned turn may expire while building a command or preparing a retry.
         if deadline is not None and asyncio.get_running_loop().time() >= deadline:
             raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
+        self._check_open(stops)
         spawn = _spawn_owned if deadline is not None or build_command is not None else _spawn_cli
         try:
             proc = await spawn(
@@ -1122,8 +1128,7 @@ class BaseA2AAdapter(ABC):
         aborted = False
         try:
             try:
-                if self._closing != stops:  # while the CLI was starting
-                    raise RuntimeError(f"{type(self).__name__} is closed")
+                self._check_open(stops)  # while the CLI was starting
                 if deadline is not None and asyncio.get_running_loop().time() >= deadline:
                     raise asyncio.TimeoutError
                 communicate = (
@@ -1182,6 +1187,7 @@ class BaseA2AAdapter(ABC):
                     or is_stale(stdout_text, stderr_text)
                 )
             if stale:
+                self._check_open(stops)  # the retry counts as a new arrival
                 return await self._retry_without_resume(
                     context_key,
                     task_id,
@@ -1206,20 +1212,24 @@ class BaseA2AAdapter(ABC):
 
         # 8. Parse (subclass hook). A CLI may exit 0 and report the missing
         # session only as a failed turn, so the hook is checked here too.
+        stale = False
         try:
             result = self._parse_invoke_output(output_text, context_key)
         except Exception:
-            if retryable and build_command is None and is_stale(stdout_text, stderr_text):
-                return await self._retry_without_resume(
-                    context_key,
-                    task_id,
-                    user_input,
-                    deadline,
-                    build_command,
-                    before_retry,
-                    allow_empty_text,
-                )
-            raise
+            stale = retryable and build_command is None and is_stale(stdout_text, stderr_text)
+            if not stale:
+                raise
+        if stale:  # out here, so that no later error is chained to the CLI's text
+            self._check_open(stops)
+            return await self._retry_without_resume(
+                context_key,
+                task_id,
+                user_input,
+                deadline,
+                build_command,
+                before_retry,
+                allow_empty_text,
+            )
 
         # 9. Persist session
         if result.session_id:
@@ -1279,8 +1289,7 @@ class BaseA2AAdapter(ABC):
         Only one chunk can be outstanding. The deadline can interrupt the producer
         even while the consumer is doing unrelated work between two __anext__ calls.
         """
-        if self._closing:
-            raise RuntimeError("Adapter is closed")
+        self._check_open()
         if task_id in self._cancelled_tasks:
             self._cancelled_tasks.discard(task_id)
             raise CancelledByAdapterError("Task cancelled before preparation")
@@ -1324,8 +1333,7 @@ class BaseA2AAdapter(ABC):
             if expired:
                 raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
             if owner.cancelled():
-                if self._closing:
-                    raise RuntimeError("Adapter is closed")
+                self._check_open()
                 raise CancelledByAdapterError("Task cancelled")
             owner.result()
         finally:
@@ -1349,7 +1357,8 @@ class BaseA2AAdapter(ABC):
         ``context_key=None`` is context-free, as in :meth:`_run_subprocess`:
         no saved session is resumed and the returned session is not stored.
         """
-        stops = self._closing
+        # An owned turn began before any stop, maybe long before this run.
+        stops = 0 if task_id in self._owned_turns else self._closing
         # 1. Cancel check
         if task_id in self._cancelled_tasks:
             self._cancelled_tasks.discard(task_id)
@@ -1366,6 +1375,7 @@ class BaseA2AAdapter(ABC):
                 raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
 
         # 3. Spawn
+        self._check_open(stops)
         spawn = _spawn_owned if build_command is not None else _spawn_cli
         try:
             proc = await spawn(
@@ -1437,8 +1447,7 @@ class BaseA2AAdapter(ABC):
         stale = False
 
         try:
-            if self._closing != stops:  # while the CLI was starting
-                raise RuntimeError(f"{type(self).__name__} is closed")
+            self._check_open(stops)  # while the CLI was starting
             assert proc.stdout is not None
             while True:
                 async with asyncio.timeout(_remaining()):
@@ -1552,6 +1561,7 @@ class BaseA2AAdapter(ABC):
                 )
             )
         ):
+            self._check_open(stops)  # the retry counts as a new arrival
             self._forget_stale_session(context_key)
             # Prepared turns keep their deadline and inputs, not failed output.
             if before_retry is not None:
@@ -1604,6 +1614,24 @@ class BaseA2AAdapter(ABC):
             lock = asyncio.Lock()
             self._context_locks[context_key] = lock
         return lock
+
+    def _check_open(self, stops: int = 0) -> None:
+        """Fail a turn that began when the adapter had been stopped ``stops`` times, if it was since.
+
+        Ctrl+C reaches only CLIs, and ``close()`` also turns under :meth:`_owned_stream`,
+        so a turn checks this after each wait and before each step. Owned turns pass
+        no ``stops``: none begins once the adapter was stopped. Other turns pass the
+        ``_closing`` they arrived with, since the adapter may be used again.
+        """
+        if self._closing != stops:
+            raise _AdapterClosedError(f"{type(self).__name__} is closed")
+
+    @contextlib.asynccontextmanager
+    async def _hold(self, lock: asyncio.Lock, stops: int = 0) -> AsyncIterator[None]:
+        """Hold ``lock``, unless the adapter was stopped meanwhile (see :meth:`_check_open`)."""
+        async with lock:
+            self._check_open(stops)
+            yield
 
     def _build_env(self) -> dict[str, str]:
         """Build subprocess environment: os.environ (minus server secrets) + self.env_vars."""
