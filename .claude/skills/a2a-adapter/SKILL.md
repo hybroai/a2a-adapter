@@ -94,6 +94,7 @@ serve_agent(adapter, host="127.0.0.1", port=9000) # Start A2A server
 | DeepSeek Harness returning files | `DeepSeekHarnessAdapter(working_dir=..., file_output=True)` with workspace write access and trusted clients |
 | DeepSeek Harness with inline images | `DeepSeekHarnessAdapter(working_dir=..., provider="deepseek-official", model="deepseek-flash", image_input=True)` with a stock SDK profile and attachment store |
 | DeepSeek Harness, one stateless task per request | `DeepSeekHarnessHeadlessAdapter(working_dir=...)` |
+| The same with inline text files or files in the reply | `DeepSeekHarnessHeadlessAdapter(working_dir=..., file_input=True, file_output=True)`, trusted clients and a nonblank text prompt; tested with a fake CLI only |
 | OpenClaw agent | `OpenClawAdapter(...)` |
 | Hermes Agent | `HermesAdapter(...)` |
 | Local Ollama model | `OllamaAdapter(model="llama3.2")` |

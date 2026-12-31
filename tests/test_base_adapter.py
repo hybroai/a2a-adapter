@@ -1242,6 +1242,22 @@ class _StaleHookAdapter(BaseA2AAdapter):
         return self.marker in stdout_text or self.marker in stderr_text
 
 
+@pytest.mark.parametrize("allowed", [False, True])
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_run_subprocess_accepts_an_empty_reply_only_when_asked(tmp_path, allowed, resumed):
+    """The first run of a resumed session is stale; the retry follows the same rule."""
+    adapter = _StaleHookAdapter(tmp_path, scripts=["exit(1)"] * resumed + ["print()"])
+    if resumed:
+        adapter._sessions["ctx"] = "old"
+    run = adapter._run_subprocess("ctx", "task-1", user_input="hi", allow_empty_text=allowed)
+    if allowed:
+        assert await run == ""
+    else:
+        with pytest.raises(RuntimeError, match="empty output"):
+            await run
+    assert len(adapter.commands) == 1 + resumed
+
+
 def _invoke_proc(stdout: bytes, stderr: bytes, returncode: int):
     from unittest.mock import AsyncMock, MagicMock
 

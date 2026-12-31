@@ -127,10 +127,10 @@ cancel, timeout, `close()` and shutdown kill the CLI's whole process group
 CLI itself has already exited and left children in the group. A process
 that moves itself into a new session escapes the group, unless the adapter
 sets `_kill_detached_descendants` (Claude Code, Codex, Antigravity, OpenClaw and
-headless DeepSeek Harness do, since those CLIs start tool commands outside their own
-group): on a kill it then stops the CLI's group, finds its descendants with `ps`, and kills those outside
-the group first. A process whose parent has already exited is not found.
-Windows still kills only the direct child.
+headless DeepSeek Harness do, since those CLIs start tool commands outside their
+own group): on a kill it then stops the CLI's group, finds its descendants with
+`ps`, and kills those outside the group first. A process whose parent has already
+exited is not found. Windows still kills only the direct child.
 
 An adapter whose CLI works in another process sets `_stop_grace`, in seconds.
 `OpenClawAdapter` does, because OpenClaw's Gateway runs the turn, and goes on
@@ -571,7 +571,40 @@ output directories are removed. On success, cleanup and lock release
 precede file delivery. `invoke()` returns the final text with `.files`;
 `stream()` sends progress as before, followed by any final text not already
 reported, the skipped-file notice and `raw` parts. It checks cancellation
-and the deadline between parts. The headless adapter is unchanged.
+and the deadline between parts.
+
+### DeepSeek Harness headless files
+
+Headless `dsh` takes one text task and has no option for files, so
+`DeepSeekHarnessHeadlessAdapter` uses the same two folders in the working directory:
+`staged_files` for `file_input` (see [Antigravity text files](#antigravity-text-files))
+and the [shared outbox](#codex-file-output) for `file_output`. This follows the source
+of `dsh` 0.2.1rc2 and is tested with a fake CLI, not with the real one: `read` opens
+any path, and the default `workspace-write` mode lets the agent write below the
+directory `dsh` starts in. The paths in the prompt are absolute, since the agent has a
+tool that changes its working directory.
+
+`_file_turn` runs under `_owned_stream`, for a message with attachments when an input
+option is on and for every message with `file_output`. There is no lock per
+conversation: turns share no session and no folder. Only the check of the attachments
+runs for one message at a time. `DSH_HOME` is created right before `dsh` starts, so a
+refused message leaves nothing behind. Collection needs exit code 0, which `dsh` gives
+only for a completed turn. A completed turn without text prints an empty line, so
+`_run_subprocess` gets `allow_empty_text`, and the turn fails after collection if there
+is no text, file or notice.
+
+On a stop the runtime kills `dsh` and the commands it started in sessions of their
+own, waits for `dsh`, and then the folders are removed. Only `_owned_stream` times the
+turn.
+
+`dsh` prints the model's reasoning on stderr, which can quote a file. So a turn with
+attachments passes `build_command`, which keeps stderr out of the runtime's error, and
+fails with one fixed `UserFacingError`. A turn with only `file_output` on fails like a
+text turn, with `dsh`'s stderr in the log.
+
+The constructor sets `_image_policy` and an instance `_rejects_attachments = False`
+only when an input option is on. A disabled policy would make `_check_card_images`
+refuse the card of a subclass that reads the files itself and lists image types.
 
 ### Pi and omp RPC inline images
 
@@ -720,7 +753,7 @@ counts as work started, so invoke and stream cannot drift apart.
 Bridge between `BaseA2AAdapter` and A2A SDK's `AgentExecutor`:
 
 - Extracts `user_input` from `RequestContext.get_user_input()`
-- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, and `AntigravityAdapter`, `ClaudeCodeAdapter`, `CodexAdapter`, `DeepSeekHarnessAdapter`, `PiAdapter` and `OmpAdapter` unless `image_input` or `file_input` is on. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
+- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, and `AntigravityAdapter`, `ClaudeCodeAdapter`, `CodexAdapter`, `DeepSeekHarnessAdapter`, `PiAdapter` and `OmpAdapter` unless `image_input` or `file_input` is on, and `DeepSeekHarnessHeadlessAdapter` unless `file_input` is on. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
 - Puts a copy of the user's message into the `history` of the new task it enqueues, with the content or link of each file emptied (the name and type stay; a link can hold a signature). The SDK adds the rest: a follow-up message as it was sent, with its files, and each earlier status message when the next status arrives. So `history` holds, in order, the user's message, the agent's progress messages, and after a question the question and the reply; the last answer or open question is only in `status.message`. A message that reuses a `messageId` already in the history is not added
 - Calls `adapter.invoke()` or `adapter.stream()`
 - Converts results to A2A events via `TaskUpdater`
@@ -864,7 +897,7 @@ Each adapter extends `BaseA2AAdapter` with framework-specific logic:
 | `PiAdapter` | One `pi --mode rpc` process and session per conversation, kept open between turns; optional outbox | Yes (JSONL events) |
 | `OmpAdapter` | One `omp --mode rpc` process and session per conversation, kept open between turns; the stdout reader drives each turn's state, one abort per turn, then a kill; optional outbox | Yes (JSONL events) |
 | `DeepSeekHarnessAdapter` | One `deepseek-harness-sdk` runtime (`dsh` over stdio JSON-RPC) on a single worker thread; one durable session per `context_id`; streams each assistant message | Yes |
-| `DeepSeekHarnessHeadlessAdapter` | `dsh --profile headless` subprocess, task on stdin; stateless by design, every turn is a fresh dsh session | No |
+| `DeepSeekHarnessHeadlessAdapter` | `dsh --profile headless` subprocess, task on stdin; stateless by design, every turn is a fresh dsh session; optional outbox | No |
 | `CallableAdapter` | Direct function call | Optional |
 
 **Input pipeline (all adapters):** `input_mapper` > JSON parse > `input_key` fallback.
@@ -895,7 +928,7 @@ a2a_adapter/
 ├── adapter.py           # [deprecated] v0.1 BaseAgentAdapter
 ├── client.py            # [deprecated] v0.1 server helpers
 ├── _image_input.py      # Inline image checks and the shared attachment helpers
-├── _file_input.py       # Private storage and prompt for files (text; for Antigravity also images and PDFs) (Claude Code, Codex, Antigravity, DeepSeek Harness, Pi, omp)
+├── _file_input.py       # Private storage and prompt for files (text; for Antigravity also images and PDFs) (Claude Code, Codex, Antigravity, DeepSeek Harness (SDK and headless), Pi, omp)
 ├── _file_output.py      # Per-turn outbox for files sent back to the client
 └── integrations/
     ├── __init__.py      # Lazy exports for all adapters

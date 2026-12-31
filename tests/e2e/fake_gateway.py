@@ -17,6 +17,7 @@ from .fake_agent import STATE, record_pids, start_child, start_tool, write_json
 
 PNG = "https://cdn.example.com/chart.png"
 PDF = "https://cdn.example.com/report.pdf"
+PRIVATE_REASONING = "private-reasoning-3d70"  # only a failed turn with files prints it
 # OpenClaw replies carrying media; none of them touches session state.
 MEDIA_OUTPUTS = {
     "media-mixed": {
@@ -121,6 +122,16 @@ def openclaw_reply(prompt: str, session: Path) -> dict:
     return {"payloads": [{"text": f"previous: {previous}"}, {"text": prompt}]}
 
 
+def headless_files(prompt: str) -> tuple[str, list[Path], Path | None]:
+    """Split what the adapter appends when files are on from the user's text."""
+    outbox = re.search(r"\n\nIf the user should get a file from you, .*? in `(.+?)`\.", prompt)
+    if outbox:
+        prompt = prompt[: outbox.start()]
+    text, _, listed = prompt.partition("\n\nThe user attached these files, in this order.")
+    files = [Path(path) for path in re.findall(r"^- (.+)$", listed, re.MULTILINE)]
+    return text, files, Path(outbox[1]) if outbox else None
+
+
 def main() -> int:
     if not Path.cwd().samefile(sys.argv[1]):
         raise SystemExit("wrong working directory")
@@ -134,6 +145,9 @@ def main() -> int:
         session, local = openclaw_session(argv)
 
     prompt = sys.stdin.read()
+    files, outbox = [], None
+    if headless:
+        prompt, files, outbox = headless_files(prompt)
     if not headless and (refusal := openclaw_admission(local)):
         print(json.dumps({"ok": False, "error": {"type": "cli_error", "message": refusal}}))
         return 1
@@ -149,9 +163,14 @@ def main() -> int:
         if prompt == "fail":
             print("partial output")
             print("private CLI error", file=sys.stderr)
+            for path in files:
+                print(f"dsh: reasoning:\n{PRIVATE_REASONING} {path}", file=sys.stderr)
             return 1
-        if prompt != "empty":
-            print(f"headless: {prompt}")
+        if outbox and prompt in ("convert", "file only"):
+            data = b"".join(path.read_bytes() for path in files)
+            (outbox / "report.csv").write_bytes(data or b"a,b\n")
+        # A completed run in which the agent wrote no text prints an empty line.
+        print("" if prompt in ("empty", "file only") else f"headless: {prompt}")
     else:
         reply = openclaw_reply(prompt, session)
         print(json.dumps(reply if local else {"runId": "r", "status": "ok", "result": reply}))

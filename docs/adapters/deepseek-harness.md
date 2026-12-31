@@ -5,9 +5,10 @@ Streaming is supported. Example:
 [examples/deepseek_harness_agent.py](../../examples/deepseek_harness_agent.py).
 
 `DeepSeekHarnessHeadlessAdapter` runs the headless CLI. It is stateless,
-does not stream, and has no CLI subcommand.
+does not stream, and has no CLI subcommand. It is described in
+[Headless mode](#headless-mode); everything before that is about the SDK adapter.
 
-With the SDK adapter the result is the agent's last message; earlier ones are
+The result is the agent's last message; earlier ones are
 sent as progress. See
 [How the reply is sent](../server.md#how-the-reply-is-sent).
 
@@ -162,7 +163,7 @@ Before you turn this on:
 PDFs and other binary files are not supported as input. The SDK takes only text and
 images: its [server](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.5/packages/sdk/server/README.md)
 accepts "raster images, not general file uploads" (checked in 0.2.1-rc.2 and
-0.3.0-rc.5). Headless mode accepts no files.
+0.3.0-rc.5).
 
 ## File output
 
@@ -177,8 +178,7 @@ a2a-adapter dsh --file-output
 
 In Python, use `DeepSeekHarnessAdapter(working_dir=".", file_output=True)`.
 File output is off by default and independent of `--file-input` and
-`--image-input`. It does not require the images extra. The headless adapter
-does not support file output.
+`--image-input`. It does not require the images extra.
 
 Ask, for example, "Export this table as report.csv." The adapter tells
 DeepSeek Harness to put files for you in a private, git-ignored folder for
@@ -205,3 +205,69 @@ into attachments. If the agent leaves the folder empty, only text comes back.
   files. After a hard kill or cleanup failure, remove leftover `.a2a-out-*`
   folders when no server is running. Anyone with access to the stored task
   can read the returned files.
+
+## Headless mode
+
+`DeepSeekHarnessHeadlessAdapter` runs `dsh --profile headless` once per message.
+Every message is a new `dsh` session, so a `contextId` carries no history. Text
+files in and files out are off by default:
+
+```python
+from pathlib import Path
+from a2a.types import Part
+from a2a_adapter import DeepSeekHarnessHeadlessAdapter, serve_agent
+
+dsh = DeepSeekHarnessHeadlessAdapter(working_dir=".", file_input=True, file_output=True)
+parts = [
+    Part(text="Add a total row and send me the table as report.csv."),
+    Part(raw=Path("sales.csv").read_bytes(), media_type="text/csv"),
+]
+serve_agent(dsh, port=9014)
+```
+
+**Not checked with the real agent.** This follows the source of `dsh` 0.2.1rc2 and
+is tested with a stand-in for the CLI. Whether the model opens the files and
+writes to the folder has not been tried. Newer versions are not tested either.
+
+**Input.** `file_input=True` accepts the same [text files](#text-files), with the
+same limits, as the SDK adapter; `file_mime_types` picks some of the types. The
+message must include nonblank text. PDFs are not supported: `dsh` has no tool that
+reads them.
+
+**Output.** `file_output=True` returns what the agent puts in a private folder for
+the message, with the [limits above](#file-output). `invoke()` returns the text
+with `.files`.
+
+Both kinds of folder (`.a2a-files-<random>` and `.a2a-out-<random>`) are in the
+working directory, which must be writable for the server. They are removed when
+the task ends, after `dsh` and the commands it still runs have been stopped.
+After a hard kill, delete leftovers when no server is running.
+
+Before you turn this on:
+
+- **Trusted clients only.** A file can hold instructions the agent follows, and a
+  client can ask for a copy of anything the agent can read.
+- **`dsh` must be allowed to write** for file output. Its default permission mode
+  is. With `DSH_PERMISSION_MODE=read-only` it is not.
+- **A file can be incomplete.** A shell command that runs for more than 60 seconds
+  goes on in the background. If the agent answers without waiting for it, `dsh`
+  ends the command and still reports success, and the adapter sends what is in
+  the folder. For a long export, ask the agent to wait until the command has
+  finished.
+- **The text can be an interim sentence**, such as "I'll save it now", if the agent
+  writes nothing after its last command.
+- **A file the agent does not read is not noticed.** The prompt asks the agent to
+  say so. Its `read` tool cuts lines after 2,000 characters, so it needs a shell
+  command for a JSON file in one line.
+- **`dsh` keeps its session**, with what it read, under `DSH_HOME/sessions`. Very
+  long command output can also stay in the system's temporary directory.
+- **Don't pass `--session-id` or `--json` in `cli_args`** with these options. The
+  first makes all messages share one session. With the second, a reply without
+  text or files is no longer noticed.
+
+If `dsh` fails on a message with files, the client and the log only say "DeepSeek
+Harness could not process the attached files." Send a message without files to see the
+error of `dsh` in the server log, such as a missing API key. For messages without
+files the log has that error also with `file_output` on. It is what `dsh` prints on
+stderr, so it can hold the model's reasoning and the path of the output folder.
+With `expose_error_details` the client sees it too.

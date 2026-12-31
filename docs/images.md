@@ -99,7 +99,8 @@ These adapters also take other files, each with an option of its own:
   [text files](adapters/claude-code.md#text-files)
 - Codex: text files, see [adapters/codex.md](adapters/codex.md#text-files)
 - DeepSeek Harness: text files, see
-  [adapters/deepseek-harness.md](adapters/deepseek-harness.md#text-files)
+  [adapters/deepseek-harness.md](adapters/deepseek-harness.md#text-files), also in
+  [headless mode](adapters/deepseek-harness.md#headless-mode)
 - Pi: text files, see [adapters/pi.md](adapters/pi.md#text-files)
 - omp: text files, see [adapters/omp.md](adapters/omp.md#text-files)
 

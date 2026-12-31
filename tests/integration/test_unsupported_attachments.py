@@ -144,7 +144,10 @@ async def test_file_is_refused_before_a_task_exists(serve, monkeypatch, tmp_path
     ],
     ids=["url", "type", "oversized", "file only"],
 )
-@pytest.mark.parametrize("adapter_type", [AntigravityAdapter, CodexAdapter, DeepSeekHarnessAdapter])
+@pytest.mark.parametrize(
+    "adapter_type",
+    [AntigravityAdapter, CodexAdapter, DeepSeekHarnessAdapter, DeepSeekHarnessHeadlessAdapter],
+)
 async def test_enabled_text_files_tell_the_client_why(
     serve, monkeypatch, tmp_path, adapter_type, parts, error
 ):
@@ -156,9 +159,10 @@ async def test_enabled_text_files_tell_the_client_why(
 
     monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", spawn)
     # Created when the agent first runs, so it must not exist afterwards either.
-    state = "dsh_home" if adapter_type is DeepSeekHarnessAdapter else "session_store_path"
+    dsh = adapter_type in (DeepSeekHarnessAdapter, DeepSeekHarnessHeadlessAdapter)
+    state = "dsh_home" if dsh else "session_store_path"
     adapter = adapter_type(str(tmp_path), file_input=True, **{state: f"{tmp_path}/state"})
-    error = error.format(agent=adapter.get_metadata().name)
+    error = error.format(agent="DeepSeek Harness" if dsh else adapter.get_metadata().name)
     client = await serve(adapter)
     for streaming in (False, True) if adapter.supports_streaming() else (False,):
         status = await _final(client, parts, streaming)

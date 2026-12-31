@@ -37,6 +37,7 @@ from .gateways import (
     scenario_dsh_file_output,
     scenario_dsh_files,
     scenario_dsh_headless,
+    scenario_dsh_headless_files,
     scenario_openclaw,
 )
 from .harness import (
@@ -895,6 +896,7 @@ SCENARIOS = {
     "dsh-files": scenario_dsh_files,
     "dsh-file-output": scenario_dsh_file_output,
     "dsh-headless": scenario_dsh_headless,
+    "dsh-headless-files": scenario_dsh_headless_files,
     "n8n": scenario_n8n,
     "ollama": scenario_ollama,
     "timeout": scenario_timeout,
