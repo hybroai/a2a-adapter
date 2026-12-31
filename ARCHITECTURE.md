@@ -137,10 +137,13 @@ An adapter whose CLI works in another process sets `_stop_grace`, in seconds.
 with it when the CLI is killed. The runtime then sends the CLI itself one SIGTERM
 (not its group: a launcher passes the signal on, and a second one would end the
 CLI early), waits up to that long for it to exit, and kills the process group
-after that. This covers cancel, timeout, `close()` and Ctrl+C; `tasks/cancel`
-returns once the CLI has exited. The timeout or interruption of a streaming run
-does not use it. A non-streaming run whose CLI is just starting when the adapter
-closes is stopped as well, in every CLI adapter.
+after that. With `_kill_detached_descendants`, its descendants outside the group
+are listed before the SIGTERM, and those that still run are killed too. This
+covers cancel, timeout, `close()` and Ctrl+C; `tasks/cancel` returns once the CLI
+has exited and its output is closed. A CLI that was asked to stop is not run again as one with a stale
+session. The timeout or interruption of a streaming run does not use the grace.
+A non-streaming run whose CLI is just starting when the adapter closes is stopped
+as well, in every CLI adapter.
 
 `PiAdapter` and `OmpAdapter`, which
 run their own long-lived process, spawn it the same way. Pi gets SIGTERM first

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from a2a_adapter import base_adapter
 from a2a_adapter.base_adapter import BaseA2AAdapter, CommandResult, ParseResult
 from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError
 from tests.process_helpers import cancel_and_wait, wait_dead
@@ -22,10 +23,12 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
 
 # Notes each SIGTERM in the log. `stop` is how long the CLI then needs to stop
 # its work elsewhere; a second SIGTERM meanwhile ends it at once, as Node's
-# default action does once OpenClaw has removed its handler.
+# default action does once OpenClaw has removed its handler. `child`: "alone",
+# "child" (in the CLI's group), "detached" (in a session of its own) or
+# "detached with pipes" (which also holds the CLI's stdout and stderr).
 _CLI = """
 import os, signal, subprocess, sys, time
-log, stop, child = sys.argv[1], float(sys.argv[2]), sys.argv[3] == "child"
+log, stop, child = sys.argv[1], float(sys.argv[2]), sys.argv[3]
 def note(text):
     with open(log, "a") as file:
         file.write(text + "\\n")
@@ -37,9 +40,15 @@ def on_term(*_):
     os._exit(143)
 signal.signal(signal.SIGTERM, on_term if stop >= 0 else signal.SIG_IGN)
 pids = [os.getpid()]
-if child:
+if child != "alone":
     null = subprocess.DEVNULL
-    pids.append(subprocess.Popen(["sleep", "30"], stdin=null, stdout=null, stderr=null).pid)
+    out = None if child == "detached with pipes" else null
+    detached = child != "child"
+    pids.append(
+        subprocess.Popen(
+            ["sleep", "30"], stdin=null, stdout=out, stderr=out, start_new_session=detached
+        ).pid
+    )
 note("pids " + " ".join(map(str, pids)))
 time.sleep(30)
 """
@@ -47,18 +56,19 @@ time.sleep(30)
 
 class GracefulCli(BaseA2AAdapter):
     _stop_grace = 3.0
+    _kill_detached_descendants = True
+    used_resume = False
 
-    def __init__(self, tmp_path, *, stop: float = 0.2, child: bool = False, timeout: float = 60):
+    def __init__(self, tmp_path, *, stop: float = 0.2, child: str = "alone", timeout: float = 60):
         super().__init__(working_dir=str(tmp_path), timeout=timeout)
         self.log = tmp_path / "log"
-        self._argv = [sys.executable, "-c", _CLI, str(self.log), str(stop)]
-        self._argv.append("child" if child else "alone")
+        self._argv = [sys.executable, "-c", _CLI, str(self.log), str(stop), child]
 
     async def invoke(self, user_input, context_id=None, **kwargs):
         return await self._run_subprocess("ctx", kwargs["context"].task_id, user_input=user_input)
 
     def _build_command(self, message, context_key):
-        return CommandResult(args=self._argv, used_resume=False)
+        return CommandResult(args=self._argv, used_resume=self.used_resume)
 
     def _parse_invoke_output(self, stdout_text, context_key):
         return ParseResult(text=stdout_text)
@@ -83,6 +93,12 @@ async def running(adapter: GracefulCli):
     pids: list[int] = []
     try:
         pids = await adapter.pids()
+        async with asyncio.timeout(10):
+            while "t" not in adapter._active_processes:  # the CLI can be faster than its spawn
+                await asyncio.sleep(0.01)
+        for pid in pids[1:]:
+            if os.getpgid(pid) == pid:  # conftest's guard has to see it before it is an orphan
+                os.killpg(pid, 0)
         yield task, pids
     finally:
         await cancel_and_wait(task)
@@ -102,11 +118,12 @@ async def test_cancel_lets_the_cli_stop_its_work(tmp_path):
 
 
 async def test_timeout_lets_the_cli_stop_its_work(tmp_path):
-    adapter = GracefulCli(tmp_path, timeout=1.5)
-    async with running(adapter) as (task, _):
+    adapter = GracefulCli(tmp_path, timeout=1.5, child="detached")
+    async with running(adapter) as (task, pids):
         with pytest.raises(AgentTimeoutError):
             await asyncio.wait_for(task, 10)
         assert adapter.notes() == ["term", "stopped"]
+        assert await wait_dead(pids[1])
 
 
 async def test_close_lets_the_cli_stop_its_work(tmp_path):
@@ -147,18 +164,14 @@ async def test_interrupt_lets_the_cli_stop_its_work(tmp_path):
         assert adapter.notes() == ["term", "stopped"]
 
 
+@pytest.mark.parametrize("child", ["child", "detached"])
 @pytest.mark.parametrize("how", ["cancel", "close", "kill_children_now"])
-async def test_cli_that_ignores_the_signal_is_killed(tmp_path, how):
-    adapter = GracefulCli(tmp_path, stop=-1, child=True)
+async def test_cli_that_ignores_the_signal_is_killed(tmp_path, how, child):
+    adapter = GracefulCli(tmp_path, stop=-1, child=child)
     adapter._stop_grace = 0.3
     async with running(adapter) as (task, pids):
         started = time.monotonic()
-        if how == "kill_children_now":
-            adapter.kill_children_now()
-        elif how == "close":
-            await adapter.close()
-        else:
-            await adapter.cancel(context=CONTEXT)
+        await stop(adapter, how)
         with pytest.raises((RuntimeError, CancelledByAdapterError)):
             await asyncio.wait_for(task, 5)
         assert time.monotonic() - started >= 0.3
@@ -166,17 +179,141 @@ async def test_cli_that_ignores_the_signal_is_killed(tmp_path, how):
             assert await wait_dead(pid)
 
 
+async def stop(adapter: GracefulCli, how: str) -> None:
+    if how == "kill_children_now":
+        adapter.kill_children_now()
+    elif how == "close":
+        await adapter.close()
+    else:
+        await adapter.cancel(context=CONTEXT)
+
+
+@pytest.mark.parametrize("child", ["child", "detached", "detached with pipes"])
 @pytest.mark.parametrize("how", ["cancel", "close", "kill_children_now"])
-async def test_child_left_by_a_stopped_cli_is_killed(tmp_path, how):
-    adapter = GracefulCli(tmp_path, child=True)
+async def test_child_left_by_a_stopped_cli_is_killed(tmp_path, how, child):
+    adapter = GracefulCli(tmp_path, child=child)
     async with running(adapter) as (task, pids):
-        result = getattr(adapter, how)(**({"context": CONTEXT} if how == "cancel" else {}))
-        if result is not None:
-            await result
+        await stop(adapter, how)
         with pytest.raises((RuntimeError, CancelledByAdapterError)):
             await asyncio.wait_for(task, 5)
         assert adapter.notes() == ["term", "stopped"]
+        assert await wait_dead(pids[1], 1)
+
+
+async def test_cancelled_cancel_finishes_the_stop_and_then_raises(tmp_path):
+    adapter = GracefulCli(tmp_path, stop=0.5)
+    async with running(adapter) as (task, pids):
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.1):
+                await adapter.cancel(context=CONTEXT)
+        assert adapter.notes() == ["term", "stopped"]
+        assert await wait_dead(pids[0])
+
+
+async def test_cancelled_close_lets_every_cli_stop(tmp_path):
+    slow = GracefulCli(tmp_path / "slow", stop=1.0)
+    adapter = GracefulCli(tmp_path, stop=0.1)
+    slow.log.parent.mkdir()
+    async with running(slow) as (slow_task, _), running(adapter) as (task, _):
+        adapter._active_processes["slow"] = slow._active_processes["t"]
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await adapter.close()
+        assert adapter.notes() == slow.notes() == ["term", "stopped"]
+        for stopped in (task, slow_task):
+            with pytest.raises(RuntimeError, match="exit code 143"):
+                await asyncio.wait_for(stopped, 5)
+
+
+async def test_run_cancelled_while_it_times_out_is_cancelled_and_reaped(tmp_path, monkeypatch):
+    reaped = []
+    real = base_adapter._wait_reaped
+
+    async def wait_reaped(proc):
+        await real(proc)
+        reaped.append(proc.returncode)
+
+    monkeypatch.setattr(base_adapter, "_wait_reaped", wait_reaped)
+    adapter = GracefulCli(tmp_path, stop=0.5, timeout=1.5)
+    async with running(adapter) as (task, _):
+        async with asyncio.timeout(10):
+            while not adapter.notes():
+                await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert adapter.notes() == ["term", "stopped"]
+        assert reaped == [143]
+
+
+@pytest.mark.parametrize("how", ["close", "kill_children_now"])
+async def test_stopped_cli_is_not_taken_for_a_stale_session(tmp_path, how):
+    """It exits with a positive code and no output, like one that lost its session."""
+    adapter = GracefulCli(tmp_path)
+    adapter.used_resume = True
+    adapter._sessions["ctx"] = "session"
+    async with running(adapter) as (task, _):
+        await stop(adapter, how)
+        with pytest.raises(RuntimeError, match="exit code 143"):
+            await asyncio.wait_for(task, 5)
+        assert adapter._sessions == {"ctx": "session"}
+        assert adapter.log.read_text().count("pids ") == 1
+
+
+async def test_interrupt_while_a_stop_begins_does_not_signal_twice(tmp_path, monkeypatch):
+    adapter = GracefulCli(tmp_path, stop=0.5)
+    async with running(adapter) as (task, _):
+
+        class InterruptedMarks(type(adapter._asked_to_stop)):
+            """Ctrl+C between any look at the marks and the next step."""
+
+            interrupted = False
+
+            def _interrupt(self):
+                if not self.interrupted:
+                    self.interrupted = True
+                    adapter.kill_children_now()
+
+            def __contains__(self, proc):
+                found = super().__contains__(proc)
+                self._interrupt()
+                return found
+
+            def setdefault(self, proc, default=None):
+                mark = super().setdefault(proc, default)
+                self._interrupt()
+                return mark
+
+        monkeypatch.setattr(adapter, "_asked_to_stop", InterruptedMarks())
+        await adapter.cancel(context=CONTEXT)
+        with pytest.raises(CancelledByAdapterError):
+            await asyncio.wait_for(task, 5)
+        assert adapter._asked_to_stop.interrupted
+        assert adapter.notes() == ["term", "stopped"]
+
+
+async def test_interrupt_without_a_running_cli_schedules_nothing(tmp_path, monkeypatch):
+    adapter = GracefulCli(tmp_path)
+    scheduled = []
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "call_soon_threadsafe", lambda *args: scheduled.append(args)
+    )
+    adapter.kill_children_now()
+    assert scheduled == []
+
+
+async def test_interrupt_kills_at_once_what_an_exited_cli_left(tmp_path):
+    adapter = GracefulCli(tmp_path)
+    adapter._stop_grace = 30.0
+    adapter._argv = ["sh", "-c", 'sleep 30 & echo "pids $$ $!" > "$0"', str(adapter.log)]
+    async with running(adapter) as (task, pids):
+        async with asyncio.timeout(5):
+            while adapter._active_processes["t"].returncode is None:
+                await asyncio.sleep(0.02)
+        adapter.kill_children_now()
         assert await wait_dead(pids[1])
+        with pytest.raises(RuntimeError, match="empty output"):
+            await asyncio.wait_for(task, 5)
 
 
 async def test_without_a_grace_the_cli_is_killed_at_once(tmp_path):
