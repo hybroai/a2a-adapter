@@ -1,6 +1,7 @@
 """Files sent to an adapter that can't read them, through the real in-process ASGI app."""
 
 from contextlib import AsyncExitStack
+from io import BytesIO
 
 import httpx
 import pytest
@@ -131,7 +132,7 @@ async def test_file_is_refused_before_a_task_exists(serve, monkeypatch, tmp_path
     ("parts", "error"),
     [
         ([TEXT, URL], "URL attachments are not supported. Send inline files instead."),
-        ([TEXT, RAW], "Missing or unsupported file MIME type."),
+        ([TEXT, raw_part(b"PK", "application/zip")], "Missing or unsupported file MIME type."),
         (
             [TEXT, raw_part(b"x" * (3 * 1024 * 1024 + 1), "text/plain")],
             "Each file is limited to 3145728 bytes.",
@@ -200,6 +201,37 @@ async def test_claude_with_only_files_on(serve, monkeypatch, tmp_path, parts, er
         if error is not None:
             assert status_text(status) == f"Agent execution failed: {error}"
     assert len(spawns) == (0 if error else 2)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("option", ["file_input", "image_input"])
+async def test_antigravity_with_one_option_on(serve, monkeypatch, tmp_path, option, streaming):
+    spawns = []
+
+    async def spawn(*argv, **kwargs):
+        spawns.append(argv)
+        raise OSError("no agent here")
+
+    monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", spawn)
+    pdf = raw_part(b"%PDF-1.7\n%%EOF", "application/pdf")
+    good, bad, error = pdf, RAW, "Invalid, truncated, or incorrectly labeled PDF."
+    if option == "image_input":
+        image = pytest.importorskip("PIL.Image")
+        buffer = BytesIO()
+        image.new("RGB", (3, 2)).save(buffer, "PNG")
+        good, bad = raw_part(buffer.getvalue(), "image/png"), pdf
+        error = "Missing or unsupported image MIME type."
+    adapter = AntigravityAdapter(
+        str(tmp_path), session_store_path=f"{tmp_path}/sessions.json", **{option: True}
+    )
+    client = await serve(adapter)
+    status = await _final(client, [TEXT, bad], streaming)
+    assert status["state"] == "TASK_STATE_FAILED"
+    assert status_text(status) == f"Agent execution failed: {error}"
+    assert spawns == []
+    # Nothing wrong with this one: it gets as far as starting agy.
+    assert (await _final(client, [TEXT, good], streaming))["state"] == "TASK_STATE_FAILED"
+    assert len(spawns) == 1 and list(tmp_path.iterdir()) == []
 
 
 def test_every_builtin_adapter_is_covered():

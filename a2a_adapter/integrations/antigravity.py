@@ -7,23 +7,31 @@ stream-json events; the conversation id they carry is stored per A2A
 context and passed back with ``--conversation`` on the next message.
 """
 
+import asyncio
 import json
 import logging
 import math
 import os
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
-from contextlib import aclosing, contextmanager, nullcontext
+from contextlib import aclosing, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, cast
 
 from a2a.types import Part
 
-from .._file_input import FILE_SUFFIXES, prompt_with_files, read_files, staged_files
+from .._file_input import (
+    FILE_SUFFIXES,
+    _in_worker,
+    prompt_with_files,
+    read_files,
+    staged_files,
+)
 from .._file_output import OUTPUT_TYPES, outbox
 from .._image_input import (
     NO_ATTACHMENTS,
+    PDF_TYPES,
     ImageInputPolicy,
     allowed_types,
     has_attachments,
@@ -97,14 +105,19 @@ class AntigravityAdapter(BaseA2AAdapter):
             the ``A2A_ANTIGRAVITY_SKIP_PERMISSIONS`` env var (``1`` or
             ``true`` to enable). **Security risk**: only enable in
             sandboxed, trusted environments.
-        file_input: Accept inline text files next to a text prompt. Each
-            turn's files are saved in a private, git-ignored directory in
-            ``working_dir`` for ``agy`` to read, and removed when the turn
+        image_input: Accept static inline images next to a text prompt.
+            Requires the ``images`` extra and a non-empty ``working_dir``;
+            images are saved and removed like files.
+        image_mime_types: Optional subset of PNG, JPEG, WebP and GIF.
+            Requires ``image_input=True``.
+        file_input: Accept inline PDFs and text files next to a text prompt.
+            Each turn's files are saved in a private, git-ignored directory
+            in ``working_dir`` for ``agy`` to read, and removed when the turn
             ends. Requires a non-empty ``working_dir``. A file can hold
             instructions the agent follows, so enable it only for clients
             you trust.
-        file_mime_types: Optional subset of the supported types: plain text,
-            Markdown, CSV, JSON, ``text/x-log``, ``text/x-diff`` and
+        file_mime_types: Optional subset of the supported types: PDF, plain
+            text, Markdown, CSV, JSON, ``text/x-log``, ``text/x-diff`` and
             ``text/x-patch``. Requires ``file_input=True``.
         file_output: Return files agy leaves in a private outbox for this
             message. Requires write permission in ``working_dir``. Enable
@@ -117,10 +130,6 @@ class AntigravityAdapter(BaseA2AAdapter):
         adapter = AntigravityAdapter(working_dir="/path/to/project")
         serve_agent(adapter, port=9014)
     """
-
-    @property
-    def _rejects_attachments(self) -> bool:
-        return not self._file_types
 
     # agy starts each terminal-tool command in a session of its own: without
     # this, cancel, timeout and shutdown kill agy but leave those running.
@@ -142,6 +151,8 @@ class AntigravityAdapter(BaseA2AAdapter):
         icon_url: str | None = None,
         skip_permissions: bool | None = None,
         *,
+        image_input: bool = False,
+        image_mime_types: Sequence[str] | None = None,
         file_input: bool = False,
         file_mime_types: Sequence[str] | None = None,
         file_output: bool = False,
@@ -150,9 +161,16 @@ class AntigravityAdapter(BaseA2AAdapter):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
         if "--" in (cli_args or []):
             raise ValueError("cli_args must not contain '--'")
-        self._file_types = allowed_types("file", file_input, file_mime_types, FILE_SUFFIXES)
-        if self._file_types and not working_dir:
+        self._image_policy = ImageInputPolicy(image_input, image_mime_types)
+        self._file_types = allowed_types(
+            "file", file_input, file_mime_types, PDF_TYPES | FILE_SUFFIXES
+        )
+        self._input_types = (*self._image_policy.mime_types, *self._file_types)
+        if image_input and not working_dir:
+            raise ValueError("image_input requires a working_dir.")
+        if file_input and not working_dir:
             raise ValueError("file_input requires a working_dir.")
+        self._decode_lock = asyncio.Lock()
         if not isinstance(file_output, bool):
             raise ValueError("file_output must be a boolean.")
         if file_output and not working_dir:
@@ -189,7 +207,7 @@ class AntigravityAdapter(BaseA2AAdapter):
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
         context = kwargs.get("context")
-        if self.file_output or (self._file_types and has_attachments(context)):
+        if self.file_output or (self._input_types and has_attachments(context)):
             text: list[str] = []
             files: list[Part] = []
             async for chunk in self.stream(user_input, context_id, **kwargs):
@@ -222,7 +240,7 @@ class AntigravityAdapter(BaseA2AAdapter):
         transient_key = context_id if context_id is not None else task_id
         run = _StreamRun()
         attached = has_attachments(context)
-        if self.file_output or (self._file_types and attached):
+        if self.file_output or (self._input_types and attached):
             turn = self._owned_stream(
                 task_id,
                 lambda _deadline: self._file_turn(
@@ -280,23 +298,20 @@ class AntigravityAdapter(BaseA2AAdapter):
         transient_key: str,
         task_id: str,
     ) -> AsyncGenerator[str, None]:
-        # Checked before the lock: a bad message fails without waiting its turn.
-        files = []
         if context is not None:
-            if not self._file_types:
+            if not self._input_types:
                 raise UserFacingError(NO_ATTACHMENTS)
             text = message_text_for_images(context)
             if not text.strip():
-                raise UserFacingError("Antigravity requires a text prompt alongside files.")
-            files = read_files(context, ImageInputPolicy(), self._file_types)
-        inputs = staged_files(files, self.working_dir) if files else nullcontext([])
+                kind = "files" if self._file_types else "images"
+                raise UserFacingError(f"Antigravity requires a text prompt alongside {kind}.")
         output = outbox(self.working_dir) if self.file_output else nullcontext()
         replied = False
         # Leaving these in order kills and reaps agy, removes the files, then
         # lets the context's next turn start.
         async with (
             self._get_context_lock(transient_key),
-            inputs as paths,
+            self._staged_inputs(context) as paths,
             output as box,
         ):
             prompt = prompt_with_files(text, paths) if paths else text
@@ -354,6 +369,32 @@ class AntigravityAdapter(BaseA2AAdapter):
             if not replied:
                 raise RuntimeError("Antigravity returned no output")
 
+    @asynccontextmanager
+    async def _staged_inputs(self, context: Any) -> AsyncIterator[list[str]]:
+        """Check and save the message's files. Entered under the context lock.
+
+        Checking an image can take long: before the lock, the conversation's next
+        message could overtake this one.
+        """
+        if context is None:
+            yield []
+            return
+        async with self._decode_lock:  # decode one message's images at a time
+            files = await _in_worker(lambda: self._checked_files(context))
+        async with staged_files(files, self.working_dir) as paths:
+            yield paths
+
+    def _checked_files(self, context: Any) -> list[tuple[str, bytes]]:
+        files = read_files(context, self._image_policy, self._file_types)
+        # The model API refuses a PDF with a password, and agy cannot take it out of the
+        # conversation again. The entry itself is never encrypted. It is also there when
+        # only printing or copying is restricted; telling them apart takes decryption.
+        if any(mime in PDF_TYPES and b"/Encrypt" in data for mime, data in files):
+            raise UserFacingError(
+                "Encrypted PDFs are not supported. Send a copy without a password or restrictions."
+            )
+        return files
+
     @contextmanager
     def _drop_blocked_conversation(self, context_id: str | None) -> Iterator[None]:
         """Start over after a run whose conversation holds a file the model API refuses.
@@ -381,7 +422,7 @@ class AntigravityAdapter(BaseA2AAdapter):
         return AdapterMetadata(
             name=self._name or "Antigravity",
             description=self._description or "Google Antigravity coding agent",
-            input_modes=["text", *self._file_types],
+            input_modes=["text", *self._input_types],
             output_modes=["text", *OUTPUT_TYPES] if self.file_output else ["text"],
             streaming=True,
             skills=self._skills,

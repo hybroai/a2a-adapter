@@ -435,10 +435,14 @@ async def _rpc_files(ws: Workspace, name: str) -> None:
             expect(bool(log) and private not in log, "private input in debug log")
 
 
-async def scenario_antigravity(ws: Workspace) -> None:
+def agy_executable(ws: Workspace) -> Path:
     script = ws.root / "fake_agy.py"
     script.symlink_to(Path(__file__).with_name("fake_agy.py"))
-    executable = ws.wrapper("fake-agy", [sys.executable, str(script)])
+    return ws.wrapper("fake-agy", [sys.executable, str(script)])
+
+
+async def scenario_antigravity(ws: Workspace) -> None:
+    executable = agy_executable(ws)
     args = cli_args("antigravity", ws, executable=executable)
     async with Server(ws, args) as server, client_for(server) as client:
         async with check("antigravity: literal prompts, streamed resume and isolated contexts"):
@@ -531,9 +535,14 @@ async def _antigravity_output(ws: Workspace, executable: Path) -> None:
 
 
 async def _antigravity_files(ws: Workspace, executable: Path) -> None:
-    """Text file input; --debug and exposed errors are the most talkative settings."""
+    """PDF and text file input; --debug and exposed errors are the most talkative settings.
+
+    CI runs this without Pillow: PDFs need no extra.
+    """
     contents = [b"private-agy-notes-51c3\n", "private-agy-rows-51c3,\u503c\r\n".encode()]
-    parts = [raw_part(contents[0], "text/markdown"), raw_part(contents[1], "text/csv")]
+    contents.append(b"%PDF-1.7\n% private-agy-pdf-51c3\n%%EOF\n")
+    types = ["text/markdown", "text/csv", "application/pdf"]
+    parts = [raw_part(data, mime) for data, mime in zip(contents, types, strict=True)]
     digests = " ".join(hashlib.sha256(data).hexdigest() for data in contents)
     record = ws.fake_state / "agy-file-dirs"
 
@@ -559,8 +568,8 @@ async def _antigravity_files(ws: Workspace, executable: Path) -> None:
         async with check("antigravity: files reach agy byte for byte and are removed"):
             card = await expect_card(client, streaming=True)
             modes = card["defaultInputModes"]
-            expect(modes[0] == "text" and len(modes) == 8, f"input modes: {modes}")
-            expect("text/markdown" in modes and "text/csv" in modes, f"input modes: {modes}")
+            expect(modes[0] == "text" and len(modes) == 9, f"input modes: {modes}")
+            expect(set(types) <= set(modes), f"input modes: {modes}")
             first = await expect_reply(client, prompt("read"), f"new: {digests}")
             expect_removed(1)
             await expect_stream(
@@ -598,6 +607,7 @@ async def _antigravity_files(ws: Workspace, executable: Path) -> None:
             log = server.log_path.read_text(errors="replace")
             expect("agy-file-fail" in log, "the debug log is missing the prompts")
             private = [".a2a-files-", "private-agy-notes-51c3", "private-agy-rows-51c3"]
+            private.append("private-agy-pdf-51c3")
             private += [base64.b64encode(data).decode() for data in contents]
             found = [value for value in private if value in log]
             expect(not found, f"private data in the server log: {found}")

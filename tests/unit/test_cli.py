@@ -140,7 +140,7 @@ def test_claude_cli_forwards_native_args(tmp_path):
     assert command[:4] == ["claude", "--model", "example-model", "-p"]
 
 
-@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize("agent", ["antigravity", "claude", "codex"])
 @pytest.mark.parametrize(
     ("flags", "modes"),
     [
@@ -158,7 +158,7 @@ def test_claude_cli_forwards_native_args(tmp_path):
         ),
     ],
 )
-def test_claude_codex_cli_image_modes(tmp_path, agent, flags, modes):
+def test_cli_image_modes(tmp_path, agent, flags, modes):
     with patch("a2a_adapter.cli.serve_agent") as serve:
         main([agent, "--cwd", str(tmp_path), *flags, "--", "--model", "example"])
     adapter = serve.call_args.args[0]
@@ -233,11 +233,10 @@ def test_codex_cli_does_not_treat_native_values_as_image_flags(tmp_path):
     assert serve.call_args.args[0].cli_args == native
 
 
-@pytest.mark.parametrize("agent", ["antigravity", "openclaw"])
 @pytest.mark.parametrize("flag", ["--image-input", "--image-mime-type=image/png"])
-def test_other_agents_reject_image_flags(tmp_path, agent, flag, capsys):
+def test_openclaw_rejects_image_flags(tmp_path, flag, capsys):
     with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
-        main([agent, "--cwd", str(tmp_path), flag])
+        main(["openclaw", "--cwd", str(tmp_path), flag])
     serve.assert_not_called()
     assert "unrecognized arguments" in capsys.readouterr().err
 
@@ -290,10 +289,9 @@ def test_pi_omp_cli_image_modes_require_disabled_extensions(tmp_path, agent, cap
         ),
     ],
 )
-@pytest.mark.parametrize("agent", ["antigravity", "codex"])
-def test_text_file_modes(tmp_path, agent, flags, modes):
+def test_codex_cli_file_modes(tmp_path, flags, modes):
     with patch("a2a_adapter.cli.serve_agent") as serve:
-        main([agent, "--cwd", str(tmp_path), *flags, "--", "--model", "example"])
+        main(["codex", "--cwd", str(tmp_path), *flags, "--", "--model", "example"])
     adapter = serve.call_args.args[0]
     assert adapter.get_metadata().input_modes == modes
     assert adapter.cli_args == ["--model", "example"]
@@ -307,10 +305,9 @@ def test_text_file_modes(tmp_path, agent, flags, modes):
         (["--file-input", "--file-mime-type="], "only supported file types."),
     ],
 )
-@pytest.mark.parametrize("agent", ["antigravity", "codex"])
-def test_text_file_config_errors_before_serving(tmp_path, agent, flags, message, capsys):
+def test_codex_cli_reports_file_config_errors_before_serving(tmp_path, flags, message, capsys):
     with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
-        main([agent, "--cwd", str(tmp_path), *flags])
+        main(["codex", "--cwd", str(tmp_path), *flags])
     serve.assert_not_called()
     error = capsys.readouterr().err
     assert message in error and "Traceback" not in error
@@ -331,9 +328,10 @@ def test_text_file_config_errors_before_serving(tmp_path, agent, flags, message,
         ),
     ],
 )
-def test_claude_cli_file_modes(tmp_path, flags, modes):
+@pytest.mark.parametrize("agent", ["antigravity", "claude"])
+def test_cli_pdf_and_file_modes(tmp_path, agent, flags, modes):
     with patch("a2a_adapter.cli.serve_agent") as serve:
-        main(["claude", "--cwd", str(tmp_path), *flags, "--", "--model", "example"])
+        main([agent, "--cwd", str(tmp_path), *flags, "--", "--model", "example"])
     adapter = serve.call_args.args[0]
     assert adapter.get_metadata().input_modes == modes
     assert adapter.cli_args == ["--model", "example"]
@@ -344,11 +342,25 @@ def test_claude_cli_file_modes(tmp_path, flags, modes):
     [
         (["--file-mime-type=application/pdf"], "file_mime_types requires file_input=True."),
         (["--file-input", "--file-mime-type=image/png"], "only supported file types."),
+    ],
+)
+@pytest.mark.parametrize("agent", ["antigravity", "claude"])
+def test_cli_reports_file_config_errors_before_serving(tmp_path, agent, flags, message, capsys):
+    with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
+        main([agent, "--cwd", str(tmp_path), *flags])
+    serve.assert_not_called()
+    error = capsys.readouterr().err
+    assert message in error and "Traceback" not in error
+
+
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
         (["--file-input", "--", "--worktree"], "locally in working_dir"),
         (["--file-input", "--", "--input-format", "text"], "file_input manages input format"),
     ],
 )
-def test_claude_cli_reports_file_config_errors_before_serving(tmp_path, flags, message, capsys):
+def test_claude_cli_reports_native_flags_that_files_rule_out(tmp_path, flags, message, capsys):
     with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
         main(["claude", "--cwd", str(tmp_path), *flags])
     serve.assert_not_called()

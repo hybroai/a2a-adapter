@@ -16,7 +16,7 @@ pip install a2a-adapter[langchain]         # + LangChain
 pip install a2a-adapter[langgraph]         # + LangGraph
 pip install a2a-adapter[all]               # CrewAI + LangChain + LangGraph
 pip install a2a-adapter[deepseek-harness]  # + DeepSeek Harness SDK (not in [all])
-pip install "a2a-adapter[images]"         # + inline image validation (Claude Code, Codex, Pi, omp, dsh)
+pip install "a2a-adapter[images]"         # + inline image validation (Antigravity, Claude Code, Codex, Pi, omp, dsh)
 pip install "a2a-adapter[deepseek-harness,images]"  # dsh with image input
 ```
 
@@ -44,6 +44,7 @@ a2a-adapter dsh --file-output                                 # files in replies
 a2a-adapter codex --port 9011
 a2a-adapter antigravity --port 9014
 a2a-adapter antigravity --file-input --file-mime-type text/csv  # inline text files, text required
+a2a-adapter antigravity --image-input --file-input            # images and PDFs too, agy 1.6.1+, text required
 a2a-adapter antigravity --file-output                         # files in replies, trusted clients only
 a2a-adapter pi --port 9012
 a2a-adapter omp --port 9015
@@ -81,7 +82,8 @@ serve_agent(adapter, host="127.0.0.1", port=9000) # Start A2A server
 | Codex with inline text files | `CodexAdapter(working_dir=..., file_input=True)`, trusted clients and a nonblank text prompt |
 | Codex returning files | `CodexAdapter(working_dir=..., file_output=True, cli_args=["--sandbox", "workspace-write"])` for trusted clients only |
 | Antigravity CLI (agy) | `AntigravityAdapter(working_dir=...)` |
-| Antigravity with inline text files | `AntigravityAdapter(working_dir=..., file_input=True)`, trusted clients and a nonblank text prompt |
+| Antigravity with inline PDFs or text files | `AntigravityAdapter(working_dir=..., file_input=True)`, trusted clients and a nonblank text prompt; PDFs need `agy` 1.6.1+ and must not be encrypted |
+| Antigravity with inline images | `AntigravityAdapter(working_dir=..., image_input=True)` with `[images]`, `agy` 1.6.1+, a vision model and a nonblank text prompt |
 | Antigravity returning files | `AntigravityAdapter(working_dir=..., file_output=True)` with write access and trusted clients |
 | Pi coding agent | `PiAdapter(working_dir=...)` |
 | omp (oh-my-pi) coding agent | `OmpAdapter(working_dir=...)` |

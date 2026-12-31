@@ -253,7 +253,7 @@ def _is_text(data: bytes) -> bool:
 
 
 def _looks_like_pdf(data: bytes) -> bool:
-    """Only the header and trailer, where PDF readers look for them. Claude checks the rest."""
+    """Only the header and trailer, where PDF readers look for them. The agent sees to the rest."""
     header = data.find(b"%PDF-", 0, 1024)
     return header != -1 and data.find(b"%%EOF", max(header, len(data) - 1024)) != -1
 

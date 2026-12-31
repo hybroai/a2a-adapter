@@ -178,6 +178,7 @@ codex = CodexAdapter(working_dir="/path/to/project")        # codex_path, cli_ar
                                                             # skip_git_check (needed outside a git repo), env_vars,
                                                             # file_input, file_mime_types, file_output
 agy = AntigravityAdapter(working_dir="/path/to/project")    # agy_path, cli_args, skip_permissions, env_vars,
+                                                            # image_input, image_mime_types,
                                                             # file_input, file_mime_types, file_output
 pi = PiAdapter(working_dir="/path/to/project")              # pi_command, model, model_provider,
                                                             # session_id, session_dir, enforce_single_context,
@@ -264,9 +265,18 @@ trusted clients, since a file can hold instructions the agent follows. It does
 not work with agy's `strict` tool permission, and a file agy skips is not
 detected.
 
+**Antigravity images and PDFs**: `file_input=True` also accepts `application/pdf`
+(10 MiB each). `image_input=True, image_mime_types=["image/png"]` or `--image-input
+--image-mime-type image/png` accepts static PNG, JPEG, WebP and GIF (3 MiB each) and
+needs `[images]`. Both need `agy` 1.6.1 or later and a model that reads them. Storage,
+prompt and the other rules are those of Antigravity text files above: nonblank text,
+10 files and 16 MiB over all kinds. Encrypted PDFs are refused, including those that
+only restrict printing or copying. If the model refuses a file, the task fails and
+the conversation's next message starts without the earlier history.
+
 **Native image input** (optional `a2a-adapter[images]`) is available in
-`ClaudeCodeAdapter`, `CodexAdapter`, `PiAdapter`, `OmpAdapter` and
-`DeepSeekHarnessAdapter` (also requires `[deepseek-harness]` and the route below):
+`AntigravityAdapter` (see above), `ClaudeCodeAdapter`, `CodexAdapter`, `PiAdapter`,
+`OmpAdapter` and `DeepSeekHarnessAdapter` (also requires `[deepseek-harness]` and the route below):
 `image_input=True, image_mime_types=["image/png"]` on the constructor or
 `--image-input --image-mime-type image/png` on the corresponding CLI.
 Pi and omp additionally require `cli_args=["--no-extensions"]` (or `-- --no-extensions`
@@ -438,8 +448,9 @@ Run it from the project directory the agent should work in. Options before `--` 
 
 Agent-specific options:
 - **`openclaw`:** `--local` (run without OpenClaw's Gateway, one message at a time), `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
-- **`claude`:** `--file-input` (accept inline PDFs and text files), `--file-mime-type` (restrict it to a type; repeatable).
-- **`antigravity`, `codex`, `dsh`, `omp`, `pi`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
+- **`antigravity`, `claude`:** `--file-input` (accept inline PDFs and text files), `--file-mime-type` (restrict it to a type; repeatable).
+- **`antigravity`:** `--image-input` (accept inline images), `--image-mime-type` (restrict it to a type; repeatable).
+- **`codex`, `dsh`, `omp`, `pi`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
 - **`antigravity`, `claude`, `codex`, `dsh`, `omp`, `pi`:** `--file-output` (return files from a private folder; requires write access).
 - **`pi`:** `--session-id` (one fixed session for one conversation; default: a session per conversation), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
 - **`omp`:** `--model`, `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`), `--session-dir`; `A2A_OMP_COMMAND` selects an omp source command. Session, mode, approval and provider flags after `--` are rejected (give `--model` as `provider/id`), as are a leading omp subcommand such as `acp` and a second `--`.
