@@ -816,7 +816,9 @@ or crashed is not forgotten. A stopped later run never replaces the saved
 session. What the CLI had written of the stopped turn is up to the CLI.
 
 A resumed run whose session no longer exists is retried once without resume
-and the stored session is dropped. For text turns this is detected when the
+and the stored session is dropped. If the adapter was stopped meanwhile, the
+turn fails instead and keeps its session, since a CLI that the stop killed can
+look the same. For text turns a missing session is detected when the
 run failed with no output at all; an adapter can override
 `_is_stale_session_error(stdout_text, stderr_text)` to recognise its CLI's
 own message (Claude Code does), or pass `retry_if(stdout, stderr)` for one run.

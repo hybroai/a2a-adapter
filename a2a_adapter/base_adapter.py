@@ -1251,6 +1251,7 @@ class BaseA2AAdapter(ABC):
         allow_empty_text: bool,
         stops: int,
     ) -> str | list[Part]:
+        self._check_open(stops)  # a CLI killed by the stop can look stale: keep its session
         self._forget_stale_session(context_key)
         if before_retry is not None:
             await before_retry()
@@ -1569,6 +1570,7 @@ class BaseA2AAdapter(ABC):
                 )
             )
         ):
+            self._check_open(stops)  # see _retry_without_resume()
             self._forget_stale_session(context_key)
             # Prepared turns keep their deadline and inputs, not failed output.
             if before_retry is not None:

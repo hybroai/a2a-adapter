@@ -750,6 +750,7 @@ class TestProcessTreeKill:
                     self.kill_children_now()
 
         adapter = StaleAdapter(tmp_path)
+        adapter._sessions["ctx"] = "saved"
         with pytest.raises(RuntimeError, match="StaleAdapter is closed") as caught:
             async with asyncio.timeout(10):
                 if run == "stream":
@@ -759,6 +760,8 @@ class TestProcessTreeKill:
         assert caught.value.__context__ is None, "the log would quote the CLI's output"
         assert stopping == ["gone"]
         assert (tmp_path / "runs").read_text() == "run\n"
+        # A CLI killed by the stop can look stale: on Windows it exits with 1, not -9.
+        assert ("ctx" in adapter._sessions) == (when == "found stale")
 
     async def test_a_parse_hook_that_returns_nothing_runs_the_cli_once(self, tmp_path):
         from tests.process_helpers import TreeCliAdapter
