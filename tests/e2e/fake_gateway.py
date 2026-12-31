@@ -123,7 +123,7 @@ def openclaw_reply(prompt: str, session: Path) -> dict:
     return {"payloads": [{"text": f"previous: {previous}"}, {"text": prompt}]}
 
 
-def headless_files(prompt: str) -> tuple[str, list[Path], Path | None]:
+def split_files(prompt: str) -> tuple[str, list[Path], Path | None]:
     """Split what the adapter appends when files are on from the user's text."""
     outbox = re.search(r"\n\nIf the user should get a file from you, .*? in `(.+?)`\.", prompt)
     if outbox:
@@ -145,10 +145,7 @@ def main() -> int:
     else:
         session, local = openclaw_session(argv)
 
-    prompt = sys.stdin.read()
-    files, outbox = [], None
-    if headless:
-        prompt, files, outbox = headless_files(prompt)
+    prompt, files, outbox = split_files(sys.stdin.read())
     if not headless and (refusal := openclaw_admission(local)):
         print(json.dumps({"ok": False, "error": {"type": "cli_error", "message": refusal}}))
         return 1
@@ -160,6 +157,9 @@ def main() -> int:
         record_pids(tag, start_child(), start_tool())
         time.sleep(60)
         return 1
+    if prompt == "inspect":
+        seen = [f"{p.suffix}:{hashlib.sha256(p.read_bytes()).hexdigest()}" for p in files]
+        prompt = " ".join(seen)
     if headless:
         if prompt == "fail":
             print("partial output")
@@ -170,9 +170,6 @@ def main() -> int:
         if outbox and prompt in ("convert", "file only"):
             data = b"".join(path.read_bytes() for path in files)
             (outbox / "report.csv").write_bytes(data or b"a,b\n")
-        if prompt == "inspect":
-            seen = [f"{p.suffix}:{hashlib.sha256(p.read_bytes()).hexdigest()}" for p in files]
-            prompt = " ".join(seen)
         # A completed run in which the agent wrote no text prints an empty line.
         print("" if prompt in ("empty", "file only") else f"headless: {prompt}")
     else:

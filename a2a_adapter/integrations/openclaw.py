@@ -16,13 +16,15 @@ from asyncio.subprocess import PIPE, Process as AsyncProcess
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import time
 import uuid
 from collections import Counter
+from contextlib import aclosing
 from datetime import datetime, timezone
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
 from typing import Any, Dict
 from urllib.parse import urlsplit
 
@@ -63,6 +65,19 @@ try:
 except ImportError:
     MessageSendParams = None  # type: ignore
 
+from .._file_input import (
+    FILE_SUFFIXES,
+    _in_worker,
+    prompt_with_files,
+    read_files,
+    staged_files,
+)
+from .._image_input import (
+    ImageInputPolicy,
+    allowed_types,
+    has_attachments,
+    message_text_for_images,
+)
 from .._net import is_public_ip
 from ..adapter import BaseAgentAdapter
 from ..base_adapter import (
@@ -71,7 +86,7 @@ from ..base_adapter import (
     CommandResult,
     ParseResult,
 )
-from ..exceptions import UserFacingError
+from ..exceptions import CancelledByAdapterError, UserFacingError
 
 # Lazy import for TaskStore to avoid hard dependency
 try:
@@ -426,6 +441,15 @@ class OpenClawAdapter(BaseA2AAdapter):
     and other references are skipped and logged as counts. A reply whose
     only content is media that could not be sent fails.
 
+    The CLI takes only text, so with ``image_input=True`` or ``file_input=True``
+    the files of a message go through a private, git-ignored folder in
+    ``working_directory``, named in the prompt and removed when the command has
+    ended. The agent opens them itself: OpenClaw must run on this machine as
+    the same user, without a sandbox, and ``working_directory`` should be the
+    agent's workspace. The adapter cannot check that. This follows the source
+    of OpenClaw 2026.12.25 and is tested with a fake CLI only, not with the
+    real one.
+
     Each context ID gets its own OpenClaw session: ``<session_id>-<context_id>``
     when the context ID is valid as it is and the result fits in 64 characters,
     otherwise a readable head plus a digest. A verbatim ID keeps ``session_id``
@@ -466,6 +490,11 @@ class OpenClawAdapter(BaseA2AAdapter):
         icon_url: str | None = None,
         media_output: bool = False,
         local: bool = False,
+        *,
+        image_input: bool = False,
+        image_mime_types: Sequence[str] | None = None,
+        file_input: bool = False,
+        file_mime_types: Sequence[str] | None = None,
     ) -> None:
         """Initialize the OpenClaw adapter.
 
@@ -479,6 +508,8 @@ class OpenClawAdapter(BaseA2AAdapter):
             cli_args: Extra arguments inserted after ``openclaw agent``.
             working_directory: Working directory for the subprocess.
                 Defaults to the current directory at construction time.
+                With ``image_input`` or ``file_input``, the workspace of the
+                agent (``openclaw agents list`` shows it).
             env_vars: Additional environment variables for the subprocess (the
                 Gateway does not see them).
             name: Optional agent name for AgentCard generation.
@@ -493,6 +524,17 @@ class OpenClawAdapter(BaseA2AAdapter):
                 output modes (default: False, text only).
             local: Run turns inside the CLI, one at a time, instead of in
                 OpenClaw's Gateway (default: False). Needs the Gateway stopped.
+            image_input: Accept static inline images next to a text prompt
+                (default: False). Requires the ``images`` extra and a model
+                that takes images; the adapter cannot check the model. Only
+                enable it for clients you trust.
+            image_mime_types: Optional subset of PNG, JPEG, WebP and GIF.
+                Requires ``image_input=True``.
+            file_input: Accept inline text files next to a text prompt
+                (default: False). Only enable it for clients you trust: a file
+                can hold instructions the agent follows.
+            file_mime_types: Optional subset of the supported text types.
+                Requires ``file_input=True``.
         """
         if thinking not in VALID_THINKING_LEVELS:
             raise ValueError(
@@ -503,6 +545,15 @@ class OpenClawAdapter(BaseA2AAdapter):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
         if "--" in (cli_args or []):
             raise ValueError("cli_args must not contain '--'")
+        policy = ImageInputPolicy(image_input, image_mime_types)
+        self._file_types = allowed_types("file", file_input, file_mime_types, FILE_SUFFIXES)
+        self._input_types = (*policy.mime_types, *self._file_types)
+        if self._input_types:
+            # Only now: with a policy, the server refuses a card that lists image types,
+            # and a subclass that reads the files itself may have one.
+            self._image_policy = policy
+            self._rejects_attachments = False
+        self._decode_lock = asyncio.Lock()
 
         # OpenClaw keeps its own sessions keyed by --session-id, which is
         # derived from the context ID, so no adapter session store is needed.
@@ -534,17 +585,62 @@ class OpenClawAdapter(BaseA2AAdapter):
         context = kwargs.get("context")
         key = self._context_id_to_session_id(context_id)
         task_id = context.task_id if context else key
+        if self._input_types and has_attachments(context):
+            text = message_text_for_images(context)
+            if not text.strip():
+                kind = "files" if self._file_types else "images"
+                raise UserFacingError(f"OpenClaw requires a text prompt alongside {kind}.")
+            turn = self._owned_stream(
+                task_id, lambda _deadline: self._file_turn(context, text, key, task_id)
+            )
+            async with aclosing(turn):
+                return await anext(turn)
         # No session ID is empty, so "" is one lock for all local turns.
         async with self._get_context_lock("" if self.local else key):
             if self._closing:  # each stopped turn frees the lock for a waiting message
                 raise RuntimeError("OpenClawAdapter is closed")
             return await self._run_subprocess(key, task_id, user_input=user_input)
 
+    async def _file_turn(
+        self, context: Any, text: str, key: str, task_id: str
+    ) -> AsyncGenerator[str | list[Part], None]:
+        failure = None
+        # Leaving these in order stops and reaps the CLI, removes the files, then lets the
+        # next message start. The lock is the one text messages take in invoke().
+        async with self._get_context_lock("" if self.local else key):
+            async with self._decode_lock:  # decode one message's images at a time
+                files = await _in_worker(
+                    lambda: read_files(context, self._image_policy, self._file_types)
+                )
+            async with staged_files(files, self.working_dir) as paths:
+                # Absolute: the agent works in its own workspace, not in the CLI's directory.
+                prompt = prompt_with_files(
+                    text, [os.path.abspath(os.path.join(self.working_dir, path)) for path in paths]
+                )
+                if self._closing:  # Ctrl+C stops only CLIs that already run
+                    raise RuntimeError("OpenClawAdapter is closed")
+                try:
+                    # _owned_stream times this turn. Given a deadline, the runtime also stops
+                    # a CLI that is still starting; else it could run on without its files.
+                    answer = await self._run_subprocess(
+                        key, task_id, user_input=prompt, deadline=math.inf
+                    )
+                except (CancelledByAdapterError, UserFacingError, FileNotFoundError):
+                    raise  # None of them quotes the message, its files or OpenClaw's error.
+                except Exception as error:
+                    failure = type(error).__name__
+        if failure:
+            # OpenClaw's error can quote a path or file. Raised out here, it is not kept
+            # in __context__ either, where an error reporter would find it.
+            raise RuntimeError(f"OpenClaw file request failed ({failure})")
+        yield answer
+
     def get_metadata(self) -> AdapterMetadata:
         """Return adapter metadata for AgentCard generation."""
         return AdapterMetadata(
             name=self._name or "OpenClaw",
             description=self._description or "OpenClaw AI agent",
+            input_modes=["text", *self._input_types],
             streaming=False,
             skills=self._skills,
             provider=self._provider,

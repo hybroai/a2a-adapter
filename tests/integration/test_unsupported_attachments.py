@@ -68,6 +68,21 @@ UNSUPPORTED = {
     "pi": lambda path: PiAdapter(working_dir=path),
 }
 
+# Text files on. State is created when the agent first runs, so a refused message leaves none.
+TEXT_FILES = {
+    "Antigravity": lambda path: AntigravityAdapter(
+        path, file_input=True, session_store_path=f"{path}/state"
+    ),
+    "Codex": lambda path: CodexAdapter(path, file_input=True, session_store_path=f"{path}/state"),
+    "DeepSeek Harness": lambda path: DeepSeekHarnessAdapter(
+        path, file_input=True, dsh_home=f"{path}/state"
+    ),
+    "DeepSeek Harness headless": lambda path: DeepSeekHarnessHeadlessAdapter(
+        path, file_input=True, dsh_home=f"{path}/state"
+    ),
+    "OpenClaw": lambda path: OpenClawAdapter(working_directory=path, file_input=True),
+}
+
 
 @pytest.fixture
 async def serve():
@@ -144,12 +159,9 @@ async def test_file_is_refused_before_a_task_exists(serve, monkeypatch, tmp_path
     ],
     ids=["url", "type", "oversized", "file only"],
 )
-@pytest.mark.parametrize(
-    "adapter_type",
-    [AntigravityAdapter, CodexAdapter, DeepSeekHarnessAdapter, DeepSeekHarnessHeadlessAdapter],
-)
+@pytest.mark.parametrize("name", TEXT_FILES)
 async def test_enabled_text_files_tell_the_client_why(
-    serve, monkeypatch, tmp_path, adapter_type, parts, error
+    serve, monkeypatch, tmp_path, name, parts, error
 ):
     spawns = []
 
@@ -158,11 +170,8 @@ async def test_enabled_text_files_tell_the_client_why(
         raise OSError("no agent here")
 
     monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", spawn)
-    # Created when the agent first runs, so it must not exist afterwards either.
-    dsh = adapter_type in (DeepSeekHarnessAdapter, DeepSeekHarnessHeadlessAdapter)
-    state = "dsh_home" if dsh else "session_store_path"
-    adapter = adapter_type(str(tmp_path), file_input=True, **{state: f"{tmp_path}/state"})
-    error = error.format(agent="DeepSeek Harness" if dsh else adapter.get_metadata().name)
+    adapter = TEXT_FILES[name](str(tmp_path))
+    error = error.format(agent=name.removesuffix(" headless"))
     client = await serve(adapter)
     for streaming in (False, True) if adapter.supports_streaming() else (False,):
         status = await _final(client, parts, streaming)
@@ -238,7 +247,17 @@ async def test_antigravity_with_one_option_on(serve, monkeypatch, tmp_path, opti
     assert len(spawns) == 1 and list(tmp_path.iterdir()) == []
 
 
-async def test_headless_dsh_with_only_images_on(serve, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda path: DeepSeekHarnessHeadlessAdapter(
+            f"{path}/project", dsh_home=f"{path}/home", image_input=True
+        ),
+        lambda path: OpenClawAdapter(working_directory=f"{path}/project", image_input=True),
+    ],
+    ids=["deepseek-harness-headless", "openclaw"],
+)
+async def test_saved_images_with_only_images_on(serve, monkeypatch, tmp_path, build):
     image = pytest.importorskip("PIL.Image")
     buffer = BytesIO()
     image.new("RGB", (3, 2)).save(buffer, "PNG")
@@ -250,15 +269,12 @@ async def test_headless_dsh_with_only_images_on(serve, monkeypatch, tmp_path):
 
     monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", spawn)
     (tmp_path / "project").mkdir()
-    adapter = DeepSeekHarnessHeadlessAdapter(
-        str(tmp_path / "project"), dsh_home=f"{tmp_path}/home", image_input=True
-    )
-    client = await serve(adapter)
+    client = await serve(build(tmp_path))
     status = await _final(client, [TEXT, raw_part(b"a,b", "text/csv")], streaming=False)
     assert status["state"] == "TASK_STATE_FAILED" and spawns == []
     error = "Missing or unsupported image MIME type."
     assert status_text(status) == f"Agent execution failed: {error}"
-    # Nothing wrong with this one: it gets as far as starting dsh.
+    # Nothing wrong with this one: it gets as far as starting the agent.
     png = raw_part(buffer.getvalue(), "image/png")
     status = await _final(client, [TEXT, png], streaming=False)
     assert status["state"] == "TASK_STATE_FAILED" and spawns == [["0.png"]]
