@@ -152,9 +152,9 @@ adapters check `_check_open()` after each wait (`_hold()` takes the conversation
 or the file-check lock and checks) and before they save files; the runtime checks
 right before it starts a CLI, also for a stale-session retry. A turn that waited then
 fails with "`<Adapter>` is closed". `_closing` counts the stops: a text turn compares
-it with the count at its arrival, so a text message sent after `close()` still runs
-(OpenClaw refuses it). A custom adapter that waits before its run can use the same two
-methods.
+it with the count at its arrival, and hands that on to its retry, so a text message
+sent after `close()` still runs (OpenClaw, Pi and omp refuse it). A custom adapter that
+waits before its run can use the same two methods.
 
 `PiAdapter` and `OmpAdapter`, which
 run their own long-lived process, spawn it the same way. Pi gets SIGTERM first

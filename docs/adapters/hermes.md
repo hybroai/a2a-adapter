@@ -51,7 +51,8 @@ While both options are off, a message with a file is refused before a task is ma
 
 For each message the adapter saves the files in a new private folder,
 `.a2a-files-<random>`, in Hermes's own folder for documents
-(`~/.hermes/cache/documents`), and adds their paths to the prompt. It removes the folder
+(`~/.hermes/cache/documents`; it follows `HERMES_HOME`, and older installs can have
+`~/.hermes/document_cache` instead), and adds their paths to the prompt. It removes the folder
 when the agent has stopped, also after an error, cancel or timeout. Background commands
 and subagents that go on after that no longer find the files. A later message in the
 conversation has only what the agent said and read before.
@@ -100,7 +101,8 @@ agent to say so. Test your setup with a picture of a word.
   that text can quote a file or path. Text messages still return it.
 - **Files can stay on disk** after `kill -9`, after SIGTERM followed by Ctrl+C, and after
   SIGTERM if a tool ignores the interrupt for 5 seconds. Hermes does not clean them up:
-  delete `~/.hermes/cache/documents/.a2a-files-*` when no server is running.
+  delete `.a2a-files-*` in its folder for documents (see [Text files](#text-files)) when no
+  server is running.
 - Ctrl+C does not interrupt a run whose client does not stream. The server waits for it,
   its files stay until it ends, and a message that waits behind it still runs.
 - If you supply your own Agent Card, its image types must be ones that `image_input`

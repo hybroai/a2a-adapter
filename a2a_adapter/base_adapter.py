@@ -1066,6 +1066,7 @@ class BaseA2AAdapter(ABC):
         before_retry: Callable[[], Awaitable[None]] | None = None,
         allow_empty_text: bool = False,
         deadline: float | None = None,
+        stops: int | None = None,
     ) -> str | list[Part]:
         """Template: spawn CLI subprocess with full lifecycle management.
 
@@ -1079,8 +1080,10 @@ class BaseA2AAdapter(ABC):
         cap. The caller keeps any transient identity (for the per-context
         lock and the task-id fallback) separate from this key.
         """
-        # An owned turn began before any stop, maybe long before this run.
-        stops = 0 if task_id in self._owned_turns else self._closing
+        # An owned turn began before any stop, maybe long before this run; a retry
+        # passes the count its turn began with.
+        if stops is None:
+            stops = 0 if task_id in self._owned_turns else self._closing
         # 1. Cancel check
         if task_id in self._cancelled_tasks:
             self._cancelled_tasks.discard(task_id)
@@ -1187,7 +1190,6 @@ class BaseA2AAdapter(ABC):
                     or is_stale(stdout_text, stderr_text)
                 )
             if stale:
-                self._check_open(stops)  # the retry counts as a new arrival
                 return await self._retry_without_resume(
                     context_key,
                     task_id,
@@ -1196,6 +1198,7 @@ class BaseA2AAdapter(ABC):
                     build_command,
                     before_retry,
                     allow_empty_text,
+                    stops,
                 )
 
         # 7. Non-zero exit — prefer the CLI's structured error over stderr noise
@@ -1220,7 +1223,6 @@ class BaseA2AAdapter(ABC):
             if not stale:
                 raise
         if stale:  # out here, so that no later error is chained to the CLI's text
-            self._check_open(stops)
             return await self._retry_without_resume(
                 context_key,
                 task_id,
@@ -1229,6 +1231,7 @@ class BaseA2AAdapter(ABC):
                 build_command,
                 before_retry,
                 allow_empty_text,
+                stops,
             )
 
         # 9. Persist session
@@ -1246,6 +1249,7 @@ class BaseA2AAdapter(ABC):
         build_command: Callable[[], CommandResult] | None,
         before_retry: Callable[[], Awaitable[None]] | None,
         allow_empty_text: bool,
+        stops: int,
     ) -> str | list[Part]:
         self._forget_stale_session(context_key)
         if before_retry is not None:
@@ -1258,6 +1262,7 @@ class BaseA2AAdapter(ABC):
             build_command=build_command,
             allow_empty_text=allow_empty_text,
             deadline=deadline,
+            stops=stops,
         )
 
     def _forget_stale_session(self, context_key: str | None) -> None:
@@ -1351,14 +1356,17 @@ class BaseA2AAdapter(ABC):
         before_retry: Callable[[], Awaitable[None]] | None = None,
         allow_empty_text: bool = False,
         deadline: float | None = None,
+        stops: int | None = None,
     ) -> AsyncGenerator[str, None]:
         """Template: stream CLI subprocess output line by line.
 
         ``context_key=None`` is context-free, as in :meth:`_run_subprocess`:
         no saved session is resumed and the returned session is not stored.
         """
-        # An owned turn began before any stop, maybe long before this run.
-        stops = 0 if task_id in self._owned_turns else self._closing
+        # An owned turn began before any stop, maybe long before this run; a retry
+        # passes the count its turn began with.
+        if stops is None:
+            stops = 0 if task_id in self._owned_turns else self._closing
         # 1. Cancel check
         if task_id in self._cancelled_tasks:
             self._cancelled_tasks.discard(task_id)
@@ -1561,7 +1569,6 @@ class BaseA2AAdapter(ABC):
                 )
             )
         ):
-            self._check_open(stops)  # the retry counts as a new arrival
             self._forget_stale_session(context_key)
             # Prepared turns keep their deadline and inputs, not failed output.
             if before_retry is not None:
@@ -1574,6 +1581,7 @@ class BaseA2AAdapter(ABC):
                 build_command=build_command,
                 allow_empty_text=allow_empty_text,
                 deadline=deadline if build_command is not None else None,
+                stops=stops,
             )
             async with contextlib.aclosing(retry):
                 async for chunk in retry:

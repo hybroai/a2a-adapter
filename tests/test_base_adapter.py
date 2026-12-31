@@ -706,8 +706,9 @@ class TestProcessTreeKill:
 
     @pytest.mark.parametrize("how", ["close", "kill_children_now"])
     @pytest.mark.parametrize("run", ["invoke", "invoke, exit 0", "stream"])
+    @pytest.mark.parametrize("when", ["found stale", "session dropped"])
     async def test_a_stop_before_a_stale_session_retry_starts_no_second_cli(
-        self, tmp_path, monkeypatch, run, how
+        self, tmp_path, monkeypatch, when, run, how
     ):
         from tests.process_helpers import TreeCliAdapter
 
@@ -729,15 +730,24 @@ class TestProcessTreeKill:
                 raise RuntimeError("no such session")
 
             def _is_stale_session_error(self, stdout_text, stderr_text):
-                # Runs after the CLI has exited and before the retry.
+                stopping.append(stderr_text)
+                self._stop_if("found stale")
+                return True
+
+            def _forget_stale_session(self, context_key):
+                super()._forget_stale_session(context_key)
+                self._stop_if("session dropped")
+
+            def _stop_if(self, now):
+                """Stop after the CLI has exited and before the retry starts another."""
+                if now != when:
+                    return
                 if how == "close":
                     stop = self.close()
                     with pytest.raises(StopIteration):  # it has nothing left to wait for
                         stop.send(None)
                 else:
                     self.kill_children_now()
-                stopping.append(stderr_text)
-                return True
 
         adapter = StaleAdapter(tmp_path)
         with pytest.raises(RuntimeError, match="StaleAdapter is closed") as caught:
