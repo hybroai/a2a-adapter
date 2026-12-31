@@ -200,6 +200,22 @@ async def test_child_left_by_a_stopped_cli_is_killed(tmp_path, how, child):
         assert await wait_dead(pids[1], 1)
 
 
+@pytest.mark.parametrize("how", ["cancel", "close"])
+async def test_stop_after_an_interrupt_kills_what_the_exited_cli_left(tmp_path, how):
+    adapter = GracefulCli(tmp_path, child="detached with pipes")
+    adapter._stop_grace = 30.0  # the interrupt's own timer comes too late to help
+    async with running(adapter) as (task, pids):
+        proc = adapter._active_processes["t"]
+        adapter.kill_children_now()
+        async with asyncio.timeout(5):
+            while proc.returncode is None:
+                await asyncio.sleep(0.01)
+        await stop(adapter, how)
+        assert await wait_dead(pids[1], 1)
+        with pytest.raises((RuntimeError, CancelledByAdapterError)):
+            await asyncio.wait_for(task, 5)
+
+
 async def test_cancelled_cancel_finishes_the_stop_and_then_raises(tmp_path):
     adapter = GracefulCli(tmp_path, stop=0.5)
     async with running(adapter) as (task, pids):

@@ -948,6 +948,7 @@ class BaseA2AAdapter(ABC):
         """
         if not self._stop_grace or proc.returncode is not None:
             _kill_process_tree(proc)
+            _kill_survivors(self._asked_to_stop.get(proc, set()))  # exited after a Ctrl+C
             return
 
         async def ask_then_kill() -> None:
