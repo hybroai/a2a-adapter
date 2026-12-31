@@ -82,10 +82,11 @@ jobs:
         run: |
           uv run python - <<'PY'
           from importlib.util import find_spec
-          from a2a_adapter import ClaudeCodeAdapter, DeepSeekHarnessAdapter
+          from a2a_adapter import AntigravityAdapter, ClaudeCodeAdapter, DeepSeekHarnessAdapter
 
           assert find_spec("PIL") is None, "Pillow installed with core dependencies"
           for adapter, options in (
+              (AntigravityAdapter, {}),
               (ClaudeCodeAdapter, {}),
               (DeepSeekHarnessAdapter, {"provider": "deepseek-official", "model": "deepseek-flash"}),
           ):

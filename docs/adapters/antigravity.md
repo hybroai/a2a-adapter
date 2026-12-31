@@ -53,7 +53,7 @@ the client is told the limit and asked to shorten the message.
 ## Text files
 
 File input is off by default. With `--file-input`, a message can carry
-text files next to its text:
+text files and [PDFs](#images-and-pdfs) next to its text:
 
 ```bash
 a2a-adapter antigravity --file-input
@@ -79,14 +79,16 @@ parts = [
 
 Without a type list, all supported types are accepted: `text/plain`,
 `text/markdown`, `text/csv`, `application/json`, `text/x-log`,
-`text/x-diff`, and `text/x-patch`. The Agent Card lists the enabled ones.
+`text/x-diff`, and `text/x-patch`, and also PDFs. The Agent Card lists the
+enabled ones.
 
-Send at most 10 files, 3 MiB each and 16 MiB in total before base64.
-Files must be valid UTF-8 without NUL bytes, and the message must
-include nonblank text.
+Send at most 10 files, 3 MiB per text file and 16 MiB in total before
+base64. Text files must be valid UTF-8 without NUL bytes, and the message
+must include nonblank text.
 
 URLs, other types, and invalid files fail the whole message before
-`agy` runs. The agent does not see your filenames, so refer to files by
+`agy` runs. Files are checked when it is the message's turn, after earlier
+messages of the same conversation. The agent does not see your filenames, so refer to files by
 their order ("the second file").
 
 For each message the adapter:
@@ -119,8 +121,62 @@ Before you turn this on:
   The server's [task history](../server.md#task-history) does not.
 - The SDK parses the whole request before these limits apply. Set a
   request size limit at your proxy.
-- An Agent Card you supply yourself is not checked against the enabled
-  types.
+- If you supply your own Agent Card, its image types must be ones that
+  `--image-input` accepts, or the server does not start. Other file types on
+  it are not checked.
+
+## Images and PDFs
+
+`--file-input` also accepts PDFs. `--image-input` accepts static PNG, JPEG,
+WebP, and GIF images, and needs the `images` extra:
+
+```bash
+pip install "a2a-adapter[images]"
+a2a-adapter antigravity --image-input --file-input
+a2a-adapter antigravity --image-input --image-mime-type image/png
+```
+
+```python
+agy = AntigravityAdapter(working_dir=".", image_input=True, file_input=True)
+parts = [
+    Part(text="Does the chart in the screenshot match the report?"),
+    Part(raw=Path("chart.png").read_bytes(), media_type="image/png"),
+    Part(raw=Path("report.pdf").read_bytes(), media_type="application/pdf"),
+]
+```
+
+Use `agy` 1.6.1 or later and a model that reads images and PDFs. This was
+checked with `agy` 1.6.6, a personal Google account, and a Gemini model; other
+accounts and models were not. The headless CLI takes no attachments, so these
+files are saved and removed like [text files](#text-files): the message must
+include nonblank text, and everything listed there applies.
+
+Send at most 10 files of all kinds, 3 MiB per image, 10 MiB per PDF and
+16 MiB in total before base64. More image limits are in
+[../images.md](../images.md#limits).
+
+- **Encrypted PDFs** are refused: "Encrypted PDFs are not supported. Send a
+  copy without a password or restrictions." This includes PDFs that open
+  without a password but restrict printing or copying, and the rare PDF that
+  has the word `/Encrypt` in readable form. The conversation can go on.
+- **A file the model refuses** ends the conversation's history. See
+  [Sessions](#sessions).
+- **Long PDFs** can be read in parts. If an answer misses something, name the
+  pages to look at.
+- **Large images** are scaled down by `agy` to at most 2,000 pixels per side.
+- **Follow-up messages** may not see an earlier image or PDF. Send the file
+  again if a later message needs it.
+
+If you used an earlier version:
+
+- `--file-input` now accepts PDFs too. Repeat `--file-mime-type` for each text
+  type to keep them out.
+- An Agent Card that lists image types, from you or from a subclass, stops the
+  server at startup unless `--image-input` accepts each of those types.
+  `image/*` and `*/*` are always refused.
+- While a conversation is busy, a message with a bad file now fails when its
+  turn comes, not at once. If it waits past the timeout, it gets the timeout
+  error instead.
 
 ## File output
 
@@ -134,7 +190,7 @@ a2a-adapter antigravity --file-output
 
 In Python, use `AntigravityAdapter(working_dir=".", file_output=True)`.
 File output is off by default. Add `--file-input` independently if you also
-want to send text files to the agent.
+want to send files to the agent.
 
 Ask, for example, "Export this table as report.csv." The adapter adds a
 private, git-ignored outbox path to the prompt for that message. It sends
@@ -166,6 +222,14 @@ a file from the reply.
 Each A2A conversation (`contextId`) resumes the same Antigravity session
 after the server restarts. A request without a `contextId` starts a new
 session. See [../cli.md](../cli.md#session-state).
+
+If the model refuses a file that is in the conversation, for example a PDF
+with a password, `agy` sends that file again with every later message, so none
+of them would work. The adapter then fails the task with "Antigravity could not
+process a file in this conversation.", and the next message starts a new
+session without the earlier history. It recognizes one known error text. If
+every message of a conversation keeps failing for another reason, start a new
+one with a new `contextId`.
 
 ## Configuration
 

@@ -260,7 +260,8 @@ size fails the task:
 - Codex text files: [adapters/codex.md](adapters/codex.md#text-files)
 - DeepSeek Harness text files:
   [adapters/deepseek-harness.md](adapters/deepseek-harness.md#text-files)
-- Antigravity text files: [adapters/antigravity.md](adapters/antigravity.md)
+- Antigravity PDFs and text files:
+  [adapters/antigravity.md](adapters/antigravity.md#text-files)
 - Pi text files: [adapters/pi.md](adapters/pi.md#text-files)
 - omp text files: [adapters/omp.md](adapters/omp.md#text-files)
 - `N8nAdapter(multimodal_mode=True)`: [adapters/n8n.md](adapters/n8n.md)

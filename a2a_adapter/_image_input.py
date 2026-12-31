@@ -29,6 +29,13 @@ if TYPE_CHECKING:
 _FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP", "image/gif": "GIF"}
 NO_ATTACHMENTS = "Attachment input is not enabled."
 _INVALID_IMAGE = "Invalid, truncated, or incorrectly labeled image."
+# The suffix a file is saved with, for an agent that gets its path.
+IMAGE_SUFFIXES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 PDF_TYPES = {"application/pdf": ".pdf"}
 _MAX_PDF_BYTES = 10 * 1024 * 1024
 _MAX_TEXT_FILE_BYTES = 3 * 1024 * 1024
@@ -246,7 +253,7 @@ def _is_text(data: bytes) -> bool:
 
 
 def _looks_like_pdf(data: bytes) -> bool:
-    """Only the header and trailer, where PDF readers look for them. Claude checks the rest."""
+    """Only the header and trailer, where PDF readers look for them. The agent sees to the rest."""
     header = data.find(b"%PDF-", 0, 1024)
     return header != -1 and data.find(b"%%EOF", max(header, len(data) - 1024)) != -1
 

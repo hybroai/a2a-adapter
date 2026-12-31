@@ -1,4 +1,4 @@
-"""Check one turn's inline A2A text files and lend them to a CLI as private files."""
+"""Check one turn's inline A2A files and lend them to a CLI as private files."""
 
 from __future__ import annotations
 
@@ -10,14 +10,20 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from typing import TYPE_CHECKING, TypeVar
 
-from ._image_input import ImageInputPolicy, InlineFile, await_image_worker, extract_image_input
+from ._image_input import (
+    IMAGE_SUFFIXES,
+    PDF_TYPES,
+    ImageInputPolicy,
+    await_image_worker,
+    extract_image_input,
+)
 
 if TYPE_CHECKING:
     from a2a.server.agent_execution import RequestContext
 
 logger = logging.getLogger(__name__)
 
-# Supported types, in Agent Card order, and the suffix each file is saved with.
+# Supported text types, in Agent Card order, and the suffix each file is saved with.
 FILE_SUFFIXES = {
     "text/plain": ".txt",
     "text/markdown": ".md",
@@ -27,14 +33,20 @@ FILE_SUFFIXES = {
     "text/x-diff": ".diff",
     "text/x-patch": ".patch",
 }
+_SUFFIXES = FILE_SUFFIXES | PDF_TYPES | IMAGE_SUFFIXES
 _T = TypeVar("_T")
 
 
-def read_files(context: RequestContext, allowed: Sequence[str]) -> list[tuple[str, bytes]]:
-    """Return the message's files as ``(media type, bytes)``; one bad part fails them all."""
-    message = extract_image_input(context, ImageInputPolicy(), file_types=allowed)
+def read_files(
+    context: RequestContext, policy: ImageInputPolicy, file_types: Sequence[str]
+) -> list[tuple[str, bytes]]:
+    """Return images and files in message order as ``(media type, bytes)``.
+
+    One bad part fails them all. Decoding images can take long: call it in a worker.
+    """
+    message = extract_image_input(context, policy, file_types=file_types)
     assert message is not None
-    return [(p.media_type, p.data) for p in message.parts if isinstance(p, InlineFile)]
+    return [(p.media_type, p.data) for p in message.parts if not isinstance(p, str)]
 
 
 def prompt_with_files(text: str, paths: Sequence[str]) -> str:
@@ -82,7 +94,7 @@ def _write_files(
         _write_private(os.path.join(root, ".gitignore"), b"*\n")
         paths = []
         for index, (media_type, data) in enumerate(files):
-            name = f"{index}{FILE_SUFFIXES[media_type]}"
+            name = f"{index}{_SUFFIXES[media_type]}"
             _write_private(os.path.join(root, name), data)
             paths.append(f"{os.path.basename(root)}/{name}")
         return paths

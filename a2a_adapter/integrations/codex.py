@@ -22,6 +22,7 @@ from a2a.types import Part
 from .._file_input import FILE_SUFFIXES, prompt_with_files, staged_files
 from .._file_output import OUTPUT_TYPES, Outbox, outbox
 from .._image_input import (
+    IMAGE_SUFFIXES,
     NO_ATTACHMENTS,
     ImageInput,
     ImageInputPolicy,
@@ -44,7 +45,6 @@ from ..base_adapter import (
 from ..exceptions import CancelledByAdapterError, UserFacingError
 
 _T = TypeVar("_T")
-_SUFFIX = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
 
 logger = logging.getLogger(__name__)
 
@@ -335,7 +335,7 @@ class CodexAdapter(BaseA2AAdapter):
             raise UserFacingError("Codex requires a temporary directory without commas.")
         paths = []
         for part in images:
-            path = os.path.join(root, f"{len(paths)}.{_SUFFIX[part.media_type]}")
+            path = os.path.join(root, f"{len(paths)}{IMAGE_SUFFIXES[part.media_type]}")
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(part.data)

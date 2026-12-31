@@ -13,7 +13,7 @@ from pathlib import Path
 from PIL import Image, PngImagePlugin
 
 from .e2e.contracts import expect_card, expect_reply, expect_stream, raw_part
-from .e2e.cli_lifecycle import rpc_executable
+from .e2e.cli_lifecycle import agy_executable, rpc_executable
 from .e2e.gateways import dsh_env
 from .e2e.harness import (
     Server,
@@ -614,7 +614,74 @@ async def scenario_codex(ws: Workspace) -> None:
                 expect(marker not in output, "sensitive data in server output")
 
 
+async def scenario_antigravity(ws: Workspace) -> None:
+    """Images, a PDF and a text file reach agy as files in the working directory."""
+    png, png_block = _image("PNG", "gold")
+    jpeg, jpeg_block = _image("JPEG", "blue")
+    pdf, pdf_block = pdf_part()
+    text = "private-agy-note-8a40\n"
+    note = raw_part(text.encode(), "text/markdown")
+    record = ws.fake_state / "agy-file-dirs"
+    args = cli_args(
+        "antigravity",
+        ws,
+        "--image-input",
+        "--file-input",
+        "--expose-error-details",
+        executable=agy_executable(ws),
+        debug=True,
+    )
+
+    def expect_runs(count: int) -> None:
+        runs = record.read_text().splitlines() if record.exists() else []
+        expect(len(runs) == count, f"agy got files {len(runs)} times, not {count}")
+        expect(not list(ws.cwd.glob(".a2a-files-*")), "files left behind")
+
+    async with Server(ws, args) as server, client_for(server) as client:
+        async with check("antigravity: images, PDFs and text files in order, new and resumed"):
+            card = await expect_card(client, streaming=True)
+            images = ["image/png", "image/jpeg", "image/webp", "image/gif"]
+            expect(card["defaultInputModes"][:5] == ["text", *images], "wrong input modes")
+            digests = " ".join([png_block[2], pdf_block[2], _digest(text), jpeg_block[2]])
+            first = await expect_reply(
+                client, [png, {"text": "read"}, pdf, note, jpeg], f"new: {digests}"
+            )
+            expect_runs(1)
+            await expect_stream(
+                client,
+                [{"text": "again"}, jpeg],
+                f"resumed: {jpeg_block[2]}",
+                context_id=first["contextId"],
+            )
+            expect_runs(2)
+
+        async with check("antigravity: a message with a bad image or no text never starts agy"):
+            bad = raw_part(b"bad", "image/png")
+            for parts in ([{"text": "do not run"}, png, bad], [png, pdf]):
+                rejected = await send(client, parts)
+                expect(rejected["status"]["state"] == "TASK_STATE_FAILED", "invalid turn accepted")
+                error = status_text(rejected["status"])
+                expect(bool(error) and png["raw"] not in error, "missing or unsafe rejection")
+            expect_runs(2)
+
+        async with check("antigravity: a failed turn removes the files and hides agy's text"):
+            failed = await send(client, [{"text": "agy-file-fail"}, note, png, pdf])
+            expect(failed["status"]["state"] == "TASK_STATE_FAILED", "failure reported as success")
+            expected = "Agent execution failed: Antigravity file request failed (RuntimeError)"
+            expect(status_text(failed["status"]) == expected, "unexpected error")
+            expect_runs(3)
+
+    async with check("antigravity: debug log contains no file data or private paths"):
+        log = server.log_path.read_text(errors="replace")
+        expect("agy-file-fail" in log, "the debug log is missing the prompts")
+        markers = [".a2a-files-", PNG_MARKER, PDF_MARKER, text.strip()]
+        markers += [part["raw"][:40] for part in (png, jpeg, pdf, note)]
+        for marker in markers:
+            expect(marker not in log, "sensitive data in server output")
+
+
 SCENARIOS = {
+    "antigravity": scenario_antigravity,
     "claude": scenario_claude,
     "pi": scenario_pi,
     "omp": scenario_omp,
