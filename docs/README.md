@@ -11,7 +11,7 @@ send a first message.
 - [CLI](cli.md) — install, start commands, server options, sessions, and
   agent configuration
 - [Images](images.md) — image input for Antigravity CLI, Claude Code, Codex,
-  Pi, omp, and DeepSeek Harness
+  Pi, omp, DeepSeek Harness, and OpenClaw
 - [Troubleshooting](troubleshooting.md) — install, `PATH`, Python
   version, ports, and API keys
 

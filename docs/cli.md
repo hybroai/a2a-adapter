@@ -61,7 +61,7 @@ Run `a2a-adapter -help` for the supported agents, or
 
 | Server option | Default | Purpose |
 |---|---|---|
-| `--cwd` | current directory | Directory the agent works in (OpenClaw works in [its own workspace](adapters/openclaw.md#gateway-or---local)) |
+| `--cwd` | current directory | Directory the agent works in (OpenClaw works in [its own workspace](adapters/openclaw.md#gateway-or---local); with `--file-input` or `--image-input`, set `--cwd` to it) |
 | `--host` / `--port` | `127.0.0.1` / `9000` | Bind address; use `--host 0.0.0.0` with `--auth-token` to accept remote connections |
 | `--auth-token` | none, or `$A2A_AUTH_TOKEN` | Single shared bearer token required on every request except the Agent Card (not multi-user auth; see [server.md](server.md#bind-address-and-auth)); prefer the variable, since argv is visible in `ps` |
 | `--push-notifications` | off | Accept push-notification configs and POST task updates to them |

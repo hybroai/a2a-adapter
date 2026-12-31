@@ -35,8 +35,8 @@ resumed turns, path reuse on stale retry, and cleanup after success, failure,
 timeout and cancellation. It checks that debug logs expose neither image
 data nor temporary paths. The `antigravity` scenario checks images, a PDF and a
 text file in one message by order and digest, resume, rejection before `agy`
-starts, and cleanup and log privacy. The `dsh-headless` scenario checks an image and a
-text file in one message by order and digest, and cleanup. Missing image codecs fail the check. The core job uses
+starts, and cleanup and log privacy. The `dsh-headless` and `openclaw` scenarios check an
+image and a text file in one message by order and digest, and cleanup. Missing image codecs fail the check. The core job uses
 `uv sync --locked` without extras and checks that enabling images without
 Pillow gives installation instructions.
 
@@ -57,6 +57,7 @@ uv run --isolated --extra dev --extra images --with 'deepseek-harness-sdk==0.2.1
 | `omp`, `pi` | Persistent RPC processes across turns |
 | `antigravity`, `openclaw`, `dsh-headless` | Agent-specific CLI protocols |
 | `dsh` | DeepSeek Harness SDK double (`-k dsh` also selects headless) |
+| `openclaw-files` | OpenClaw with text files on, through a fake CLI (`-k openclaw` also selects it) |
 | `dsh-headless-files` | Headless dsh with file input and output on, through a fake CLI |
 | `n8n`, `ollama` | Local webhook and chat HTTP servers |
 | `timeout`, `auth`, `sigterm`, `input-required` | Shared deadlines, bearer auth, streams that finish after SIGTERM and task resumption |

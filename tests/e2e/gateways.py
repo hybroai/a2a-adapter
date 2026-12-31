@@ -209,6 +209,47 @@ async def scenario_openclaw(ws: Workspace) -> None:
             await _expect_stored_failure(client, failed)
 
 
+async def scenario_openclaw_files(ws: Workspace) -> None:
+    """OpenClaw with only text files on. Runs without the images extra."""
+    data = b"item,qty\nprivate-openclaw-row-2f86,3\n"
+    csv = raw_part(data, "text/csv")
+    options = ["--session-id", "verify", "--agent-id", "reviewer", "--thinking", "medium"]
+    executable = gateway_executable(ws, "openclaw")
+    args = cli_args("openclaw", ws, *options, "--file-input", executable=executable, debug=True)
+    gateway = ws.fake_state / "openclaw-gateway"  # exists while the fake Gateway runs
+    gateway.parent.mkdir(parents=True, exist_ok=True)
+    gateway.touch()
+
+    async def expect_removed() -> None:
+        # CancelTask can return before the turn has cleaned up.
+        async with asyncio.timeout(5):
+            while list(ws.cwd.glob(".a2a-files-*")):
+                await asyncio.sleep(0.02)
+
+    server = Server(ws, args)
+    async with server, client_for(server) as client:
+        async with check("openclaw-files: a file reaches the agent byte for byte and is removed"):
+            modes = (await expect_card(client, streaming=False))["defaultInputModes"]
+            expect(modes[0] == "text" and len(modes) == 8, f"input modes: {modes}")
+            seen = f".csv:{hashlib.sha256(data).hexdigest()}"
+            parts = [{"text": "inspect"}, csv]
+            await expect_reply(client, parts, f"previous: none\n\n{seen}", context_id="files")
+            await expect_removed()
+            await expect_reply(client, "next", f"previous: {seen}\n\nnext", context_id="files")
+        async with check("openclaw-files: cancel stops the turn in the Gateway, the file goes"):
+            await cancel_mid_run(ws, client, [{"text": "hang"}, csv], tag="openclaw-gateway-run")
+            await expect_removed()
+        async with check("openclaw-files: a failed message cleans up"):
+            await expect_failure(client, [{"text": "fail"}, csv])
+            await expect_removed()
+
+    async with check("openclaw-files: the debug log holds no file path or content"):
+        output = server.log_path.read_text(errors="replace")
+        expect("OpenClaw file request failed (RuntimeError)" in output, "failure not logged")
+        for private in ("private-openclaw-row", csv["raw"], ".a2a-files-", "private error"):
+            expect(private not in output, "private data in the server log")
+
+
 def dsh_env() -> dict[str, str]:
     # Only the dsh server can import the fake package; exercise the real CLI preflight too.
     return {

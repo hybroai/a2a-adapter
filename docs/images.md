@@ -1,8 +1,8 @@
 # Image input
 
 Image input is off by default. It is available for Antigravity CLI, Claude
-Code, Codex, Pi, omp, and DeepSeek Harness. Use a vision-capable model, and enable it
-only for formats your route accepts:
+Code, Codex, Pi, omp, DeepSeek Harness, and OpenClaw. Use a vision-capable model, and
+enable it only for formats your route accepts:
 
 - Antigravity CLI: `agy` 1.6.1 or later, see
   [adapters/antigravity.md](adapters/antigravity.md#images-and-pdfs)
@@ -13,6 +13,8 @@ only for formats your route accepts:
 - DeepSeek Harness SDK: [adapters/deepseek-harness.md](adapters/deepseek-harness.md)
 - DeepSeek Harness headless (Python only, not checked with the real agent):
   [adapters/deepseek-harness.md](adapters/deepseek-harness.md#headless-mode)
+- OpenClaw, on the same machine (not checked with the real agent):
+  [adapters/openclaw.md](adapters/openclaw.md#files-and-images)
 
 ```bash
 pip install "a2a-adapter[images]"
@@ -72,11 +74,11 @@ How each adapter receives the parts:
 - Claude Code and the DeepSeek Harness SDK: text and inline images, in order
 - Pi and omp: text joined by newlines first, then images
 - Codex: images first, then the text joined by newlines
-- Antigravity and headless DeepSeek Harness: the text joined by newlines, then a
-  list of the saved image files, in order
+- Antigravity, headless DeepSeek Harness and OpenClaw: the text joined by newlines,
+  then a list of the saved image files, in order
 
-**Antigravity, Codex and headless DeepSeek Harness require nonblank text.** The
-others accept image-only messages.
+**Antigravity, Codex, headless DeepSeek Harness and OpenClaw require nonblank text.**
+The others accept image-only messages.
 
 These fail the whole request, rather than running just its text:
 
@@ -105,6 +107,7 @@ These adapters also take other files, each with an option of its own:
   [headless mode](adapters/deepseek-harness.md#headless-mode)
 - Pi: text files, see [adapters/pi.md](adapters/pi.md#text-files)
 - omp: text files, see [adapters/omp.md](adapters/omp.md#text-files)
+- OpenClaw: text files, see [adapters/openclaw.md](adapters/openclaw.md#files-and-images)
 
 ## Limits
 
@@ -129,10 +132,11 @@ the images.
 
 ## Image files on disk
 
-Antigravity, Codex and headless DeepSeek Harness need temporary image files. Those of
-Antigravity and headless DeepSeek Harness are in the working directory: see
-[adapters/antigravity.md](adapters/antigravity.md#text-files) and
-[adapters/deepseek-harness.md](adapters/deepseek-harness.md#headless-mode).
+Antigravity, Codex, headless DeepSeek Harness and OpenClaw need temporary image files.
+Those of all but Codex are in the working directory: see
+[adapters/antigravity.md](adapters/antigravity.md#text-files),
+[adapters/deepseek-harness.md](adapters/deepseek-harness.md#headless-mode) and
+[adapters/openclaw.md](adapters/openclaw.md#files-and-images).
 The rest of this section is about Codex.
 
 Run it locally, and use a private system temporary location without

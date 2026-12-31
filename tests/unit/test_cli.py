@@ -233,12 +233,11 @@ def test_codex_cli_does_not_treat_native_values_as_image_flags(tmp_path):
     assert serve.call_args.args[0].cli_args == native
 
 
-@pytest.mark.parametrize("flag", ["--image-input", "--image-mime-type=image/png"])
-def test_openclaw_rejects_image_flags(tmp_path, flag, capsys):
-    with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
-        main(["openclaw", "--cwd", str(tmp_path), flag])
-    serve.assert_not_called()
-    assert "unrecognized arguments" in capsys.readouterr().err
+def test_openclaw_cli_image_input(tmp_path):
+    flags = ["--image-input", "--image-mime-type=image/png"]
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["openclaw", "--cwd", str(tmp_path), *flags])
+    assert serve.call_args.args[0].get_metadata().input_modes == ["text", "image/png"]
 
 
 @pytest.mark.parametrize("agent", ["pi", "omp"])
@@ -305,9 +304,12 @@ def test_codex_cli_file_modes(tmp_path, flags, modes):
         (["--file-input", "--file-mime-type="], "only supported file types."),
     ],
 )
-def test_codex_cli_reports_file_config_errors_before_serving(tmp_path, flags, message, capsys):
+@pytest.mark.parametrize("agent", ["codex", "openclaw"])
+def test_cli_reports_text_file_config_errors_before_serving(
+    tmp_path, agent, flags, message, capsys
+):
     with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
-        main(["codex", "--cwd", str(tmp_path), *flags])
+        main([agent, "--cwd", str(tmp_path), *flags])
     serve.assert_not_called()
     error = capsys.readouterr().err
     assert message in error and "Traceback" not in error
@@ -403,13 +405,12 @@ def test_codex_cli_file_output(tmp_path, capsys):
     assert "file output requires local exec in working_dir" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("agent", ["openclaw"])
-@pytest.mark.parametrize("flag", ["--file-input", "--file-mime-type=text/csv"])
-def test_other_agents_reject_file_flags(tmp_path, agent, flag, capsys):
-    with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
-        main([agent, "--cwd", str(tmp_path), flag])
-    serve.assert_not_called()
-    assert "unrecognized arguments" in capsys.readouterr().err
+def test_openclaw_cli_file_input(tmp_path):
+    flags = ["--file-input", "--file-mime-type", "text/csv"]
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["openclaw", "--cwd", str(tmp_path), *flags])
+    metadata = serve.call_args.args[0].get_metadata()
+    assert (metadata.input_modes, metadata.output_modes) == (["text", "text/csv"], ["text"])
 
 
 @pytest.mark.parametrize("agent", ["pi", "omp"])
