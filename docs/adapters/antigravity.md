@@ -167,6 +167,14 @@ Each A2A conversation (`contextId`) resumes the same Antigravity session
 after the server restarts. A request without a `contextId` starts a new
 session. See [../cli.md](../cli.md#session-state).
 
+If the model refuses a file that is in the conversation, for example a PDF
+with a password, `agy` sends that file again with every later message, so none
+of them would work. The adapter then fails the task with "Antigravity could not
+process a file in this conversation.", and the next message starts a new
+session without the earlier history. It recognizes one known error text. If
+every message of a conversation keeps failing for another reason, start a new
+one with a new `contextId`.
+
 ## Configuration
 
 The Antigravity CLI reads `~/.gemini/antigravity-cli/settings.json`. It

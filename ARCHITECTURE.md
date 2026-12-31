@@ -449,6 +449,24 @@ and prints a notice on stderr, but its wording is undocumented and covers every
 tool, the agent may have read the file another way, and by then the reply is
 already streamed. The prompt asks the agent to say when it cannot read a file.
 
+### Antigravity blocked conversations
+
+When the model API refuses a file, `agy` 1.6.6 ends with `ERROR` and exit code 3
+but keeps the file in its history and sends it again with every message, so a
+text-only message fails the same way (live check with a password-protected PDF;
+[antigravity-cli#2965](https://github.com/google-antigravity/antigravity-cli/issues/2965)).
+Headless `agy` can neither fork nor rewind a conversation. On that error
+`_drop_blocked_conversation` removes the stored conversation, under the context lock,
+and fails the task with a `UserFacingError`; the next message starts a new one. It
+covers every run, with or without attachments: `agy` can open such a file in the
+project itself, and a canceled turn can leave one behind. The message is not sent
+again automatically, since the turn may have run tools and a reply without the history
+would look normal.
+
+The match is one phrase of the API's own text. Some files are refused with only
+"Request contains an invalid argument.", which other faults share, so those
+conversations stay blocked and the client has to start a new one.
+
 ### Antigravity file output
 
 `file_output=True` uses `_file_turn` for every message. The adapter creates

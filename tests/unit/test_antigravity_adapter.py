@@ -1346,6 +1346,95 @@ class TestFileTurn:
         _expect_private(_shown(caught.value, caplog), workdir)
 
 
+# What agy 1.6.6 prints when the model API refuses a file that is in the conversation
+# (a PDF with a password): in that turn and, since agy keeps the file, in each later one.
+API_REFUSAL = (
+    "INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is "
+    "empty, corrupted, or malformed."
+)
+BLOCKED = (
+    "Antigravity could not process a file in this conversation. Send your message again "
+    "without that file. It starts without the earlier history."
+)
+
+
+@pytest.mark.parametrize("mode", ["invoke", "stream"])
+@pytest.mark.parametrize("attached", [False, True], ids=["text", "file"])
+class TestBlockedConversation:
+    @staticmethod
+    def _spawn(events, *, code=0, stderr=""):
+        """A process for either path: invoke() of a text turn reads it as a whole."""
+        proc = _stream_proc(events, stderr=stderr.encode(), returncode=code)
+        proc.communicate = AsyncMock(return_value=(_stdout(*events).encode(), stderr.encode()))
+        return proc
+
+    def _refused(self, error=API_REFUSAL):
+        events = [_init(), _result(status="ERROR", error=error)]
+        return self._spawn(events, code=3, stderr=f"error: {error}")
+
+    @staticmethod
+    def _context(attached):
+        return _file_context(*[Part(text="Read it"), _file()][: 1 + attached])
+
+    async def test_it_is_dropped_and_the_next_message_starts_fresh(
+        self, make_adapter, workdir, tmp_path, mode, attached, caplog
+    ):
+        adapter = make_adapter()
+        adapter._remember_session("ctx", CONV)
+        adapter._remember_session("other", "kept")
+        fresh = self._spawn([_init("new"), _delta("done"), _result("done", conversation_id="new")])
+        with (
+            caplog.at_level("INFO"),
+            patch(
+                "a2a_adapter.base_adapter.create_subprocess_exec",
+                side_effect=[self._refused(), fresh],
+            ) as spawn,
+        ):
+            with pytest.raises(UserFacingError) as caught:
+                await _run(adapter, mode, self._context(attached))
+            assert str(caught.value) == BLOCKED
+            assert spawn.call_count == 1  # no retry
+            assert adapter._sessions == {"other": "kept"}
+            assert json.loads((tmp_path / "sessions.json").read_text()) == {"other": "kept"}
+            assert await _run(adapter, mode, self._context(attached)) == "done"
+        assert ["--conversation" in call.args for call in spawn.call_args_list] == [True, False]
+        assert adapter._sessions["ctx"] == "new"
+        shown = _shown(caught.value, caplog)
+        _expect_private(shown, workdir)
+        assert "INVALID_ARGUMENT" not in shown
+        assert [r.levelname for r in caplog.records if "file" in r.getMessage()] == ["WARNING"]
+
+    @pytest.mark.parametrize("context_id", ["ctx", None])
+    async def test_nothing_stored(self, make_adapter, tmp_path, mode, attached, context_id):
+        adapter = make_adapter()
+        with patch("a2a_adapter.base_adapter.create_subprocess_exec", return_value=self._refused()):
+            with pytest.raises(UserFacingError, match=re.escape(BLOCKED)):
+                await _run(adapter, mode, self._context(attached), context_id)
+        assert adapter._sessions == {} and not (tmp_path / "sessions.json").exists()
+
+    async def test_another_invalid_argument_keeps_it(self, make_adapter, mode, attached):
+        adapter = make_adapter()
+        adapter._remember_session("ctx", CONV)
+        proc = self._refused("INVALID_ARGUMENT (code 400): Request contains an invalid argument.")
+        with patch("a2a_adapter.base_adapter.create_subprocess_exec", return_value=proc):
+            with pytest.raises(RuntimeError) as caught:
+                await _run(adapter, mode, self._context(attached))
+        assert not isinstance(caught.value, UserFacingError)
+        assert adapter._sessions == {"ctx": CONV}
+
+    async def test_the_same_words_in_a_reply_or_tool_output_keep_it(
+        self, make_adapter, mode, attached
+    ):
+        adapter = make_adapter()
+        adapter._remember_session("ctx", CONV)
+        proc = self._spawn(
+            [_init(), _tool_step(API_REFUSAL), _delta(API_REFUSAL), _result(API_REFUSAL)]
+        )
+        with patch("a2a_adapter.base_adapter.create_subprocess_exec", return_value=proc):
+            assert await _run(adapter, mode, self._context(attached)) == API_REFUSAL
+        assert adapter._sessions == {"ctx": CONV}
+
+
 def _block(monkeypatch, owner, name, applies, *, fail=False):
     """Hold ``owner.name`` in its worker thread until released, then maybe fail."""
     loop = asyncio.get_running_loop()

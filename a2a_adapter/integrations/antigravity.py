@@ -13,7 +13,7 @@ import math
 import os
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
-from contextlib import aclosing, nullcontext
+from contextlib import aclosing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, cast
@@ -41,6 +41,10 @@ logger = logging.getLogger(__name__)
 # agy takes the headless prompt only as an argument, "--print=<prompt>".
 _PRINT_FLAG = "--print="
 _MAX_PROMPT_BYTES = 128 * 1024 - 1 - len(_PRINT_FLAG)
+
+# In agy's error when the model API refuses a file in the conversation (1.6.6). The text is
+# the API's. Anything wider, such as every code 400, would also match a wrong setting.
+_FILE_REFUSED = "Unable to process input: the file or media data"
 
 _ENV_SKIP_PERMISSIONS = "A2A_ANTIGRAVITY_SKIP_PERMISSIONS"
 
@@ -201,7 +205,8 @@ class AntigravityAdapter(BaseA2AAdapter):
         transient_key = context_id if context_id is not None else uuid.uuid4().hex
         task_id = context.task_id if context else transient_key
         async with self._get_context_lock(transient_key):
-            return await self._run_subprocess(context_id, task_id, user_input=user_input)
+            with self._drop_blocked_conversation(context_id):
+                return await self._run_subprocess(context_id, task_id, user_input=user_input)
 
     async def stream(
         self, user_input: str, context_id: str | None = None, **kwargs: Any
@@ -246,7 +251,8 @@ class AntigravityAdapter(BaseA2AAdapter):
                     # between chunks must not see this run's state.
                     token = _stream_run.set(run)
                     try:
-                        chunk = await inner.__anext__()
+                        with self._drop_blocked_conversation(context_id):
+                            chunk = await inner.__anext__()
                     except StopAsyncIteration:
                         break
                     finally:
@@ -304,20 +310,21 @@ class AntigravityAdapter(BaseA2AAdapter):
                     # exit: the files would be removed before agy is reaped.
                     deadline=math.inf,
                 )
-                async with aclosing(inner):
-                    leading: list[str] = []
-                    async for chunk in inner:
-                        # A file-only step can emit just a newline. Don't send
-                        # it as a text part, or let it bypass acceptedOutputModes.
-                        if box is not None and not replied:
-                            if not chunk.strip():
-                                leading.append(chunk)
-                                continue
-                            if leading and not run.result_seen:
-                                yield "".join(leading)
-                            leading.clear()
-                        replied = replied or bool(chunk.strip())
-                        yield chunk
+                with self._drop_blocked_conversation(context_id):
+                    async with aclosing(inner):
+                        leading: list[str] = []
+                        async for chunk in inner:
+                            # A file-only step can emit just a newline. Don't send
+                            # it as a text part, or let it bypass acceptedOutputModes.
+                            if box is not None and not replied:
+                                if not chunk.strip():
+                                    leading.append(chunk)
+                                    continue
+                                if leading and not run.result_seen:
+                                    yield "".join(leading)
+                                leading.clear()
+                            replied = replied or bool(chunk.strip())
+                            yield chunk
             except (CancelledByAdapterError, UserFacingError):
                 raise
             except Exception as error:
@@ -340,6 +347,29 @@ class AntigravityAdapter(BaseA2AAdapter):
                     return
             if not replied:
                 raise RuntimeError("Antigravity returned no output")
+
+    @contextmanager
+    def _drop_blocked_conversation(self, context_id: str | None) -> Iterator[None]:
+        """Start over after a run whose conversation holds a file the model API refuses.
+
+        agy keeps the file and sends it with every message, so the conversation would never
+        work again, and headless agy can neither remove the file nor go back.
+        """
+        try:
+            yield
+        except RuntimeError as error:
+            if _FILE_REFUSED not in str(error):
+                raise
+            if self._sessions.pop(context_id, None) is not None:
+                self._save_sessions()
+            logger.warning(
+                "AntigravityAdapter: the model API refused a file in the conversation; "
+                "the next message starts a new one"
+            )
+            raise UserFacingError(
+                "Antigravity could not process a file in this conversation. Send your message "
+                "again without that file. It starts without the earlier history."
+            ) from None
 
     def get_metadata(self) -> AdapterMetadata:
         return AdapterMetadata(
