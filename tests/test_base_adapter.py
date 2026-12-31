@@ -652,6 +652,112 @@ class TestProcessTreeKill:
         finally:
             kill_pids(tmp_path)
 
+    @pytest.mark.parametrize("stopped_before", [False, True])
+    @pytest.mark.parametrize("how", ["close", "kill_children_now"])
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_cli_that_is_just_starting_is_stopped_too(
+        self, tmp_path, monkeypatch, streaming, how, stopped_before
+    ):
+        """Nothing can kill a CLI whose spawn has not returned, so it is stopped once it has."""
+        from asyncio.subprocess import create_subprocess_exec
+
+        from tests.process_helpers import (
+            STREAMING_GRANDCHILD_SCRIPT,
+            TreeCliAdapter,
+            kill_pids,
+            wait_dead,
+            wait_for_pids,
+        )
+
+        adapter = TreeCliAdapter(tmp_path)
+        args = ["sh", "-c", STREAMING_GRANDCHILD_SCRIPT]
+        monkeypatch.setattr(
+            adapter,
+            "_build_command",
+            lambda *_: CommandResult(args=args, used_resume=False, stdin="hi"),
+        )
+        if stopped_before:  # Ctrl+C, after which a waiting message may still start
+            adapter.kill_children_now()
+        pids = []
+
+        async def slow_spawn(*args, **kwargs):
+            proc = await create_subprocess_exec(*args, **kwargs)
+            pids.extend(await wait_for_pids(tmp_path))
+            result = getattr(adapter, how)()
+            if result is not None:
+                await result
+            return proc
+
+        async def run():
+            if streaming:
+                return [chunk async for chunk in adapter.stream("hi")]
+            return await adapter.invoke("hi")
+
+        monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", slow_spawn)
+        try:
+            with pytest.raises(RuntimeError, match="TreeCliAdapter is closed"):
+                await asyncio.wait_for(run(), 5)
+            for pid in pids:
+                assert await wait_dead(pid), "the CLI or its child survived"
+            assert adapter._active_processes == {}
+            assert asyncio.all_tasks() == {asyncio.current_task()}, "a helper task was left"
+        finally:
+            kill_pids(tmp_path)
+
+    @staticmethod
+    async def _prepared_turn(adapter):
+        def run(deadline):
+            return adapter._run_subprocess_streaming(
+                "ctx",
+                "t",
+                user_input="hi",
+                build_command=lambda: adapter._build_command("hi", "ctx"),
+                deadline=deadline,
+            )
+
+        return [chunk async for chunk in adapter._owned_stream("t", run)]
+
+    @pytest.mark.parametrize("how", ["close", "kill_children_now"])
+    async def test_prepared_turn_is_refused_after_a_stop(self, tmp_path, monkeypatch, how):
+        from unittest.mock import AsyncMock
+
+        from tests.process_helpers import TreeCliAdapter
+
+        spawn = AsyncMock()
+        monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", spawn)
+        adapter = TreeCliAdapter(tmp_path)
+        result = getattr(adapter, how)()
+        if result is not None:
+            await result
+        with pytest.raises(RuntimeError, match="Adapter is closed"):
+            await asyncio.wait_for(self._prepared_turn(adapter), 5)
+        spawn.assert_not_called()
+
+    async def test_ctrl_c_stops_a_prepared_turn_whose_cli_is_just_starting(
+        self, tmp_path, monkeypatch
+    ):
+        from asyncio.subprocess import create_subprocess_exec
+
+        from tests.process_helpers import TreeCliAdapter, kill_pids, wait_dead, wait_for_pids
+
+        adapter = TreeCliAdapter(tmp_path)
+        pids = []
+
+        async def slow_spawn(*args, **kwargs):
+            proc = await create_subprocess_exec(*args, **kwargs)
+            pids.extend(await wait_for_pids(tmp_path))
+            adapter.kill_children_now()
+            return proc
+
+        monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", slow_spawn)
+        try:
+            with pytest.raises(RuntimeError, match="TreeCliAdapter is closed"):
+                await asyncio.wait_for(self._prepared_turn(adapter), 5)
+            for pid in pids:
+                assert await wait_dead(pid), "the CLI or its child survived"
+        finally:
+            kill_pids(tmp_path)
+
     async def test_kill_tree_ignores_vanished_group(self, tmp_path, monkeypatch):
         import signal
         from asyncio.subprocess import create_subprocess_exec
