@@ -6,20 +6,26 @@ updates:
     versioning-strategy: "lockfile-only"
     schedule:
       interval: "weekly"
-    cooldown:
-      default-days: 7
     commit-message:
       prefix: "chore"
       include: "scope"
-    open-pull-requests-limit: 5
+    # Disable routine version PRs; Dependabot security update PRs still run.
+    open-pull-requests-limit: 0
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     cooldown:
       default-days: 7
     commit-message:
       prefix: "ci"
       include: "scope"
-    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    open-pull-requests-limit: 3
