@@ -627,8 +627,9 @@ take in `invoke()`: one per OpenClaw session, or one for the whole server with
 until the turn has ended, also when the caller is gone. A turn ends in this order: ask
 the CLI to stop and wait for its exit (up to `_stop_grace`, none with `local=True`),
 remove the files, release the lock. Ctrl+C stops only CLIs that already run
-(`kill_children_now()`), so the turn checks `_closing` again right before it starts
-one. Work that goes on in the Gateway after the CLI has ended no longer finds the files.
+(`kill_children_now()`), so the turn checks `_closing` before each step: reading the
+files, saving them and starting the CLI. Work that goes on in the Gateway after the CLI
+has ended no longer finds the files.
 
 OpenClaw's own error can quote a path or file. The turn replaces it with a neutral
 `RuntimeError`, raised outside the `except` block, so that the original is not in

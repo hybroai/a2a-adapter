@@ -609,16 +609,17 @@ class OpenClawAdapter(BaseA2AAdapter):
         # next message start. The lock is the one text messages take in invoke().
         async with self._get_context_lock("" if self.local else key):
             async with self._decode_lock:  # decode one message's images at a time
+                self._check_open()
                 files = await _in_worker(
                     lambda: read_files(context, self._image_policy, self._file_types)
                 )
+            self._check_open()
             async with staged_files(files, self.working_dir) as paths:
                 # Absolute: the agent works in its own workspace, not in the CLI's directory.
                 prompt = prompt_with_files(
                     text, [os.path.abspath(os.path.join(self.working_dir, path)) for path in paths]
                 )
-                if self._closing:  # Ctrl+C stops only CLIs that already run
-                    raise RuntimeError("OpenClawAdapter is closed")
+                self._check_open()
                 try:
                     # _owned_stream times this turn. Given a deadline, the runtime also stops
                     # a CLI that is still starting; else it could run on without its files.
@@ -634,6 +635,11 @@ class OpenClawAdapter(BaseA2AAdapter):
             # in __context__ either, where an error reporter would find it.
             raise RuntimeError(f"OpenClaw file request failed ({failure})")
         yield answer
+
+    def _check_open(self) -> None:
+        """Checked before each step of a file turn: Ctrl+C itself stops only running CLIs."""
+        if self._closing:
+            raise RuntimeError("OpenClawAdapter is closed")
 
     def get_metadata(self) -> AdapterMetadata:
         """Return adapter metadata for AgentCard generation."""
