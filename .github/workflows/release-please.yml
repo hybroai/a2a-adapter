@@ -58,7 +58,7 @@ jobs:
             --jq '.[0].headRefName // ""')
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: steps.find.outputs.branch != ''
         with:
           ref: ${{ steps.find.outputs.branch }}
