@@ -39,9 +39,11 @@ from .harness import (
 # The media URLs the fake OpenClaw (fake_gateway.MEDIA_OUTPUTS) replies with.
 PNG = "https://cdn.example.com/chart.png"
 PDF = "https://cdn.example.com/report.pdf"
+# What the fake headless dsh adds to stderr when a turn with files fails.
+PRIVATE_REASONING = "private-reasoning-3d70"
 
 
-def _executable(ws: Workspace, agent: str) -> Path:
+def gateway_executable(ws: Workspace, agent: str) -> Path:
     return ws.wrapper(
         f"fake-{agent}", [sys.executable, "-m", "tests.e2e.fake_gateway", str(ws.cwd)]
     )
@@ -95,7 +97,7 @@ async def scenario_openclaw(ws: Workspace) -> None:
             "--thinking",
             "medium",
             *extra,
-            executable=_executable(ws, "openclaw"),
+            executable=gateway_executable(ws, "openclaw"),
         )
 
     gateway = ws.fake_state / "openclaw-gateway"  # exists while the fake Gateway runs
@@ -351,7 +353,7 @@ async def scenario_dsh_file_output(ws: Workspace) -> None:
 
 
 async def scenario_dsh_headless(ws: Workspace) -> None:
-    args = ["-m", "tests.e2e.gateways", str(ws.cwd), str(_executable(ws, "dsh-headless"))]
+    args = ["-m", "tests.e2e.gateways", str(ws.cwd), str(gateway_executable(ws, "dsh-headless"))]
     async with Server(ws, args, {"DEEPSEEK_API_KEY": ""}) as server, client_for(server) as client:
         async with check("dsh-headless: fresh stdin task even in the same context"):
             await expect_card(client, streaming=False)
@@ -360,8 +362,62 @@ async def scenario_dsh_headless(ws: Workspace) -> None:
         async with check("dsh-headless: partial output on error and empty success both fail"):
             await expect_failure(client, "fail")
             await expect_failure(client, "empty")
-        async with check("dsh-headless: cancel stops the CLI and its child"):
+        async with check("dsh-headless: cancel stops the CLI, its child and its tool"):
             await cancel_mid_run(ws, client, "hang", tag="dsh-headless-cancel")
+
+
+async def scenario_dsh_headless_files(ws: Workspace) -> None:
+    executable = str(gateway_executable(ws, "dsh-headless"))
+    args = ["-m", "tests.e2e.gateways", str(ws.cwd), executable, "--files"]
+    source = raw_part(b"item,qty\nprivate-export,17\n", "text/csv")
+    server = Server(ws, args, {"DEEPSEEK_API_KEY": ""})
+
+    def folders() -> list[Path]:
+        return list(ws.cwd.glob(".a2a-*"))
+
+    async def expect_sent(client: httpx.AsyncClient, message, *expected: dict) -> None:
+        task = await send(client, message)
+        stored = await call(client, "GetTask", {"id": task["id"]})
+        for result in (task, stored):
+            expect(result["status"]["state"] == "TASK_STATE_COMPLETED", f"{result['status']}")
+            parts = [part for a in result["artifacts"] for part in a["parts"]]
+            expect(parts == list(expected), f"artifact parts {parts}")
+
+    async with server, client_for(server) as client:
+        async with check("dsh-headless: a file goes in and comes back next to the text"):
+            card = await expect_card(client, streaming=False)
+            expect("text/csv" in card["defaultInputModes"], "missing file input mode")
+            expect("text/csv" in card["defaultOutputModes"], "missing file output mode")
+            report = {**source, "filename": "report.csv"}
+            parts = [{"text": "convert"}, source]
+            await expect_sent(client, parts, {"text": "headless: convert"}, report)
+        async with check("dsh-headless: a file without text survives GetTask"):
+            report = {**raw_part(b"a,b\n", "text/csv"), "filename": "report.csv"}
+            await expect_sent(client, "file only", report)
+        async with check("dsh-headless: a text turn without a file is a plain reply"):
+            await expect_reply(client, "hello", "headless: hello")
+            await expect_failure(client, "empty")
+        expect(not folders(), "folders left behind")
+
+        async with check("dsh-headless: a failed turn with a file stays private"):
+            failed = await expect_user_error(
+                client,
+                [{"text": "fail"}, source],
+                "DeepSeek Harness could not process the attached files.",
+            )
+            await _expect_stored_failure(client, failed)
+            log = server.log_path.read_text(errors="replace")
+            expect("could not process the attached files" in log, "the failure was not logged")
+            for private in (".a2a-files-", PRIVATE_REASONING, "private-export"):
+                expect(private not in log, "private data in the server log")
+
+        async with check("dsh-headless: cancel stops the CLI and its tool, then removes the files"):
+            parts = [{"text": "hang"}, source]
+            await cancel_mid_run(ws, client, parts, tag="dsh-headless-cancel")
+            # CancelTask can return before the turn has cleaned up.
+            async with asyncio.timeout(5):
+                while folders():
+                    await asyncio.sleep(0.02)
 
 
 if __name__ == "__main__":
@@ -373,11 +429,16 @@ if __name__ == "__main__":
     parser.add_argument("executable")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--name", required=True)
+    parser.add_argument("--files", action="store_true")
+    parser.add_argument("--images", action="store_true")
     options = parser.parse_args()
     adapter = DeepSeekHarnessHeadlessAdapter(
         working_dir=options.cwd,
         dsh_path=options.executable,
         dsh_home=str(Path(options.cwd) / "headless-home"),
         name=options.name,
+        image_input=options.images,
+        file_input=options.files,
+        file_output=options.files,
     )
     serve_agent(adapter, host="127.0.0.1", port=options.port, log_level="warning")

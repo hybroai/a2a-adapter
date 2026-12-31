@@ -144,7 +144,10 @@ async def test_file_is_refused_before_a_task_exists(serve, monkeypatch, tmp_path
     ],
     ids=["url", "type", "oversized", "file only"],
 )
-@pytest.mark.parametrize("adapter_type", [AntigravityAdapter, CodexAdapter, DeepSeekHarnessAdapter])
+@pytest.mark.parametrize(
+    "adapter_type",
+    [AntigravityAdapter, CodexAdapter, DeepSeekHarnessAdapter, DeepSeekHarnessHeadlessAdapter],
+)
 async def test_enabled_text_files_tell_the_client_why(
     serve, monkeypatch, tmp_path, adapter_type, parts, error
 ):
@@ -156,9 +159,10 @@ async def test_enabled_text_files_tell_the_client_why(
 
     monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", spawn)
     # Created when the agent first runs, so it must not exist afterwards either.
-    state = "dsh_home" if adapter_type is DeepSeekHarnessAdapter else "session_store_path"
+    dsh = adapter_type in (DeepSeekHarnessAdapter, DeepSeekHarnessHeadlessAdapter)
+    state = "dsh_home" if dsh else "session_store_path"
     adapter = adapter_type(str(tmp_path), file_input=True, **{state: f"{tmp_path}/state"})
-    error = error.format(agent=adapter.get_metadata().name)
+    error = error.format(agent="DeepSeek Harness" if dsh else adapter.get_metadata().name)
     client = await serve(adapter)
     for streaming in (False, True) if adapter.supports_streaming() else (False,):
         status = await _final(client, parts, streaming)
@@ -232,6 +236,33 @@ async def test_antigravity_with_one_option_on(serve, monkeypatch, tmp_path, opti
     # Nothing wrong with this one: it gets as far as starting agy.
     assert (await _final(client, [TEXT, good], streaming))["state"] == "TASK_STATE_FAILED"
     assert len(spawns) == 1 and list(tmp_path.iterdir()) == []
+
+
+async def test_headless_dsh_with_only_images_on(serve, monkeypatch, tmp_path):
+    image = pytest.importorskip("PIL.Image")
+    buffer = BytesIO()
+    image.new("RGB", (3, 2)).save(buffer, "PNG")
+    spawns = []
+
+    async def spawn(*argv, **kwargs):
+        spawns.append([path.name for path in (tmp_path / "project").glob(".a2a-files-*/[0-9]*")])
+        raise OSError("no agent here")
+
+    monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", spawn)
+    (tmp_path / "project").mkdir()
+    adapter = DeepSeekHarnessHeadlessAdapter(
+        str(tmp_path / "project"), dsh_home=f"{tmp_path}/home", image_input=True
+    )
+    client = await serve(adapter)
+    status = await _final(client, [TEXT, raw_part(b"a,b", "text/csv")], streaming=False)
+    assert status["state"] == "TASK_STATE_FAILED" and spawns == []
+    error = "Missing or unsupported image MIME type."
+    assert status_text(status) == f"Agent execution failed: {error}"
+    # Nothing wrong with this one: it gets as far as starting dsh.
+    png = raw_part(buffer.getvalue(), "image/png")
+    status = await _final(client, [TEXT, png], streaming=False)
+    assert status["state"] == "TASK_STATE_FAILED" and spawns == [["0.png"]]
+    assert list((tmp_path / "project").iterdir()) == []
 
 
 def test_every_builtin_adapter_is_covered():

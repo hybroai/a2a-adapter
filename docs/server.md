@@ -137,7 +137,8 @@ nothing else, as long as the agent ends with it.
 - With file output enabled for [Antigravity](adapters/antigravity.md#file-output),
   [Claude Code](adapters/claude-code.md#file-output),
   [Codex](adapters/codex.md#file-output),
-  [DeepSeek Harness](adapters/deepseek-harness.md#file-output),
+  [DeepSeek Harness](adapters/deepseek-harness.md#file-output), also in
+  [headless mode](adapters/deepseek-harness.md#headless-mode),
   [omp](adapters/omp.md#file-output) or [Pi](adapters/pi.md#file-output), inline files
   follow the final text in the same artifact, not in the status message.
 - Progress is sent as a `working` status with a message, and stays in the
@@ -145,6 +146,11 @@ nothing else, as long as the agent ends with it.
 - An agent that gives its answer, runs one more command and ends with "Done."
   returns "Done.". Its answer is in `history`.
 - A streamed task that fails or is canceled keeps the last message so far as its artifact.
+- The text is what the agent wrote, unchanged. An agent can name a path on the
+  server in it, also as a `file://` link, such as the private folder that held the
+  message's files. Clients cannot open it, and that folder is already gone, but it
+  shows where the project is on the server. Files are never sent as such a link,
+  only as the parts above.
 
 An adapter that streams (Codex and the headless DeepSeek Harness adapter do not)
 sends text when the agent writes it, before anyone knows whether it is the last
@@ -259,7 +265,8 @@ size fails the task:
   [adapters/claude-code.md](adapters/claude-code.md#pdf-files)
 - Codex text files: [adapters/codex.md](adapters/codex.md#text-files)
 - DeepSeek Harness text files:
-  [adapters/deepseek-harness.md](adapters/deepseek-harness.md#text-files)
+  [adapters/deepseek-harness.md](adapters/deepseek-harness.md#text-files), also in
+  [headless mode](adapters/deepseek-harness.md#headless-mode)
 - Antigravity PDFs and text files:
   [adapters/antigravity.md](adapters/antigravity.md#text-files)
 - Pi text files: [adapters/pi.md](adapters/pi.md#text-files)
