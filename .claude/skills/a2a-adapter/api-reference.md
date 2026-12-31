@@ -275,7 +275,7 @@ only restrict printing or copying. If the model refuses a file, the task fails a
 the conversation's next message starts without the earlier history.
 
 **Native image input** (optional `a2a-adapter[images]`) is available in
-`AntigravityAdapter` (see above), `ClaudeCodeAdapter`, `CodexAdapter`, `PiAdapter`,
+`AntigravityAdapter` (see above), `DeepSeekHarnessHeadlessAdapter` (see below), `ClaudeCodeAdapter`, `CodexAdapter`, `PiAdapter`,
 `OmpAdapter` and `DeepSeekHarnessAdapter` (also requires `[deepseek-harness]` and the route below):
 `image_input=True, image_mime_types=["image/png"]` on the constructor or
 `--image-input --image-mime-type image/png` on the corresponding CLI.
@@ -367,10 +367,10 @@ serve_agent(adapter, host="127.0.0.1", port=9013)
 - `a2a-adapter dsh --file-output` enables the same outbox and limits as Codex. The profile must permit writes. `stream()` sends files only after a completed turn; `invoke()` returns a string with `.files`. The timeout includes queueing and collection. Independent of file and image input.
 - The `sdk` profile confines shell commands and file writes to `working_dir` and temp directories; reads and network access (including loopback and private hosts) are not confined, and `DSH_PERMISSION_MODE`, `patches` or another profile can change this.
 
-**DeepSeekHarnessHeadlessAdapter** runs `dsh --profile headless` once per request with the task on stdin. It keeps no session state (`contextId` carries no history) and does not stream; prefer `DeepSeekHarnessAdapter`. Library only, no CLI subcommand. Options: `dsh_path` (default: the bundled runtime, else `dsh` on `PATH`), `cli_args`, `env_vars`, `dsh_home`, `timeout`, `file_input`, `file_mime_types`, `file_output`.
+**DeepSeekHarnessHeadlessAdapter** runs `dsh --profile headless` once per request with the task on stdin. It keeps no session state (`contextId` carries no history) and does not stream; prefer `DeepSeekHarnessAdapter`. Library only, no CLI subcommand. Options: `dsh_path` (default: the bundled runtime, else `dsh` on `PATH`), `cli_args`, `env_vars`, `dsh_home`, `timeout`, `image_input`, `image_mime_types`, `file_input`, `file_mime_types`, `file_output`.
 
-- `file_input=True` accepts the text files of the SDK adapter with the same limits, next to nonblank text; no PDFs. `file_output=True` returns files from the same per-turn outbox. Both are off by default, for trusted clients only, and need a writable `working_dir`. They follow the source of dsh 0.2.1rc2 and are tested with a fake CLI, not with the real agent.
-- The timeout includes checking and collecting files. A failed message with files only says "DeepSeek Harness could not process the attached files."; a message without files shows dsh's own error in the server log.
+- `file_input=True` accepts the text files of the SDK adapter with the same limits, next to nonblank text; no PDFs. `image_input=True` accepts static PNG, JPEG, WebP and GIF, also next to nonblank text; it needs `[images]` and a model that takes images, such as the default `deepseek-flash`, which the adapter cannot check. `file_output=True` returns files from the same per-turn outbox. All are off by default, for trusted clients only, and need a writable `working_dir`. They follow the source of dsh 0.2.1rc2 and are tested with a fake CLI, not with the real agent.
+- The timeout includes checking and collecting files. If dsh fails on a message with files, the error only says "DeepSeek Harness could not process the attached files."; a message without files shows dsh's own error in the server log.
 - Do not combine them with `--session-id` or `--json` in `cli_args`. A command that runs over 60 seconds can leave a half-written file in the reply.
 
 See `examples/claude_code_agent.py`, `examples/codex_agent.py`, `examples/pi_agent.py`, `examples/hermes_agent.py` and `examples/deepseek_harness_agent.py` for complete setups.

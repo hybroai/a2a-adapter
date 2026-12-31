@@ -14,7 +14,7 @@ from PIL import Image, PngImagePlugin
 
 from .e2e.contracts import expect_card, expect_reply, expect_stream, raw_part
 from .e2e.cli_lifecycle import agy_executable, rpc_executable
-from .e2e.gateways import dsh_env
+from .e2e.gateways import dsh_env, gateway_executable
 from .e2e.harness import (
     Server,
     Workspace,
@@ -680,12 +680,30 @@ async def scenario_antigravity(ws: Workspace) -> None:
             expect(marker not in log, "sensitive data in server output")
 
 
+async def scenario_dsh_headless(ws: Workspace) -> None:
+    """Images and a text file reach headless dsh as files in the working directory."""
+    png, png_block = _image("PNG", "gold")
+    text = "item,qty\nprivate-dsh-row-5e1c,2\n"
+    csv = raw_part(text.encode(), "text/csv")
+    executable = str(gateway_executable(ws, "dsh-headless"))
+    args = ["-m", "tests.e2e.gateways", str(ws.cwd), executable, "--files", "--images"]
+    async with Server(ws, args, {"DEEPSEEK_API_KEY": ""}) as server, client_for(server) as client:
+        async with check("dsh-headless: an image and a text file arrive in order and are removed"):
+            card = await expect_card(client, streaming=False)
+            images = ["image/png", "image/jpeg", "image/webp", "image/gif"]
+            expect(card["defaultInputModes"][:5] == ["text", *images], "wrong input modes")
+            expected = f"headless: .png:{png_block[2]} .csv:{_digest(text)}"
+            await expect_reply(client, [png, {"text": "inspect"}, csv], expected)
+            expect(not list(ws.cwd.glob(".a2a-*")), "files left behind")
+
+
 SCENARIOS = {
     "antigravity": scenario_antigravity,
     "claude": scenario_claude,
     "pi": scenario_pi,
     "omp": scenario_omp,
     "dsh": scenario_dsh,
+    "dsh-headless": scenario_dsh_headless,
     "codex": scenario_codex,
 }
 

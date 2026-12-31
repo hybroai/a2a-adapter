@@ -11,6 +11,8 @@ only for formats your route accepts:
 - Pi 1.10
 - omp 19.4.1/19.6.1 RPC v1
 - DeepSeek Harness SDK: [adapters/deepseek-harness.md](adapters/deepseek-harness.md)
+- DeepSeek Harness headless (Python only, not checked with the real agent):
+  [adapters/deepseek-harness.md](adapters/deepseek-harness.md#headless-mode)
 
 ```bash
 pip install "a2a-adapter[images]"
@@ -67,14 +69,14 @@ count.
 
 How each adapter receives the parts:
 
-- Claude Code and DeepSeek Harness: text and inline images, in order
+- Claude Code and the DeepSeek Harness SDK: text and inline images, in order
 - Pi and omp: text joined by newlines first, then images
 - Codex: images first, then the text joined by newlines
-- Antigravity: the text joined by newlines, then a list of the saved image
-  files, in order
+- Antigravity and headless DeepSeek Harness: the text joined by newlines, then a
+  list of the saved image files, in order
 
-**Antigravity and Codex require nonblank text.** The other four accept
-image-only messages.
+**Antigravity, Codex and headless DeepSeek Harness require nonblank text.** The
+others accept image-only messages.
 
 These fail the whole request, rather than running just its text:
 
@@ -127,8 +129,10 @@ the images.
 
 ## Image files on disk
 
-Antigravity and Codex need temporary image files. Antigravity's are in the
-working directory: see [adapters/antigravity.md](adapters/antigravity.md#text-files).
+Antigravity, Codex and headless DeepSeek Harness need temporary image files. Those of
+Antigravity and headless DeepSeek Harness are in the working directory: see
+[adapters/antigravity.md](adapters/antigravity.md#text-files) and
+[adapters/deepseek-harness.md](adapters/deepseek-harness.md#headless-mode).
 The rest of this section is about Codex.
 
 Run it locally, and use a private system temporary location without

@@ -238,6 +238,33 @@ async def test_antigravity_with_one_option_on(serve, monkeypatch, tmp_path, opti
     assert len(spawns) == 1 and list(tmp_path.iterdir()) == []
 
 
+async def test_headless_dsh_with_only_images_on(serve, monkeypatch, tmp_path):
+    image = pytest.importorskip("PIL.Image")
+    buffer = BytesIO()
+    image.new("RGB", (3, 2)).save(buffer, "PNG")
+    spawns = []
+
+    async def spawn(*argv, **kwargs):
+        spawns.append([path.name for path in (tmp_path / "project").glob(".a2a-files-*/[0-9]*")])
+        raise OSError("no agent here")
+
+    monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", spawn)
+    (tmp_path / "project").mkdir()
+    adapter = DeepSeekHarnessHeadlessAdapter(
+        str(tmp_path / "project"), dsh_home=f"{tmp_path}/home", image_input=True
+    )
+    client = await serve(adapter)
+    status = await _final(client, [TEXT, raw_part(b"a,b", "text/csv")], streaming=False)
+    assert status["state"] == "TASK_STATE_FAILED" and spawns == []
+    error = "Missing or unsupported image MIME type."
+    assert status_text(status) == f"Agent execution failed: {error}"
+    # Nothing wrong with this one: it gets as far as starting dsh.
+    png = raw_part(buffer.getvalue(), "image/png")
+    status = await _final(client, [TEXT, png], streaming=False)
+    assert status["state"] == "TASK_STATE_FAILED" and spawns == [["0.png"]]
+    assert list((tmp_path / "project").iterdir()) == []
+
+
 def test_every_builtin_adapter_is_covered():
     """A new built-in must refuse files unless an option turns them on: add it above."""
     assert set(UNSUPPORTED) == set(_BUILTIN_MAP)

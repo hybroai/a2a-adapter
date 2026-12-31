@@ -64,6 +64,12 @@ class DeepSeekHarnessHeadlessAdapter(BaseA2AAdapter):
     CLI only, not with the real one.
 
     Args:
+        image_input: Accept static inline images next to a text prompt.
+            Requires the ``images`` extra and a model that takes images,
+            such as dsh's default ``deepseek-flash``; the adapter cannot
+            check the model.
+        image_mime_types: Optional subset of PNG, JPEG, WebP and GIF.
+            Requires ``image_input=True``.
         file_input: Accept inline text files next to a text prompt. Only
             enable it for clients you trust: a file can hold instructions
             the agent follows.
@@ -101,13 +107,18 @@ class DeepSeekHarnessHeadlessAdapter(BaseA2AAdapter):
         documentation_url: str | None = None,
         icon_url: str | None = None,
         *,
+        image_input: bool = False,
+        image_mime_types: Sequence[str] | None = None,
         file_input: bool = False,
         file_mime_types: Sequence[str] | None = None,
         file_output: bool = False,
     ) -> None:
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
+        policy = ImageInputPolicy(image_input, image_mime_types)
         self._file_types = allowed_types("file", file_input, file_mime_types, FILE_SUFFIXES)
+        if image_input and not working_dir:
+            raise ValueError("image_input requires a working_dir.")
         if file_input and not working_dir:
             raise ValueError("file_input requires a working_dir.")
         if not isinstance(file_output, bool):
@@ -115,11 +126,11 @@ class DeepSeekHarnessHeadlessAdapter(BaseA2AAdapter):
         if file_output and not working_dir:
             raise ValueError("file_output requires a working_dir.")
         self.file_output = file_output
-        self._input_types = self._file_types
+        self._input_types = (*policy.mime_types, *self._file_types)
         if self._input_types:
             # Only now: with a policy, the server refuses a card that lists image types,
             # and a subclass that reads the files itself may have one.
-            self._image_policy = ImageInputPolicy()
+            self._image_policy = policy
             self._rejects_attachments = False
         self._decode_lock = asyncio.Lock()
         super().__init__(working_dir=working_dir, timeout=timeout, env_vars=env_vars)
@@ -147,11 +158,12 @@ class DeepSeekHarnessHeadlessAdapter(BaseA2AAdapter):
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
         context = kwargs.get("context")
-        attached = bool(self._input_types) and has_attachments(context)
+        attached = self._input_types and has_attachments(context)
         if attached:
             user_input = message_text_for_images(context)
             if not user_input.strip():
-                raise UserFacingError("DeepSeek Harness requires a text prompt alongside files.")
+                kind = "files" if self._file_types else "images"
+                raise UserFacingError(f"DeepSeek Harness requires a text prompt alongside {kind}.")
         elif not user_input.strip():
             raise ValueError("DeepSeek Harness headless needs a non-empty task")
         key = context_id or "_default"
@@ -176,7 +188,7 @@ class DeepSeekHarnessHeadlessAdapter(BaseA2AAdapter):
         try:
             files = []
             if attachments is not None:
-                async with self._decode_lock:  # check one message at a time
+                async with self._decode_lock:  # decode one message's images at a time
                     files = await _in_worker(
                         lambda: read_files(attachments, self._image_policy, self._file_types)
                     )

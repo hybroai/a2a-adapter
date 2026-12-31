@@ -43,7 +43,7 @@ PDF = "https://cdn.example.com/report.pdf"
 PRIVATE_REASONING = "private-reasoning-3d70"
 
 
-def _executable(ws: Workspace, agent: str) -> Path:
+def gateway_executable(ws: Workspace, agent: str) -> Path:
     return ws.wrapper(
         f"fake-{agent}", [sys.executable, "-m", "tests.e2e.fake_gateway", str(ws.cwd)]
     )
@@ -97,7 +97,7 @@ async def scenario_openclaw(ws: Workspace) -> None:
             "--thinking",
             "medium",
             *extra,
-            executable=_executable(ws, "openclaw"),
+            executable=gateway_executable(ws, "openclaw"),
         )
 
     gateway = ws.fake_state / "openclaw-gateway"  # exists while the fake Gateway runs
@@ -353,7 +353,7 @@ async def scenario_dsh_file_output(ws: Workspace) -> None:
 
 
 async def scenario_dsh_headless(ws: Workspace) -> None:
-    args = ["-m", "tests.e2e.gateways", str(ws.cwd), str(_executable(ws, "dsh-headless"))]
+    args = ["-m", "tests.e2e.gateways", str(ws.cwd), str(gateway_executable(ws, "dsh-headless"))]
     async with Server(ws, args, {"DEEPSEEK_API_KEY": ""}) as server, client_for(server) as client:
         async with check("dsh-headless: fresh stdin task even in the same context"):
             await expect_card(client, streaming=False)
@@ -367,7 +367,7 @@ async def scenario_dsh_headless(ws: Workspace) -> None:
 
 
 async def scenario_dsh_headless_files(ws: Workspace) -> None:
-    executable = str(_executable(ws, "dsh-headless"))
+    executable = str(gateway_executable(ws, "dsh-headless"))
     args = ["-m", "tests.e2e.gateways", str(ws.cwd), executable, "--files"]
     source = raw_part(b"item,qty\nprivate-export,17\n", "text/csv")
     server = Server(ws, args, {"DEEPSEEK_API_KEY": ""})
@@ -430,12 +430,14 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--name", required=True)
     parser.add_argument("--files", action="store_true")
+    parser.add_argument("--images", action="store_true")
     options = parser.parse_args()
     adapter = DeepSeekHarnessHeadlessAdapter(
         working_dir=options.cwd,
         dsh_path=options.executable,
         dsh_home=str(Path(options.cwd) / "headless-home"),
         name=options.name,
+        image_input=options.images,
         file_input=options.files,
         file_output=options.files,
     )

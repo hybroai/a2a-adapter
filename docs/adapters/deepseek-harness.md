@@ -97,7 +97,7 @@ may upload them to the model provider.
 
 DeepSeek Harness receives text and inline images in order, and accepts
 image-only messages. An incomplete image turn fails even if some text
-has already streamed. Headless mode does not accept images.
+has already streamed.
 
 Shared limits and failure cases are in [../images.md](../images.md).
 
@@ -210,7 +210,7 @@ into attachments. If the agent leaves the folder empty, only text comes back.
 
 `DeepSeekHarnessHeadlessAdapter` runs `dsh --profile headless` once per message.
 Every message is a new `dsh` session, so a `contextId` carries no history. Text
-files in and files out are off by default:
+files and images in, and files out, are off by default:
 
 ```python
 from pathlib import Path
@@ -233,6 +233,13 @@ writes to the folder has not been tried. Newer versions are not tested either.
 same limits, as the SDK adapter; `file_mime_types` picks some of the types. The
 message must include nonblank text. PDFs are not supported: `dsh` has no tool that
 reads them.
+
+`image_input=True` accepts static PNG, JPEG, WebP and GIF images and needs the
+`images` extra; `image_mime_types` picks some of the types. Limits are in
+[../images.md](../images.md#limits). The model must take images. The default one,
+`deepseek-flash`, does; `deepseek-v4-pro` does not. The adapter cannot see which
+model a profile or `--patch` selects: with a text-only model `dsh` refuses to open
+the image, and the task can still complete.
 
 **Output.** `file_output=True` returns what the agent puts in a private folder for
 the message, with the [limits above](#file-output). `invoke()` returns the text
@@ -259,8 +266,12 @@ Before you turn this on:
 - **A file the agent does not read is not noticed.** The prompt asks the agent to
   say so. Its `read` tool cuts lines after 2,000 characters, so it needs a shell
   command for a JSON file in one line.
-- **`dsh` keeps its session**, with what it read, under `DSH_HOME/sessions`. Very
-  long command output can also stay in the system's temporary directory.
+- **`dsh` keeps its session**, with what it read, under `DSH_HOME/sessions`, and a
+  copy of each image it opened under `DSH_HOME/attachments/v1`. Very long command
+  output can also stay in the system's temporary directory.
+- **Your own Agent Card**, if you supply one, can list only image types that
+  `image_input` accepts once `file_input` or `image_input` is on. Otherwise the
+  server does not start.
 - **Don't pass `--session-id` or `--json` in `cli_args`** with these options. The
   first makes all messages share one session. With the second, a reply without
   text or files is no longer noticed.

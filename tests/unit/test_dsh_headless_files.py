@@ -7,11 +7,13 @@ import re
 import sys
 import threading
 import traceback
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from a2a.types import Message, Part
+from PIL import Image
 
 from a2a_adapter import DeepSeekHarnessHeadlessAdapter, build_agent_card, load_adapter
 from a2a_adapter import _file_input, _file_output
@@ -104,6 +106,12 @@ def _file(data=SECRET.encode(), media_type="text/plain"):
     return Part(raw=data, media_type=media_type, filename="../private-name.txt")
 
 
+def _picture(fmt="PNG"):
+    buffer = BytesIO()
+    Image.new("RGB", (2, 2), "red").save(buffer, format=fmt)
+    return Part(raw=buffer.getvalue(), media_type=f"image/{fmt.lower()}", filename="../x.png")
+
+
 def _ctx(*parts, task="task"):
     return SimpleNamespace(task_id=task, message=Message(parts=parts))
 
@@ -130,6 +138,16 @@ def test_options_and_card(workdir):
     assert list(card.default_output_modes) == ["text"]
     some = load_adapter(config | {"file_input": True, "file_mime_types": ["TEXT/csv"]})
     assert some.get_metadata().input_modes == ["text", "text/csv"]
+    images = load_adapter(config | {"image_input": True})
+    assert not images._rejects_attachments
+    static = ["image/png", "image/jpeg", "image/webp", "image/gif"]
+    assert list(build_agent_card(images).default_input_modes) == ["text", *static]
+    both = load_adapter(
+        config
+        | {"image_input": True, "image_mime_types": ["image/webp", "IMAGE/png"]}
+        | {"file_input": True, "file_mime_types": ["text/csv"]}
+    )
+    assert both.get_metadata().input_modes == ["text", "image/png", "image/webp", "text/csv"]
     out = load_adapter(config | {"file_output": True})
     assert out._rejects_attachments  # files go out, not in
     assert list(build_agent_card(out).default_output_modes) == ["text", *OUTPUT_TYPES]
@@ -138,6 +156,10 @@ def test_options_and_card(workdir):
         ({"file_mime_types": ["text/csv"]}, "requires file_input=True."),
         ({"file_input": True, "file_mime_types": ["application/pdf"]}, "supported file types."),
         ({"file_input": True, "working_dir": ""}, "file_input requires a working_dir."),
+        ({"image_input": 1}, "image_input must be a boolean."),
+        ({"image_mime_types": ["image/png"]}, "requires image_input=True."),
+        ({"image_input": True, "image_mime_types": ["image/bmp"]}, "supported image types."),
+        ({"image_input": True, "working_dir": ""}, "image_input requires a working_dir."),
         ({"file_output": 1}, "file_output must be a boolean."),
         ({"file_output": True, "working_dir": ""}, "file_output requires a working_dir."),
     ]:
@@ -227,6 +249,69 @@ async def test_an_empty_task_is_refused_with_file_output_too(make, dsh):
     with pytest.raises(ValueError, match="non-empty task"):
         await make(file_output=True).invoke(" \n", "ctx", context=_ctx(Part(text=" \n")))
     assert dsh.runs == []
+
+
+async def test_images_and_text_files_keep_their_order(make, dsh, workdir):
+    pictures = [_picture(fmt) for fmt in ("PNG", "JPEG", "WEBP", "GIF")]
+    csv = _file(b"a,b", "text/csv")
+    parts = [pictures[0], Part(text="Match?"), csv, *pictures[1:]]
+    adapter = make(image_input=True, file_input=True)
+    assert await adapter.invoke("", "ctx", context=_ctx(*parts)) == "done"
+    (run,) = dsh.runs
+    names = re.findall(r"^- .*/\.a2a-files-[^/]+/(.+)$", run["prompt"], re.MULTILINE)
+    assert names == ["0.png", "1.csv", "2.jpg", "3.webp", "4.gif"]
+    assert run["files"] == [part.raw.hex() for part in parts if part.HasField("raw")]
+    assert run["prompt"].startswith("Match?\n\nThe user attached these files")
+    assert list(workdir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("parts", "error"),
+    [
+        ([_picture()], "DeepSeek Harness requires a text prompt alongside images."),
+        ([Part(text="hi"), _picture(), _file()], "Missing or unsupported image MIME type."),
+        ([Part(text="hi"), _picture("GIF")], "Missing or unsupported image MIME type."),
+        ([Part(text="hi"), _picture(), Part(raw=b"bad", media_type="image/png")], "Invalid"),
+    ],
+    ids=["no text", "text file", "other type", "broken"],
+)
+async def test_a_bad_image_message_never_starts_dsh(make, dsh, workdir, parts, error):
+    adapter = make(image_input=True, image_mime_types=["image/png"])
+    with pytest.raises(UserFacingError, match=error):
+        await adapter.invoke("", "ctx", context=_ctx(*parts))
+    assert dsh.runs == [] and list(workdir.iterdir()) == []
+
+
+async def test_images_are_decoded_one_message_at_a_time_off_the_event_loop(make, dsh, monkeypatch):
+    adapter = make(image_input=True)
+    loop, entered, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    decoding, most = [], []
+    real = deepseek_harness_headless.read_files
+
+    def slow(context, *args):
+        decoding.append(context)
+        most.append(len(decoding))
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        files = real(context, *args)
+        decoding.remove(context)
+        return files
+
+    monkeypatch.setattr(deepseek_harness_headless, "read_files", slow)
+    async with asyncio.timeout(10):
+        turns = [
+            asyncio.create_task(
+                adapter.invoke("", "ctx", context=_ctx(Part(text=task), _picture(), task=task))
+            )
+            for task in ("one", "two")
+        ]
+        await entered.wait()
+        # A text turn is not held up.
+        assert await adapter.invoke("hello", "ctx", context=_ctx(Part(text="hello"))) == "done"
+        assert most == [1]
+        release.set()
+        assert await asyncio.gather(*turns) == ["done", "done"]
+    assert most == [1, 1]
 
 
 # ──── Output ────

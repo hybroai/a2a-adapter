@@ -725,8 +725,8 @@ class BaseA2AAdapter(ABC):
         """Whether a message with raw or url parts is refused before a task exists.
 
         The built-in adapters that pass the agent only the text set it as a class
-        attribute (n8n: unless its option for files is on); here
-        it covers the adapters with image input, while that and their option for
+        attribute (n8n and headless DeepSeek Harness: unless an option for files is on);
+        here it covers the adapters with image input, while that and their option for
         files (``_file_types``) are off. A custom adapter can read the parts from
         kwargs["context"].message, and a subclass of a built-in that does so sets
         it to False as a class attribute.

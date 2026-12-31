@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -169,6 +170,9 @@ def main() -> int:
         if outbox and prompt in ("convert", "file only"):
             data = b"".join(path.read_bytes() for path in files)
             (outbox / "report.csv").write_bytes(data or b"a,b\n")
+        if prompt == "inspect":
+            seen = [f"{p.suffix}:{hashlib.sha256(p.read_bytes()).hexdigest()}" for p in files]
+            prompt = " ".join(seen)
         # A completed run in which the agent wrote no text prints an empty line.
         print("" if prompt in ("empty", "file only") else f"headless: {prompt}")
     else:
