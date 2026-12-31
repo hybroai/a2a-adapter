@@ -570,9 +570,30 @@ async def test_the_folder_and_the_lock_go_after_the_last_process(
     assert cli.events == ["start stop me", *asked]
 
 
+@pytest.fixture
+def file_work(monkeypatch):
+    """The steps of handling files that began, in order."""
+    begun = []
+
+    def note(owner, name):
+        real = getattr(owner, name)
+
+        def noted(*args):
+            begun.append(name)
+            return real(*args)
+
+        monkeypatch.setattr(owner, name, noted)
+
+    note(openclaw_module, "read_files")
+    note(_file_input, "_write_files")
+    return begun
+
+
 @pytest.mark.parametrize("stop", ["cancel", "ctrl-c"])
 @pytest.mark.parametrize("behind", ["text", "file"])
-async def test_a_stop_while_waiting_for_the_conversation(make, cli, workdir, stop, behind):
+async def test_a_stop_while_waiting_for_the_conversation(
+    make, cli, workdir, file_work, stop, behind
+):
     cli.reply({"first": {"until": "go", "stop": 0.2}})
     adapter = make()
     async with asyncio.timeout(15):
@@ -581,7 +602,7 @@ async def test_a_stop_while_waiting_for_the_conversation(make, cli, workdir, sto
         waiting = _send(adapter, "stop me")
         await asyncio.sleep(0.05)
         await _stop(adapter, waiting, stop)
-        with pytest.raises(STOPS[stop]):
+        with pytest.raises(STOPS[stop], match="is closed" if stop == "ctrl-c" else None):
             await waiting
         if stop == "cancel":  # the running one goes on
             (cli.root / "go").touch()
@@ -590,10 +611,11 @@ async def test_a_stop_while_waiting_for_the_conversation(make, cli, workdir, sto
             with pytest.raises(RuntimeError):
                 await first
     assert len(cli.runs) == 1 and list(workdir.iterdir()) == []
+    assert file_work == (["read_files", "_write_files"] if behind == "file" else [])  # first's
 
 
 @pytest.mark.parametrize("stop", STOPS)
-async def test_a_stop_while_waiting_for_another_messages_check(make, cli, workdir, stop):
+async def test_a_stop_while_waiting_for_another_messages_check(make, cli, workdir, file_work, stop):
     adapter = make(timeout=0.3 if stop == "timeout" else 30)
     async with asyncio.timeout(15):
         async with adapter._decode_lock:
@@ -608,12 +630,12 @@ async def test_a_stop_while_waiting_for_another_messages_check(make, cli, workdi
             with pytest.raises(RuntimeError, match="is closed"):
                 await turn
         async with _lock(adapter):
-            assert cli.runs == [] and list(workdir.iterdir()) == []
+            assert file_work == [] and cli.runs == [] and list(workdir.iterdir()) == []
 
 
 @pytest.mark.parametrize("stop", STOPS)
 @pytest.mark.parametrize("during", ["check", "decode", "save"])
-async def test_a_stop_waits_for_file_work(make, cli, workdir, monkeypatch, stop, during):
+async def test_a_stop_waits_for_file_work(make, cli, workdir, file_work, monkeypatch, stop, during):
     loop, entered, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
     owner, name = {
         "check": (openclaw_module, "read_files"),
@@ -643,6 +665,7 @@ async def test_a_stop_waits_for_file_work(make, cli, workdir, monkeypatch, stop,
             await turn
         async with _lock(adapter):
             assert cli.runs == [] and list(workdir.iterdir()) == []
+    assert ("_write_files" in file_work) == (during == "save")
 
 
 @pytest.mark.parametrize("stop", STOPS)
