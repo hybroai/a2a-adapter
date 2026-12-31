@@ -69,6 +69,7 @@ from .harness import (
     stream,
     streamed_text,
 )
+from .hermes import scenario_hermes_files
 from .http_agents import scenario_n8n, scenario_ollama
 
 SECRET_STDERR = "FAKE-AGENT-SECRET-STDERR"
@@ -899,6 +900,7 @@ SCENARIOS = {
     "dsh-file-output": scenario_dsh_file_output,
     "dsh-headless": scenario_dsh_headless,
     "dsh-headless-files": scenario_dsh_headless_files,
+    "hermes-files": scenario_hermes_files,
     "n8n": scenario_n8n,
     "ollama": scenario_ollama,
     "timeout": scenario_timeout,

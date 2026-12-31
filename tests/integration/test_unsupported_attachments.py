@@ -2,6 +2,7 @@
 
 from contextlib import AsyncExitStack
 from io import BytesIO
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -68,6 +69,23 @@ UNSUPPORTED = {
     "pi": lambda path: PiAdapter(working_dir=path),
 }
 
+
+def _hermes(path, **options):
+    """Hermes whose agents would write to ``path``, if one were made to run."""
+
+    def run(**call):
+        with open(f"{path}/ran", "a") as log:
+            log.write("x")
+        return {"final_response": "ran"}
+
+    adapter = HermesAdapter(**options)
+    adapter._session_db = SimpleNamespace(get_messages_as_conversation=lambda session: [])
+    adapter._make_agent = lambda session: SimpleNamespace(
+        run_conversation=run, interrupt=lambda: None
+    )
+    return adapter
+
+
 # Text files on. State is created when the agent first runs, so a refused message leaves none.
 TEXT_FILES = {
     "Antigravity": lambda path: AntigravityAdapter(
@@ -80,6 +98,7 @@ TEXT_FILES = {
     "DeepSeek Harness headless": lambda path: DeepSeekHarnessHeadlessAdapter(
         path, file_input=True, dsh_home=f"{path}/state"
     ),
+    "Hermes": lambda path: _hermes(path, file_input=True),
     "OpenClaw": lambda path: OpenClawAdapter(working_directory=path, file_input=True),
 }
 
