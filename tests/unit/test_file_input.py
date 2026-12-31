@@ -1,4 +1,4 @@
-"""Admission, private storage and cleanup of inline A2A text files."""
+"""Admission, private storage and cleanup of inline A2A files."""
 
 import os
 import shutil
@@ -6,6 +6,7 @@ import stat
 import subprocess
 import traceback
 from contextlib import ExitStack
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ from google.protobuf.struct_pb2 import Value
 
 from a2a_adapter import _file_input
 from a2a_adapter._file_input import FILE_SUFFIXES, prompt_with_files, read_files, staged_files
+from a2a_adapter._image_input import IMAGE_SUFFIXES, PDF_TYPES, ImageInputPolicy
 from a2a_adapter.exceptions import UserFacingError
 
 MIB = 1024 * 1024
@@ -33,8 +35,9 @@ def _file(data=b"hello", media_type="text/plain", filename="../../private-name.s
     return Part(raw=data, media_type=media_type, filename=filename)
 
 
-def _read(*parts, allowed=TYPES):
-    return read_files(SimpleNamespace(message=Message(parts=parts)), allowed)
+def _read(*parts, allowed=TYPES, images=False):
+    context = SimpleNamespace(message=Message(parts=parts))
+    return read_files(context, ImageInputPolicy(images), allowed)
 
 
 def _leftovers(path):
@@ -50,6 +53,22 @@ def test_files_keep_their_order_type_and_bytes():
         _file(data, "text/csv"), Part(text="between"), _file(b"{broken", "application/json")
     )
     assert files == [("text/csv", data), ("application/json", b"{broken")]
+
+
+def test_images_pdfs_and_text_files_share_one_order():
+    image = pytest.importorskip("PIL.Image")
+    buffer = BytesIO()
+    image.new("RGB", (3, 2), "gold").save(buffer, "PNG")
+    expected = [
+        ("text/csv", b"a,b\n"),
+        ("image/png", buffer.getvalue()),
+        ("application/pdf", b"%PDF-1.4\n%%EOF"),
+        ("text/plain", b"hello"),
+    ]
+    parts = [_file(data, media_type) for media_type, data in expected]
+    allowed = (*PDF_TYPES, *TYPES)
+    assert _read(*parts, Part(text="between"), allowed=allowed, images=True) == expected
+    assert _read(parts[1], allowed=(), images=True) == [expected[1]]
 
 
 @pytest.mark.parametrize("media_type", TYPES)
@@ -128,10 +147,12 @@ def test_first_fault_wins_and_content_is_checked_last():
 
 
 async def test_staged_files_are_private_exact_and_removed(tmp_path):
-    files = [(media_type, f"{media_type}\r\n".encode()) for media_type in TYPES]
+    types = [*TYPES, *PDF_TYPES, *IMAGE_SUFFIXES]
+    files = [(media_type, f"{media_type}\r\n".encode()) for media_type in types]
     async with staged_files(files, str(tmp_path)) as paths:
         (folder,) = _leftovers(tmp_path)
         suffixes = [".txt", ".md", ".csv", ".json", ".log", ".diff", ".patch"]
+        suffixes += [".pdf", ".png", ".jpg", ".webp", ".gif"]
         assert paths == [f"{folder.name}/{i}{suffix}" for i, suffix in enumerate(suffixes)]
         assert [(tmp_path / path).read_bytes() for path in paths] == [data for _, data in files]
         assert (folder / ".gitignore").read_text().strip() == "*"

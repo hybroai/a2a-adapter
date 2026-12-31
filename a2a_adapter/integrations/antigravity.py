@@ -22,7 +22,13 @@ from a2a.types import Part
 
 from .._file_input import FILE_SUFFIXES, prompt_with_files, read_files, staged_files
 from .._file_output import OUTPUT_TYPES, outbox
-from .._image_input import NO_ATTACHMENTS, allowed_types, has_attachments, message_text_for_images
+from .._image_input import (
+    NO_ATTACHMENTS,
+    ImageInputPolicy,
+    allowed_types,
+    has_attachments,
+    message_text_for_images,
+)
 from ..base_adapter import (
     AdapterMetadata,
     AgentMessages,
@@ -282,7 +288,7 @@ class AntigravityAdapter(BaseA2AAdapter):
             text = message_text_for_images(context)
             if not text.strip():
                 raise UserFacingError("Antigravity requires a text prompt alongside files.")
-            files = read_files(context, self._file_types)
+            files = read_files(context, ImageInputPolicy(), self._file_types)
         inputs = staged_files(files, self.working_dir) if files else nullcontext([])
         output = outbox(self.working_dir) if self.file_output else nullcontext()
         replied = False

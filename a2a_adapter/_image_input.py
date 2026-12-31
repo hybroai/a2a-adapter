@@ -29,6 +29,13 @@ if TYPE_CHECKING:
 _FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP", "image/gif": "GIF"}
 NO_ATTACHMENTS = "Attachment input is not enabled."
 _INVALID_IMAGE = "Invalid, truncated, or incorrectly labeled image."
+# The suffix a file is saved with, for an agent that gets its path.
+IMAGE_SUFFIXES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 PDF_TYPES = {"application/pdf": ".pdf"}
 _MAX_PDF_BYTES = 10 * 1024 * 1024
 _MAX_TEXT_FILE_BYTES = 3 * 1024 * 1024
