@@ -172,7 +172,7 @@ If you used an earlier version:
 - `--file-input` now accepts PDFs too. Repeat `--file-mime-type` for each text
   type to keep them out.
 - An Agent Card that lists image types, from you or from a subclass, stops the
-  server at startup unless `--image-input` accepts exactly those types.
+  server at startup unless `--image-input` accepts each of those types.
   `image/*` and `*/*` are always refused.
 - While a conversation is busy, a message with a bad file now fails when its
   turn comes, not at once. If it waits past the timeout, it gets the timeout
