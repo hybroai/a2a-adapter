@@ -651,6 +651,41 @@ advice. The logged command holds no path, since the prompt goes to stdin.
 As in headless DeepSeek Harness, `_image_policy` and an instance
 `_rejects_attachments = False` are set only when an option is on.
 
+### Hermes files and images
+
+Hermes runs in the server's own process, in a pool thread that can outlive the request:
+a cancel, a timeout or `close()` only asks it to stop. So a turn's files belong to that
+thread, not to a coroutine as with `staged_files` elsewhere. `_run_agent` checks the
+attachments, saves the text files, calls `run_conversation()` and removes the folder,
+all in the thread. The conversation's lock is released after that. Decoding is bounded
+by `max_workers` and counts towards `timeout`.
+
+Text files go below Hermes's `cache/documents`, where its own gateways save documents.
+Hermes mounts or copies that folder into its sandbox, and `to_agent_visible_cache_path()`
+gives the path there. `None` means that the sandbox does not have it, and the message is
+refused. Images are not saved: they go as `image_url` parts after the text. Hermes drops
+images its provider refuses and goes on, so the text asks the agent to say if it has
+none. This follows the source of Hermes 1.1.2 and is tested with a fake, not with the
+real one.
+
+Every stop goes through `_Turn.interrupt()`, which sets a flag first. The thread checks
+it before the check, before saving and before the run (`check_open()`). A stop after the
+last check reaches Hermes as an interrupt, which it keeps if the run has not begun. This
+takes the place of `_check_open()` of the CLI adapters and also covers cancel and
+timeout. `kill_children_now()` does nothing for Hermes, so Ctrl+C reaches only streamed
+turns, whose streams the server cuts.
+
+`close()` shuts the pool down before it interrupts, so that a freed worker takes no
+queued turn; a turn that gets the lock later cannot be submitted. After SIGTERM the
+process does not wait for pool threads, so `close()` waits up to `_CLOSE_WAIT` (5
+seconds) for turns with attachments, also those whose request is gone.
+
+Hermes can report a failure next to an answer that quotes it. A turn with attachments
+fails on any of `failed`, `error`, `failure_reason` and `interrupted`, with a neutral
+`RuntimeError` that names the step, raised outside the `except` block as for OpenClaw.
+Text turns return such an answer as before. `_image_policy` and `_rejects_attachments`
+are set as for OpenClaw.
+
 ### Pi and omp RPC inline images
 
 The turn gate queues image requests **before** decoding, under their original
@@ -798,7 +833,7 @@ counts as work started, so invoke and stream cannot drift apart.
 Bridge between `BaseA2AAdapter` and A2A SDK's `AgentExecutor`:
 
 - Extracts `user_input` from `RequestContext.get_user_input()`
-- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, and `AntigravityAdapter`, `ClaudeCodeAdapter`, `CodexAdapter`, `DeepSeekHarnessAdapter`, `DeepSeekHarnessHeadlessAdapter`, `OpenClawAdapter`, `PiAdapter` and `OmpAdapter` unless `image_input` or `file_input` is on. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
+- `rejects_attachments` tells the server that the adapter cannot read `raw` and `url` parts (`adapter._rejects_attachments`). `_RequestHandler._check_send` then refuses such a message (`-32005`, HTTP 400 on REST) before a task exists, so a paused task stays paused. The error names the part's number and nothing the client wrote. It is set for the built-in adapters that pass the agent only text, `N8nAdapter` unless `multimodal_mode` is on, and `AntigravityAdapter`, `ClaudeCodeAdapter`, `CodexAdapter`, `DeepSeekHarnessAdapter`, `DeepSeekHarnessHeadlessAdapter`, `HermesAdapter`, `OpenClawAdapter`, `PiAdapter` and `OmpAdapter` unless `image_input` or `file_input` is on. Adapters with image or file input on check their own attachments and fail the task. It is off in `BaseA2AAdapter`, so a custom adapter still gets the parts; a subclass of any of these built-ins that reads them must set it to `False`, as a class attribute. With another request handler the executor fails the task itself (the `UserFacingError` "Attachment input is not enabled.")
 - Puts a copy of the user's message into the `history` of the new task it enqueues, with the content or link of each file emptied (the name and type stay; a link can hold a signature). The SDK adds the rest: a follow-up message as it was sent, with its files, and each earlier status message when the next status arrives. So `history` holds, in order, the user's message, the agent's progress messages, and after a question the question and the reply; the last answer or open question is only in `status.message`. A message that reuses a `messageId` already in the history is not added
 - Calls `adapter.invoke()` or `adapter.stream()`
 - Converts results to A2A events via `TaskUpdater`
@@ -817,7 +852,8 @@ Three public functions:
   Ctrl+C (or a terminal hangup, SIGHUP) stops running CLI agents and everything they started immediately
   (`adapter.kill_children_now()` from the signal handler; a CLI with `_stop_grace` gets that long); SIGTERM lets
   in-flight requests and streams finish within uvicorn's graceful timeout (none
-  by default), then the lifespan's `adapter.close()` stops what is left.
+  by default), then the lifespan's `adapter.close()` stops what is left. With Hermes it
+  waits up to 5 seconds for turns with attachments; a Ctrl+C after the SIGTERM skips it.
   sse-starlette would cut every stream on SIGTERM, so `_ReadyServer` hides the
   signal from it until a second signal, or until for 2 s the
   only open requests were `SubscribeToTask` streams that nobody will end (the
@@ -937,7 +973,7 @@ Each adapter extends `BaseA2AAdapter` with framework-specific logic:
 | `CodexAdapter` | `codex exec --json` subprocess + thread resume | No |
 | `AntigravityAdapter` | `agy --output-format stream-json --print=<message>` subprocess + `--conversation` resume; optional outbox | Yes |
 | `OpenClawAdapter` | `openclaw agent --json` subprocess; OpenClaw's Gateway runs the turn, and a cancel stops it there. With `local=True` the CLI runs the turn (`--local`), one at a time for the whole server. With `media_output`, public `https` media references become URL parts. Optional text files and images, saved in `working_directory` | No |
-| `HermesAdapter` | Gateway pattern: `SessionDB` + `AIAgent.run_conversation()` in a thread pool; requires Hermes on `PYTHONPATH`. A canceled run keeps its conversation's lock until its thread ends, so the next message waits, with no limit, for a tool call that has not returned | Yes (callback → queue) |
+| `HermesAdapter` | Gateway pattern: `SessionDB` + `AIAgent.run_conversation()` in a thread pool; requires Hermes on `PYTHONPATH`. A canceled run keeps its conversation's lock until its thread ends, so the next message waits, with no limit, for a tool call that has not returned. Optional text files, saved in Hermes's `cache/documents`, and native images | Yes (callback → queue) |
 | `OllamaAdapter` | Wraps `OllamaClient` HTTP client (`/api/chat`) | Yes (NDJSON streaming) |
 | `PiAdapter` | One `pi --mode rpc` process and session per conversation, kept open between turns; optional outbox | Yes (JSONL events) |
 | `OmpAdapter` | One `omp --mode rpc` process and session per conversation, kept open between turns; the stdout reader drives each turn's state, one abort per turn, then a kill; optional outbox | Yes (JSONL events) |
@@ -973,7 +1009,7 @@ a2a_adapter/
 ├── adapter.py           # [deprecated] v0.1 BaseAgentAdapter
 ├── client.py            # [deprecated] v0.1 server helpers
 ├── _image_input.py      # Inline image checks and the shared attachment helpers
-├── _file_input.py       # Private storage and prompt for files (text; for Antigravity also images and PDFs, for headless DeepSeek Harness and OpenClaw also images) (Claude Code, Codex, Antigravity, DeepSeek Harness (SDK and headless), Pi, omp, OpenClaw)
+├── _file_input.py       # Private storage and prompt for files (text; for Antigravity also images and PDFs, for headless DeepSeek Harness and OpenClaw also images) (Claude Code, Codex, Antigravity, DeepSeek Harness (SDK and headless), Pi, omp, OpenClaw, Hermes)
 ├── _file_output.py      # Per-turn outbox for files sent back to the client
 └── integrations/
     ├── __init__.py      # Lazy exports for all adapters
@@ -1004,10 +1040,10 @@ a2a_adapter/
 - **Integration tests** (`tests/integration/`) — in-process ASGI requests, including
   shared adapter contracts for Callable, LangChain, LangGraph, CrewAI and Hermes.
 - **Offline E2E** (`python -m tests.e2e.runtime`) — real loopback A2A servers
-  against fake CLIs, a local DeepSeek SDK double and local HTTP backends.
+  against fake CLIs, a local DeepSeek SDK double, fake Hermes modules and local HTTP backends.
   `tests/e2e/contracts.py` checks the same public A2A responses over both transports.
 - **Image loopback** (`uv run --extra images python -m tests.image_runtime`)
-  checks Antigravity, Claude, Codex, Pi, omp and dsh separately from the core-only scenarios.
+  checks Antigravity, Claude, Codex, Pi, omp, dsh, OpenClaw and Hermes separately from the core-only scenarios.
 - **Live compatibility** (`.claude/skills/verify-live/`) — manual checks against
   installed CLIs, never part of pytest or CI.
 

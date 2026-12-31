@@ -102,7 +102,7 @@ agent to say so. Test your setup with a picture of a word.
   SIGTERM if a tool ignores the interrupt for 5 seconds. Hermes does not clean them up:
   delete `~/.hermes/cache/documents/.a2a-files-*` when no server is running.
 - Ctrl+C does not interrupt a run whose client does not stream. The server waits for it,
-  and its files stay until it ends.
+  its files stay until it ends, and a message that waits behind it still runs.
 - If you supply your own Agent Card, its image types must be ones that `image_input`
   accepts, or the server does not start.
 
