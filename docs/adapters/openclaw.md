@@ -8,6 +8,7 @@ supported. Example: [examples/openclaw_agent.py](../../examples/openclaw_agent.p
 ```bash
 a2a-adapter openclaw --port 9008
 a2a-adapter openclaw --port 9008 --agent-id main --thinking high
+a2a-adapter openclaw --port 9008 --local   # without OpenClaw's Gateway
 ```
 
 The adapter sends each prompt to OpenClaw on stdin, so long prompts are
@@ -25,6 +26,48 @@ from a2a_adapter import OpenClawAdapter, serve_agent
 adapter = OpenClawAdapter(thinking="low", name="OpenClaw Agent")
 serve_agent(adapter, port=9000)
 ```
+
+## Gateway or `--local`
+
+OpenClaw's Gateway must be running: it runs the messages, several
+conversations at a time. A normal OpenClaw install starts it as a
+background service; `openclaw gateway status` shows its state. When it is
+not reachable, the task fails after about 20 seconds with "Could not reach
+OpenClaw's Gateway. Start it, or start this server with --local."
+
+The agent works in the Gateway's process, so it uses the workspace and
+environment configured there. `--cwd`, `working_directory` and `env_vars`
+only apply to the `openclaw` command that passes the message on.
+
+With `--local` (`OpenClawAdapter(local=True)`) that command runs the message
+itself. Use it when you have no Gateway. OpenClaw allows one such run at a
+time and none next to a Gateway:
+
+- Messages wait for each other, also those of different conversations. The
+  wait does not count toward `--timeout`.
+- While a Gateway or another `openclaw agent --local` runs, tasks fail with
+  "OpenClaw refused a --local run, usually because its Gateway or another
+  OpenClaw command is running. Stop it, or start this server without
+  --local."
+
+Releases up to 0.5.0 always ran OpenClaw with `--local`. If you have no
+Gateway, add `--local` when you upgrade.
+
+## Cancel and timeout
+
+On cancel, timeout or shutdown the adapter asks `openclaw` to stop the
+message in the Gateway and gives it 5 seconds before killing it. The work
+can go on in the Gateway in these cases:
+
+- The Gateway does not confirm the stop within that time. On Linux it can
+  have only 1 second: with some Node.js installs (such as nvm) `openclaw`
+  starts itself a second time and gives that process no longer.
+- The cancel arrives in the moment before the Gateway accepts the message.
+- The agent already answered and waits for its subagents. They finish, and
+  their result is added to the OpenClaw session.
+- The adapter runs on Windows, where the command is killed at once.
+
+With `--local`, the command and everything it started are killed at once.
 
 ## Sessions
 
@@ -87,5 +130,6 @@ See [../server.md](../server.md#output-modes).
 
 ## Configuration
 
-OpenClaw starts a fresh process for each request, so config changes
-apply to the next request.
+The Gateway keeps running between requests, so OpenClaw's own rules decide
+when a config change applies. With `--local`, OpenClaw starts a fresh process
+for each request, so changes apply to the next one.

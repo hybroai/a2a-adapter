@@ -203,7 +203,6 @@ def test_build_command_basic():
     cmd = adapter._build_command("hello world", "session-1").args
     assert cmd[0] == "/usr/bin/openclaw"
     assert "agent" in cmd
-    assert "--local" in cmd
     assert "--json" in cmd
     assert "--session-id" in cmd
     idx = cmd.index("--session-id")
@@ -333,8 +332,8 @@ def _ok_output(text: str) -> bytes:
 class FakeProcess:
     """Stand-in for an asyncio subprocess.
 
-    ``communicate`` blocks until ``finish()`` or ``kill()`` is called, so a
-    test can observe the process while it is running.
+    ``communicate`` blocks until ``finish()``, ``terminate()`` or ``kill()``
+    is called, so a test can observe the process while it is running.
     """
 
     def __init__(self, stdout: bytes = b"", stderr: bytes = b"", returncode: int = 0):
@@ -345,11 +344,18 @@ class FakeProcess:
         self.returncode: int | None = None
         self.stdin_data: bytes | None = None
         self.killed = False
+        self.terminated = False
         self.started = asyncio.Event()
         self._done = asyncio.Event()
 
     def finish(self) -> None:
         self.returncode = self._exit_code
+        self._done.set()
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self.returncode = 143
+        self._stdout = b""
         self._done.set()
 
     def kill(self) -> None:
@@ -532,7 +538,7 @@ async def test_invoke_passes_env_vars():
 
 
 @pytest.mark.asyncio
-async def test_timeout_kills_child():
+async def test_timeout_stops_child():
     adapter = OpenClawAdapter(timeout=0.05)
     proc = FakeProcess(_ok_output("late"))
 
@@ -540,7 +546,7 @@ async def test_timeout_kills_child():
         with pytest.raises(RuntimeError, match="timed out"):
             await asyncio.wait_for(adapter.invoke("hi", context=_ctx("t-timeout")), 2)
 
-    assert proc.killed
+    assert proc.terminated
     assert "t-timeout" not in adapter._active_processes
 
 
@@ -730,7 +736,7 @@ async def test_exit_zero_result_through_executor(output, final, absent):
 
 @pytest.mark.asyncio
 async def test_cancel_running_task_raises_cancelled_by_adapter():
-    """Cancel kills the child and invoke raises CancelledByAdapterError (not RuntimeError)."""
+    """Cancel stops the child and invoke raises CancelledByAdapterError (not RuntimeError)."""
     adapter = OpenClawAdapter()
     proc = FakeProcess(_ok_output("never"))
 
@@ -741,7 +747,7 @@ async def test_cancel_running_task_raises_cancelled_by_adapter():
         with pytest.raises(CancelledByAdapterError, match="killed by cancel"):
             await asyncio.wait_for(run, 2)
 
-    assert proc.killed
+    assert proc.terminated
 
 
 @pytest.mark.asyncio
@@ -791,8 +797,8 @@ async def test_concurrent_invokes_track_independent_processes():
         assert adapter._active_processes["task-b"] is proc_b
 
         await adapter.cancel(context=_ctx("task-a"))
-        assert proc_a.killed
-        assert not proc_b.killed
+        assert proc_a.terminated
+        assert not proc_b.terminated
 
         proc_b.finish()
         assert await asyncio.wait_for(run_b, 2) == "from b"
@@ -844,25 +850,27 @@ async def test_cancel_without_context_is_noop():
 
 @pytest.mark.asyncio
 async def test_cancel_already_finished():
-    """Cancel does not kill a process that already exited."""
+    """Cancel does not signal a process that already exited."""
     adapter = OpenClawAdapter()
     proc = _finished()
     proc.kill = MagicMock()
+    proc.terminate = MagicMock()
     adapter._active_processes["t-done"] = proc
     await adapter.cancel(context=_ctx("t-done"))
     proc.kill.assert_not_called()
+    proc.terminate.assert_not_called()
 
 
 # ──── Test: Close ────
 
 
 @pytest.mark.asyncio
-async def test_close_kills_running_processes():
+async def test_close_stops_running_processes():
     adapter = OpenClawAdapter()
     proc = FakeProcess()
     adapter._active_processes["t-close"] = proc
     await adapter.close()
-    assert proc.killed
+    assert proc.terminated
     assert adapter._active_processes == {}
 
 

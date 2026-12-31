@@ -151,9 +151,12 @@ adapter = OpenClawAdapter(
     working_directory=None,   # CWD for subprocess
     env_vars=None,            # Extra environment variables
     media_output=False,       # Return attached media as A2A URL parts
+    local=False,              # True: run without OpenClaw's Gateway
 )
-serve_agent(adapter, host="127.0.0.1", port=9004)  # Supports cancel() via process kill
+serve_agent(adapter, host="127.0.0.1", port=9004)  # cancel() stops the turn in the Gateway
 ```
+
+OpenClaw's Gateway must be running; it runs the turns with its own workspace and environment, so `working_directory` and `env_vars` only reach the `openclaw` command. `local=True` runs each turn in that command instead (`openclaw agent --local`): one at a time for the whole server, and only while no Gateway runs. An unreachable Gateway, or a local run refused because of one, fails the task with a `UserFacingError` that says what to do.
 
 The prompt goes to OpenClaw on stdin (`openclaw agent --message-file`), so it needs an OpenClaw release with that option.
 
@@ -417,7 +420,7 @@ Run it from the project directory the agent should work in. Options before `--` 
 
 | Server option | Default | Purpose |
 |---|---|---|
-| `--cwd` | current directory | Directory the agent works in |
+| `--cwd` | current directory | Directory the agent works in (OpenClaw works in its own workspace) |
 | `--host` / `--port` | `127.0.0.1` / `9000` | Bind address; `--host 0.0.0.0` with `--auth-token` accepts remote connections |
 | `--auth-token` | none, or `$A2A_AUTH_TOKEN` | Require `Authorization: Bearer <token>` on every request except the Agent Card |
 | `--expose-error-details` | off | Send exception text to clients, for local debugging only |
@@ -434,7 +437,7 @@ Run it from the project directory the agent should work in. Options before `--` 
 `-q`, `-v` and `--debug` are mutually exclusive. Once the server is listening, the CLI prints a startup card: the agent's name, its Agent Card, JSON-RPC and REST URLs, its capabilities and the backend command. After that it prints an activity log, with one row per A2A operation (`message/send`, `tasks/get`, ...) and per task state change, plus one-line previews of each prompt and reply. Output that isn't a terminal, or runs with `NO_COLOR` set, gets the same information as plain lines.
 
 Agent-specific options:
-- **`openclaw`:** `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
+- **`openclaw`:** `--local` (run without OpenClaw's Gateway, one message at a time), `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
 - **`claude`:** `--file-input` (accept inline PDFs and text files), `--file-mime-type` (restrict it to a type; repeatable).
 - **`antigravity`, `codex`, `dsh`, `omp`, `pi`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
 - **`antigravity`, `claude`, `codex`, `dsh`, `omp`, `pi`:** `--file-output` (return files from a private folder; requires write access).
@@ -739,7 +742,7 @@ async with MyAdapter() as adapter:
 | `LangChainAdapter` | Auto-detected | No | No | `langchain`, `langchain-core` |
 | `LangGraphAdapter` | Auto-detected | No | No | `langgraph` |
 | `CrewAIAdapter` | No | No | No | `crewai` |
-| `OpenClawAdapter` | No | Yes (kill) | No | OpenClaw CLI |
+| `OpenClawAdapter` | No | Yes | No | OpenClaw CLI |
 | `ClaudeCodeAdapter` | Yes | Yes (kill) | No | Claude Code CLI |
 | `CodexAdapter` | No | Yes (kill) | No | Codex CLI |
 | `AntigravityAdapter` | Yes | Yes (kill) | No | Antigravity CLI (`agy`) |

@@ -712,6 +712,14 @@ class BaseA2AAdapter(ABC):
     # process whose parent already exited is not found.
     _kill_detached_descendants = False
 
+    # Seconds a CLI gets to exit on SIGTERM before its process tree is killed,
+    # on cancel, timeout, close and shutdown. For a CLI whose work runs in
+    # another process that only the CLI can stop. 0: killed at once. For
+    # _run_subprocess(): _run_subprocess_streaming() does not fully support it
+    # (its own timeout or interruption kills at once). Keep it below the
+    # executor's _CANCEL_SETTLE_TIMEOUT. On Windows, SIGTERM is a kill.
+    _stop_grace = 0.0
+
     @property
     def _rejects_attachments(self) -> bool:
         """Whether a message with raw or url parts is refused before a task exists.
@@ -753,6 +761,10 @@ class BaseA2AAdapter(ABC):
             weakref.WeakValueDictionary()
         )
         self._active_processes: dict[str, Process] = {}
+        # CLIs that got a SIGTERM, with their descendants outside the group then.
+        self._asked_to_stop: weakref.WeakKeyDictionary[Process, set[str]] = (
+            weakref.WeakKeyDictionary()
+        )
         self._owned_turns: dict[str, asyncio.Task[None]] = {}
         self._closing = False
         self._cancelled_tasks: set[str] = set()
@@ -894,10 +906,71 @@ class BaseA2AAdapter(ABC):
         if proc and (proc.returncode is None or _owns_group(proc)):
             self._killed_tasks.add(task_id)
             logger.debug("Killing subprocess tree for task %s", task_id)
-            _kill_process_tree(proc)
+            await self._stop_cli(proc)
         else:
             self._cancelled_tasks.add(task_id)
             logger.debug("Queued cancellation for task %s", task_id)
+
+    def _ask_to_stop(self, procs: list[Process]) -> None:
+        """SIGTERM each running CLI, once.
+
+        Only the CLI itself, not its group: a launcher passes the signal on to
+        its child, and a second one would end a CLI that is stopping its work.
+        Its descendants outside the group are noted first, for
+        :meth:`_kill_stopped`: nothing leads to them once the CLI has exited.
+        """
+        asked = []
+        for proc in procs:
+            # Checked and marked in one step: a Ctrl+C at any point must not signal it again.
+            mark: set[str] = set()
+            if proc.returncode is None and self._asked_to_stop.setdefault(proc, mark) is mark:
+                asked.append(proc)
+        sweeping = [proc for proc in asked if proc in _SWEEP_DESCENDANTS]
+        table = _process_table() if sweeping else {}
+        for proc in sweeping:
+            outside = [p for p in _descendants(proc.pid, table) if p[1] != proc.pid]
+            self._asked_to_stop[proc] = _identities(outside)
+        for proc in asked:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+
+    def _kill_stopped(self, procs: list[Process]) -> None:
+        """Kill the CLIs' process trees, with what is left of those asked to stop."""
+        _kill_process_trees(procs)
+        for proc in procs:
+            _kill_survivors(self._asked_to_stop.get(proc, set()))
+
+    async def _stop_cli(self, proc: Process) -> None:
+        """Kill a CLI's process tree, first giving it ``_stop_grace`` seconds to exit.
+
+        A cancellation meanwhile does not cut the grace short; it is raised
+        once the tree is killed.
+        """
+        if not self._stop_grace or proc.returncode is not None:
+            _kill_process_tree(proc)
+            _kill_survivors(self._asked_to_stop.get(proc, set()))  # exited after a Ctrl+C
+            return
+
+        async def ask_then_kill() -> None:
+            try:
+                self._ask_to_stop([proc])
+                async with asyncio.timeout(self._stop_grace):
+                    await proc.wait()
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Process %s did not stop within %ss; killing it",
+                    getattr(proc, "pid", "?"),
+                    self._stop_grace,
+                )
+            finally:
+                self._kill_stopped([proc])
+
+        stop = asyncio.create_task(ask_then_kill())
+        try:
+            await asyncio.shield(stop)
+        except asyncio.CancelledError:
+            await _finish_cleanup(stop)
+            raise
 
     def _release_task(self, task_id: str) -> None:
         """Forget per-task cancel markers once the task is done.
@@ -921,11 +994,27 @@ class BaseA2AAdapter(ABC):
 
         Called from the server's signal handler on Ctrl+C, so it does no
         awaiting and clears no state; in-flight requests then fail promptly
-        and ``close()`` does the rest. No-op for non-CLI adapters.
+        and ``close()`` does the rest. With ``_stop_grace`` the CLIs get a
+        SIGTERM now and the SIGKILL after it. No-op for non-CLI adapters.
         """
         if not getattr(self, "_cli_runtime_enabled", False):
             return
-        _kill_process_trees(list(self._active_processes.values()))
+        procs = list(self._active_processes.values())
+        try:
+            loop = asyncio.get_running_loop() if self._stop_grace else None
+        except RuntimeError:
+            loop = None
+        if loop is None:
+            self._kill_stopped(procs)
+            return
+        running = [proc for proc in procs if proc.returncode is None]
+        self._kill_stopped([proc for proc in procs if proc.returncode is not None])
+        if running:
+            self._ask_to_stop(running)
+            # Not call_later() directly: a signal handler has to wake the loop.
+            loop.call_soon_threadsafe(
+                loop.call_later, self._stop_grace, self._kill_stopped, running
+            )
 
     async def close(self) -> None:
         """Kill all active subprocess trees. No-op if super().__init__() wasn't called."""
@@ -939,7 +1028,13 @@ class BaseA2AAdapter(ABC):
         logger.debug(
             "Killing subprocess trees during close: %s", [task_id for task_id, _ in active]
         )
-        _kill_process_trees([proc for _, proc in active])
+        if self._stop_grace:
+            # return_exceptions: a cancelled close() must wait for every CLI, not the first.
+            await asyncio.gather(
+                *(self._stop_cli(proc) for _, proc in active), return_exceptions=True
+            )
+        else:
+            _kill_process_trees([proc for _, proc in active])
         for _, proc in active:
             try:
                 await _wait_reaped(proc)
@@ -991,6 +1086,7 @@ class BaseA2AAdapter(ABC):
         if deadline is not None and asyncio.get_running_loop().time() >= deadline:
             raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
         spawn = _spawn_owned if deadline is not None or build_command is not None else _spawn_cli
+        was_closed = self._closing
         try:
             proc = await spawn(
                 create_subprocess_exec,
@@ -1019,6 +1115,8 @@ class BaseA2AAdapter(ABC):
         aborted = False
         try:
             try:
+                if self._closing and not was_closed:  # while the CLI was starting
+                    raise RuntimeError(f"{type(self).__name__} is closed")
                 if deadline is not None and asyncio.get_running_loop().time() >= deadline:
                     raise asyncio.TimeoutError
                 communicate = (
@@ -1032,19 +1130,20 @@ class BaseA2AAdapter(ABC):
                         stdout_bytes, stderr_bytes = await communicate
                 else:
                     stdout_bytes, stderr_bytes = await communicate
-            except asyncio.TimeoutError:
-                aborted = True
-                _kill_process_tree(proc)
-                await _wait_reaped(proc)
-                raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
-            except BaseException:
+            except BaseException as error:
                 # Cancellation, a pipe error or a failed hook must not orphan the tree.
                 aborted = True
-                _kill_process_tree(proc)
-                await _wait_reaped(proc)
+                try:
+                    await self._stop_cli(proc)
+                finally:  # also when the run is cancelled meanwhile
+                    await _wait_reaped(proc)
+                if isinstance(error, asyncio.TimeoutError):
+                    raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
                 raise
         finally:
             self._active_processes.pop(task_id, None)
+            if proc in self._asked_to_stop:  # only the CLI was signalled: end what it left
+                self._kill_stopped([proc])
             _forget_own_group(proc)
             if aborted:
                 # After the pop, so a cancel() racing the reap can't re-add a
@@ -1064,7 +1163,8 @@ class BaseA2AAdapter(ABC):
         # treated as a stale session; so is one whose output ``retry_if`` or,
         # without it, the _is_stale_session_error() hook recognises. Any other
         # stderr is a real error (auth, env, CLI bug): the session may be valid.
-        retryable = allow_retry and cmd_result.used_resume
+        # So it may be when the CLI was asked to stop.
+        retryable = allow_retry and cmd_result.used_resume and proc not in self._asked_to_stop
         is_stale = retry_if or self._is_stale_session_error
         if retryable and proc.returncode is not None and proc.returncode >= 0:
             if build_command is not None:

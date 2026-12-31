@@ -6,6 +6,7 @@ Expose an OpenClaw personal AI agent as an A2A-compatible agent in 3 lines.
 Prerequisites:
 - OpenClaw CLI installed: npm install -g openclaw
 - OpenClaw configured: openclaw config set anthropic.apiKey "your-key"
+- OpenClaw's Gateway running (openclaw gateway status), or local=True below
 
 Usage:
     python examples/openclaw_agent.py
