@@ -109,13 +109,14 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--name", required=True)
     parser.add_argument("--files", action="store_true")
+    parser.add_argument("--images", action="store_true")
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--grace", type=int, help="uvicorn's timeout_graceful_shutdown")
     options = parser.parse_args()
     if options.debug:
         logging.basicConfig(level=logging.DEBUG)
     serve_agent(
-        HermesAdapter(name=options.name, file_input=options.files),
+        HermesAdapter(name=options.name, file_input=options.files, image_input=options.images),
         host="127.0.0.1",
         port=options.port,
         log_level="warning",

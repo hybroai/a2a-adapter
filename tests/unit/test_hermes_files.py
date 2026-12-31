@@ -1,20 +1,23 @@
 """Files sent to Hermes: fake Hermes modules, and agents that run in the real thread pool."""
 
 import asyncio
+import base64
 import contextlib
 import os
 import re
 import sys
 import threading
 import traceback
+from io import BytesIO
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
 from a2a.types import Message, Part
+from PIL import Image
 
 from a2a_adapter import HermesAdapter, build_agent_card, load_adapter
-from a2a_adapter import _file_input
+from a2a_adapter import _file_input, _image_input
 from a2a_adapter._file_input import FILE_SUFFIXES
 from a2a_adapter.exceptions import AgentTimeoutError, UserFacingError
 from a2a_adapter.integrations import hermes as hermes_module
@@ -126,6 +129,12 @@ def _file(data=SECRET.encode(), media_type="text/plain"):
     return Part(raw=data, media_type=media_type, filename="../private-name.txt")
 
 
+def _picture(fmt="PNG"):
+    buffer = BytesIO()
+    Image.new("RGB", (2, 2), "red").save(buffer, format=fmt)
+    return Part(raw=buffer.getvalue(), media_type=f"image/{fmt.lower()}", filename="../x.png")
+
+
 def _ctx(*parts, task="task"):
     return SimpleNamespace(task_id=task, message=Message(parts=parts))
 
@@ -175,7 +184,19 @@ def test_options_and_card():
         {"adapter": "hermes", "file_input": True, "file_mime_types": ["TEXT/csv"]},
     )
     assert some.get_metadata().input_modes == ["text", "text/csv"]
+    static = ["image/png", "image/jpeg", "image/webp", "image/gif"]
+    images = load_adapter({"adapter": "hermes", "image_input": True})
+    assert not images._rejects_attachments
+    assert list(build_agent_card(images).default_input_modes) == ["text", *static]
+    both = load_adapter(
+        {"adapter": "hermes", "image_input": True, "image_mime_types": ["image/webp", "IMAGE/png"]}
+        | {"file_input": True, "file_mime_types": ["text/csv"]}
+    )
+    assert both.get_metadata().input_modes == ["text", "image/png", "image/webp", "text/csv"]
     for options, error in [
+        ({"image_input": 1}, "image_input must be a boolean."),
+        ({"image_mime_types": ["image/png"]}, "requires image_input=True."),
+        ({"image_input": True, "image_mime_types": ["image/bmp"]}, "supported image types."),
         ({"file_input": "yes"}, "file_input must be a boolean."),
         ({"file_mime_types": ["text/csv"]}, "requires file_input=True."),
         ({"file_input": True, "file_mime_types": ["application/pdf"]}, "supported file types."),
@@ -294,6 +315,127 @@ async def test_a_sandbox_without_the_files_refuses_the_message(make, hermes, how
     with pytest.raises(UserFacingError, match=re.escape(error)):
         await _answer(make(), how, *ATTACHED)
     assert hermes.ran == [] and hermes.folders == []
+
+
+# ──── Images ────
+
+
+def _native(picture):
+    data = base64.b64encode(picture.raw).decode()
+    return {
+        "type": "image_url",
+        "image_url": {"url": f"data:{picture.media_type};base64,{data}"},
+    }
+
+
+def _note(count):
+    return (
+        f"\n\nThe user attached {count} image(s). If you have neither an image nor a "
+        "description of it, say so instead of guessing."
+    )
+
+
+@BOTH
+async def test_images_go_to_hermes_natively(make, hermes, how):
+    pictures = [_picture(fmt) for fmt in ("PNG", "JPEG", "WEBP", "GIF")]
+    parts = [pictures[0], Part(text="Same?"), pictures[1], Part(text="Why?"), *pictures[2:]]
+    assert await _answer(make(file_input=False, image_input=True), how, *parts) == "done"
+    (call,) = hermes.agents[0].calls
+    assert call["user_message"] == [
+        {"type": "text", "text": f"Same?\nWhy?{_note(4)}"},
+        *map(_native, pictures),
+    ]
+    assert call["task_id"] == "a2a-ctx"
+    assert list(hermes.home.iterdir()) == []
+
+
+@BOTH
+@pytest.mark.parametrize("text", [[], [Part(text=" \n")]], ids=["no text", "blank text"])
+async def test_an_image_alone_gets_hermess_own_question(make, hermes, how, text):
+    picture = _picture()
+    assert await _answer(make(image_input=True), how, *text, picture) == "done"
+    assert hermes.agents[0].calls[0]["user_message"] == [
+        {"type": "text", "text": f"What do you see in this image?{_note(1)}"},
+        _native(picture),
+    ]
+    assert list(hermes.home.iterdir()) == []
+
+
+@BOTH
+async def test_images_and_a_text_file_in_one_message(make, hermes, how):
+    png, jpeg, csv = _picture(), _picture("JPEG"), _file(b"a,b", "text/csv")
+    parts = [png, Part(text="Match?"), csv, jpeg]
+    assert await _answer(make(image_input=True), how, *parts) == "done"
+    (agent,) = hermes.agents
+    text, *images = agent.calls[0]["user_message"]
+    assert images == [_native(png), _native(jpeg)]
+    assert text["text"].startswith("Match?\n\nThe user attached these files")
+    assert re.search(rf"\n- {SANDBOX_HOME}/\S+/0\.csv\n\n", text["text"])
+    assert text["text"].endswith(_note(2))
+    assert agent.files == [b"a,b"] and hermes.folders == []
+
+
+@BOTH
+@pytest.mark.parametrize(
+    ("parts", "error"),
+    [
+        ([Part(text="hi"), _picture(), _file()], "Missing or unsupported image MIME type."),
+        ([Part(text="hi"), _picture("GIF")], "Missing or unsupported image MIME type."),
+        ([Part(text="hi"), Part(raw=b"bad", media_type="image/png"), _picture()], "Invalid"),
+        (
+            [Part(text="hi"), _picture(), Part(raw=_picture().raw[:-20], media_type="image/png")],
+            "Invalid, truncated, or incorrectly labeled image.",
+        ),
+    ],
+    ids=["text file", "other type", "broken", "truncated"],
+)
+async def test_a_bad_image_message_never_starts_the_agent(make, hermes, how, parts, error):
+    adapter = make(file_input=False, image_input=True, image_mime_types=["image/png"])
+    with pytest.raises(UserFacingError, match=error):
+        await _answer(adapter, how, *parts)
+    assert hermes.ran == [] and list(hermes.home.iterdir()) == []
+
+
+async def test_an_image_next_to_a_file_does_not_replace_the_text(make, hermes):
+    error = "Hermes requires a text prompt alongside files."
+    with pytest.raises(UserFacingError, match=re.escape(error)):
+        await _answer(make(image_input=True), "invoke", _picture(), _file())
+    assert hermes.ran == [] and list(hermes.home.iterdir()) == []
+
+
+@BOTH
+async def test_decoding_does_not_block_other_messages(make, monkeypatch, how):
+    entered, release, real = threading.Event(), threading.Event(), _image_input._decode_error
+
+    def slow(*args):
+        entered.set()
+        assert release.wait(5)
+        return real(*args)
+
+    monkeypatch.setattr(_image_input, "_decode_error", slow)
+    adapter = make(image_input=True)
+    async with asyncio.timeout(10):
+        turn = _send(adapter, how, Part(text="look"), _picture())
+        try:
+            await _until(entered.is_set)
+            other = _answer(adapter, how, Part(text="hi"), context_id="other", task="other")
+            assert await other == "done"
+            assert not turn.done()
+        finally:
+            release.set()
+        assert await turn == "done"
+
+
+@BOTH
+async def test_a_failed_image_message_stays_private(make, hermes, caplog, how):
+    hermes.next = {"result": {"failed": True, "final_response": f"Error: {SECRET}"}}
+    adapter, picture = make(image_input=True), _picture()
+    with caplog.at_level("DEBUG"), pytest.raises(RuntimeError) as caught:
+        await _answer(adapter, how, Part(text=SECRET), picture)
+    assert str(caught.value) == REPORTED and caught.value.__context__ is None
+    shown = "".join(traceback.format_exception(caught.value)) + caplog.text
+    for private in (SECRET, base64.b64encode(picture.raw).decode()[:40]):
+        assert private not in shown
 
 
 # ──── Failures ────

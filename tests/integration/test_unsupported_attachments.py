@@ -300,6 +300,23 @@ async def test_saved_images_with_only_images_on(serve, monkeypatch, tmp_path, bu
     assert list((tmp_path / "project").iterdir()) == []
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_hermes_with_only_images_on(serve, tmp_path, streaming):
+    image = pytest.importorskip("PIL.Image")
+    buffer = BytesIO()
+    image.new("RGB", (3, 2)).save(buffer, "PNG")
+    client = await serve(_hermes(str(tmp_path), image_input=True))
+    status = await _final(client, [TEXT, raw_part(b"a,b", "text/csv")], streaming)
+    assert status["state"] == "TASK_STATE_FAILED"
+    error = "Missing or unsupported image MIME type."
+    assert status_text(status) == f"Agent execution failed: {error}"
+    assert list(tmp_path.iterdir()) == []
+    # Nothing wrong with this one: it reaches the agent.
+    status = await _final(client, [TEXT, raw_part(buffer.getvalue(), "image/png")], streaming)
+    assert status["state"] == "TASK_STATE_COMPLETED"
+    assert (tmp_path / "ran").read_text() == "x"
+
+
 def test_every_builtin_adapter_is_covered():
     """A new built-in must refuse files unless an option turns them on: add it above."""
     assert set(UNSUPPORTED) == set(_BUILTIN_MAP)

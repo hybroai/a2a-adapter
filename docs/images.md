@@ -1,8 +1,8 @@
 # Image input
 
 Image input is off by default. It is available for Antigravity CLI, Claude
-Code, Codex, Pi, omp, DeepSeek Harness, and OpenClaw. Use a vision-capable model, and
-enable it only for formats your route accepts:
+Code, Codex, Pi, omp, DeepSeek Harness, OpenClaw, and Hermes. Use a vision-capable model,
+and enable it only for formats your route accepts:
 
 - Antigravity CLI: `agy` 1.6.1 or later, see
   [adapters/antigravity.md](adapters/antigravity.md#images-and-pdfs)
@@ -15,6 +15,8 @@ enable it only for formats your route accepts:
   [adapters/deepseek-harness.md](adapters/deepseek-harness.md#headless-mode)
 - OpenClaw, on the same machine (not checked with the real agent):
   [adapters/openclaw.md](adapters/openclaw.md#files-and-images)
+- Hermes (Python only, not checked with the real agent):
+  [adapters/hermes.md](adapters/hermes.md#images)
 
 ```bash
 pip install "a2a-adapter[images]"
@@ -76,6 +78,7 @@ How each adapter receives the parts:
 - Codex: images first, then the text joined by newlines
 - Antigravity, headless DeepSeek Harness and OpenClaw: the text joined by newlines,
   then a list of the saved image files, in order
+- Hermes: the text joined by newlines first, then images
 
 **Antigravity, Codex, headless DeepSeek Harness and OpenClaw require nonblank text.**
 The others accept image-only messages.
@@ -85,6 +88,10 @@ These fail the whole request, rather than running just its text:
 - URLs
 - Animated images
 - Invalid or unsupported files
+
+Hermes is an exception for images that pass these checks: if the model takes no images, or
+its provider refuses one, the task can complete without the image. See
+[adapters/hermes.md](adapters/hermes.md#images).
 
 A Claude Code task also fails when Claude refuses a file that passed these
 checks: "Claude Code could not process an attached file." The conversation can
@@ -108,6 +115,7 @@ These adapters also take other files, each with an option of its own:
 - Pi: text files, see [adapters/pi.md](adapters/pi.md#text-files)
 - omp: text files, see [adapters/omp.md](adapters/omp.md#text-files)
 - OpenClaw: text files, see [adapters/openclaw.md](adapters/openclaw.md#files-and-images)
+- Hermes: text files, see [adapters/hermes.md](adapters/hermes.md#text-files)
 
 ## Limits
 

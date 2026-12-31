@@ -16,7 +16,7 @@ pip install a2a-adapter[langchain]         # + LangChain
 pip install a2a-adapter[langgraph]         # + LangGraph
 pip install a2a-adapter[all]               # CrewAI + LangChain + LangGraph
 pip install a2a-adapter[deepseek-harness]  # + DeepSeek Harness SDK (not in [all])
-pip install "a2a-adapter[images]"         # + inline image validation (Antigravity, Claude Code, Codex, Pi, omp, dsh, OpenClaw)
+pip install "a2a-adapter[images]"         # + inline image validation (Antigravity, Claude Code, Codex, Pi, omp, dsh, OpenClaw, Hermes)
 pip install "a2a-adapter[deepseek-harness,images]"  # dsh with image input
 ```
 
@@ -98,6 +98,7 @@ serve_agent(adapter, host="127.0.0.1", port=9000) # Start A2A server
 | OpenClaw agent | `OpenClawAdapter(...)` |
 | OpenClaw with inline text files or images | `OpenClawAdapter(working_directory=<the agent's workspace>)` with `file_input=True` or `image_input=True` (needs `[images]` and a vision model), a Gateway on this machine, an agent without a sandbox, trusted clients and a nonblank text prompt; tested with a fake CLI only |
 | Hermes Agent | `HermesAdapter(...)` |
+| Hermes with inline text files or images | `HermesAdapter(...)` with `file_input=True` (Hermes 1.0.8+, a nonblank text prompt) or `image_input=True` (needs `[images]`), trusted clients; tested with a fake Hermes only |
 | Local Ollama model | `OllamaAdapter(model="llama3.2")` |
 | Any other framework | Subclass `BaseA2AAdapter`, implement `invoke()` |
 | Need streaming | Implement `stream()`, or use LangChain/LangGraph/Ollama/Claude Code/Pi/omp/Hermes/DeepSeek Harness |

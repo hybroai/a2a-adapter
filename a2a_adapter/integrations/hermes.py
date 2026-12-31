@@ -34,6 +34,7 @@ from .._image_input import (
     ImageInput,
     ImageInputPolicy,
     InlineFile,
+    InlineImage,
     allowed_types,
     extract_image_input,
     has_attachments,
@@ -178,15 +179,18 @@ class HermesAdapter(BaseA2AAdapter):
         agent_provider: dict | None = None,
         documentation_url: str | None = None,
         icon_url: str | None = None,
+        image_input: bool = False,
+        image_mime_types: Sequence[str] | None = None,
         file_input: bool = False,
         file_mime_types: Sequence[str] | None = None,
     ) -> None:
+        policy = ImageInputPolicy(image_input, image_mime_types)
         self._file_types = allowed_types("file", file_input, file_mime_types, FILE_SUFFIXES)
-        self._input_types = self._file_types
+        self._input_types = (*policy.mime_types, *self._file_types)
         if self._input_types:
             # Only now: with a policy, the server refuses a card that lists image types,
             # and a subclass that reads the files itself may have one.
-            self._image_policy = ImageInputPolicy()
+            self._image_policy = policy
             self._rejects_attachments = False
         self._model = model
         self._provider_name = provider
@@ -407,12 +411,29 @@ class HermesAdapter(BaseA2AAdapter):
 
     def _content(
         self, user_input: str, message: ImageInput, cleanup: ExitStack, session_id: str
-    ) -> str:
+    ) -> str | list[dict[str, Any]]:
         """The user message for Hermes. ``cleanup`` removes the files it saves."""
         files = [(p.media_type, p.data) for p in message.parts if isinstance(p, InlineFile)]
-        if not user_input.strip():
-            raise UserFacingError("Hermes requires a text prompt alongside files.")
-        return prompt_with_files(user_input, self._save_files(files, cleanup, session_id))
+        images = [part for part in message.parts if isinstance(part, InlineImage)]
+        text = user_input
+        if files:
+            if not text.strip():
+                raise UserFacingError("Hermes requires a text prompt alongside files.")
+            text = prompt_with_files(text, self._save_files(files, cleanup, session_id))
+        if not images:
+            return text
+        if not text.strip():
+            text = "What do you see in this image?"  # what Hermes's own gateways ask
+        # Hermes goes on without the images if the model's provider refuses them.
+        text += (
+            f"\n\nThe user attached {len(images)} image(s). If you have neither an image nor a "
+            "description of it, say so instead of guessing."
+        )
+        urls = [f"data:{image.media_type};base64,{image.base64_data()}" for image in images]
+        return [
+            {"type": "text", "text": text},
+            *({"type": "image_url", "image_url": {"url": url}} for url in urls),
+        ]
 
     @staticmethod
     def _save_files(
