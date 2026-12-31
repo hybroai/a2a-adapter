@@ -146,6 +146,11 @@ nothing else, as long as the agent ends with it.
 - An agent that gives its answer, runs one more command and ends with "Done."
   returns "Done.". Its answer is in `history`.
 - A streamed task that fails or is canceled keeps the last message so far as its artifact.
+- The text is what the agent wrote, unchanged. An agent can name a path on the
+  server in it, also as a `file://` link, such as the private folder that held the
+  message's files. Clients cannot open it, and that folder is already gone, but it
+  shows where the project is on the server. Files are never sent as such a link,
+  only as the parts above.
 
 An adapter that streams (Codex and the headless DeepSeek Harness adapter do not)
 sends text when the agent writes it, before anyone knows whether it is the last

@@ -121,6 +121,8 @@ Before you turn this on:
   The server's [task history](../server.md#task-history) does not.
 - The SDK parses the whole request before these limits apply. Set a
   request size limit at your proxy.
+- agy can name a file's path on the server in its reply, also as a `file://` link:
+  see [How the reply is sent](../server.md#how-the-reply-is-sent).
 - If you supply your own Agent Card, its image types must be ones that
   `--image-input` accepts, or the server does not start. Other file types on
   it are not checked.
