@@ -146,6 +146,16 @@ A run whose CLI is just starting at `close()` or Ctrl+C is stopped as well,
 streaming or not, in every adapter built on this runtime. New turns that run under
 `_owned_stream` (file input or output) are refused after either.
 
+Neither reaches every waiting turn: Ctrl+C stops only CLIs, `close()` also the turns
+under `_owned_stream`, and each stopped turn frees a lock for the next one. So the CLI
+adapters check `_check_open()` after each wait (`_hold()` takes the conversation lock
+or the file-check lock and checks) and before they save files; the runtime checks
+right before it starts a CLI, also for a stale-session retry. A turn that waited then
+fails with "`<Adapter>` is closed". `_closing` counts the stops: a text turn compares
+it with the count at its arrival, so a text message sent after `close()` still runs
+(OpenClaw refuses it). A custom adapter that waits before its run can use the same two
+methods.
+
 `PiAdapter` and `OmpAdapter`, which
 run their own long-lived process, spawn it the same way. Pi gets SIGTERM first
 (a cancel sends no `abort`), on which it closes its MCP servers and kills each
@@ -213,7 +223,9 @@ owns the process, the turn gate and the unanswered-request note:
   holds the startup lock, so a message that arrives meanwhile waits for it and
   then starts a new process.
 - `kill_children_now()` also marks the adapter as closed. The server drains
-  after Ctrl+C, and a freed place would otherwise start a waiting message.
+  after Ctrl+C, and a freed place would otherwise start a waiting message. A turn
+  checks this when it gets its place, before it reads its files, and again before it
+  saves them.
 - Conversation objects stay after their process is closed; over `_MAX_SESSIONS`
   the least recently used ones without a turn or process are dropped. That loses
   their note, never their session.
@@ -626,10 +638,8 @@ take in `invoke()`: one per OpenClaw session, or one for the whole server with
 `local=True`. So the wait for the lock counts towards the timeout, and the lock is held
 until the turn has ended, also when the caller is gone. A turn ends in this order: ask
 the CLI to stop and wait for its exit (up to `_stop_grace`, none with `local=True`),
-remove the files, release the lock. Ctrl+C stops only CLIs that already run
-(`kill_children_now()`), so the turn checks `_closing` before each step: reading the
-files, saving them and starting the CLI. Work that goes on in the Gateway after the CLI
-has ended no longer finds the files.
+remove the files, release the lock. Work that goes on in the Gateway after the CLI has
+ended no longer finds the files.
 
 OpenClaw's own error can quote a path or file. The turn replaces it with a neutral
 `RuntimeError`, raised outside the `except` block, so that the original is not in

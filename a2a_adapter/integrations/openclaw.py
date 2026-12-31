@@ -85,6 +85,7 @@ from ..base_adapter import (
     BaseA2AAdapter,
     CommandResult,
     ParseResult,
+    _AdapterClosedError,
 )
 from ..exceptions import CancelledByAdapterError, UserFacingError
 
@@ -596,9 +597,8 @@ class OpenClawAdapter(BaseA2AAdapter):
             async with aclosing(turn):
                 return await anext(turn)
         # No session ID is empty, so "" is one lock for all local turns.
-        async with self._get_context_lock("" if self.local else key):
-            if self._closing:  # each stopped turn frees the lock for a waiting message
-                raise RuntimeError("OpenClawAdapter is closed")
+        # Each stopped turn frees the lock for a waiting message.
+        async with self._hold(self._get_context_lock("" if self.local else key)):
             return await self._run_subprocess(key, task_id, user_input=user_input)
 
     async def _file_turn(
@@ -607,9 +607,8 @@ class OpenClawAdapter(BaseA2AAdapter):
         failure = None
         # Leaving these in order stops and reaps the CLI, removes the files, then lets the
         # next message start. The lock is the one text messages take in invoke().
-        async with self._get_context_lock("" if self.local else key):
-            async with self._decode_lock:  # decode one message's images at a time
-                self._check_open()
+        async with self._hold(self._get_context_lock("" if self.local else key)):
+            async with self._hold(self._decode_lock):  # decode one message's images at a time
                 files = await _in_worker(
                     lambda: read_files(context, self._image_policy, self._file_types)
                 )
@@ -619,14 +618,18 @@ class OpenClawAdapter(BaseA2AAdapter):
                 prompt = prompt_with_files(
                     text, [os.path.abspath(os.path.join(self.working_dir, path)) for path in paths]
                 )
-                self._check_open()
                 try:
                     # _owned_stream times this turn. Given a deadline, the runtime also stops
                     # a CLI that is still starting; else it could run on without its files.
                     answer = await self._run_subprocess(
                         key, task_id, user_input=prompt, deadline=math.inf
                     )
-                except (CancelledByAdapterError, UserFacingError, FileNotFoundError):
+                except (
+                    CancelledByAdapterError,
+                    UserFacingError,
+                    FileNotFoundError,
+                    _AdapterClosedError,
+                ):
                     raise  # None of them quotes the message, its files or OpenClaw's error.
                 except Exception as error:
                     failure = type(error).__name__
@@ -635,11 +638,6 @@ class OpenClawAdapter(BaseA2AAdapter):
             # in __context__ either, where an error reporter would find it.
             raise RuntimeError(f"OpenClaw file request failed ({failure})")
         yield answer
-
-    def _check_open(self) -> None:
-        """Checked before each step of a file turn: Ctrl+C itself stops only running CLIs."""
-        if self._closing:
-            raise RuntimeError("OpenClawAdapter is closed")
 
     def get_metadata(self) -> AdapterMetadata:
         """Return adapter metadata for AgentCard generation."""

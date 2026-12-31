@@ -234,7 +234,7 @@ async def test_no_waiting_message_starts_once_the_server_stops(local, how):
         if result is not None:
             await result
         done = await asyncio.wait_for(asyncio.gather(*runs, return_exceptions=True), 2)
-        assert [type(error) for error in done] == [RuntimeError, RuntimeError]
+        assert all(isinstance(error, RuntimeError) for error in done)
         assert spawn.call_count == 1
 
 
