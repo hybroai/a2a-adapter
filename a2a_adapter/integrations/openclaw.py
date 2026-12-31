@@ -299,7 +299,7 @@ def _openclaw_reply(output: Dict[str, Any]) -> Dict[str, Any]:
     result = output.get("result")
     if isinstance(result, dict):
         reply = dict(result)
-        if output.get("error"):
+        if _openclaw_error_text(output.get("error")):
             reply["error"] = output["error"]
     status = output.get("status")
     if isinstance(status, str) and status not in ("ok", "completed"):

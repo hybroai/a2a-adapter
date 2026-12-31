@@ -79,6 +79,14 @@ async def test_reply_after_subagents_follows_the_first_one(local):
         (_gateway({"text": "partial"}, status="error", summary="x-detail"), "x-detail"),
         (_gateway({"text": "partial"}, status="error"), "error"),
         ({"status": "ok", "result": {"payloads": [], "meta": {"error": "x-detail"}}}, "x-detail"),
+        (
+            {
+                "status": "ok",
+                "error": "  ",
+                "result": {"payloads": [{"text": "partial"}], "error": "x-detail"},
+            },
+            "x-detail",
+        ),
         (_gateway({"text": "x-detail", "isError": True}), "x-detail"),
         ({"ok": False, "error": {"type": "cli_error", "message": "x-detail"}}, "x-detail"),
     ],
