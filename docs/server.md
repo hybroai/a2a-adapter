@@ -271,7 +271,7 @@ size fails the task:
   [adapters/antigravity.md](adapters/antigravity.md#text-files)
 - Pi text files: [adapters/pi.md](adapters/pi.md#text-files)
 - omp text files: [adapters/omp.md](adapters/omp.md#text-files)
-- OpenClaw text files: [adapters/openclaw.md](adapters/openclaw.md#text-files)
+- OpenClaw text files: [adapters/openclaw.md](adapters/openclaw.md#files-and-images)
 - `N8nAdapter(multimodal_mode=True)`: [adapters/n8n.md](adapters/n8n.md)
 - An adapter you write directly on `BaseA2AAdapter` receives every
   message and can read the files from `kwargs["context"].message.parts`.

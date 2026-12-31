@@ -8,14 +8,16 @@ import re
 import sys
 import threading
 import traceback
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from a2a.types import Message, Part
+from PIL import Image
 
 from a2a_adapter import OpenClawAdapter, build_agent_card, load_adapter
-from a2a_adapter import _file_input, base_adapter
+from a2a_adapter import _file_input, _image_input, base_adapter
 from a2a_adapter._file_input import FILE_SUFFIXES
 from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError, UserFacingError
 from a2a_adapter.integrations import openclaw as openclaw_module
@@ -140,6 +142,12 @@ def _file(data=SECRET.encode(), media_type="text/plain"):
     return Part(raw=data, media_type=media_type, filename="../private-name.txt")
 
 
+def _picture(fmt="PNG"):
+    buffer = BytesIO()
+    Image.new("RGB", (2, 2), "red").save(buffer, format=fmt)
+    return Part(raw=buffer.getvalue(), media_type=f"image/{fmt.lower()}", filename="../x.png")
+
+
 def _ctx(*parts, task="task"):
     return SimpleNamespace(task_id=task, message=Message(parts=parts))
 
@@ -173,7 +181,20 @@ def test_options_and_card(workdir):
     assert list(card.default_output_modes) == ["text"]
     some = load_adapter(config | {"file_input": True, "file_mime_types": ["TEXT/csv"]})
     assert some.get_metadata().input_modes == ["text", "text/csv"]
+    images = load_adapter(config | {"image_input": True})
+    assert not images._rejects_attachments
+    static = ["image/png", "image/jpeg", "image/webp", "image/gif"]
+    assert list(build_agent_card(images).default_input_modes) == ["text", *static]
+    both = load_adapter(
+        config
+        | {"image_input": True, "image_mime_types": ["image/webp", "IMAGE/png"]}
+        | {"file_input": True, "file_mime_types": ["text/csv"]}
+    )
+    assert both.get_metadata().input_modes == ["text", "image/png", "image/webp", "text/csv"]
     for options, error in [
+        ({"image_input": 1}, "image_input must be a boolean."),
+        ({"image_mime_types": ["image/png"]}, "requires image_input=True."),
+        ({"image_input": True, "image_mime_types": ["image/bmp"]}, "supported image types."),
         ({"file_input": "yes"}, "file_input must be a boolean."),
         ({"file_mime_types": ["text/csv"]}, "requires file_input=True."),
         ({"file_input": True, "file_mime_types": ["application/pdf"]}, "supported file types."),
@@ -257,6 +278,74 @@ async def test_a_bad_message_never_starts_openclaw(make, cli, workdir, parts, er
     with pytest.raises(UserFacingError, match=re.escape(error)):
         await make().invoke("not a substitute", "ctx", context=_ctx(*parts))
     assert cli.runs == [] and list(workdir.iterdir()) == []
+
+
+async def test_images_and_text_files_keep_their_order(make, cli, workdir):
+    pictures = [_picture(fmt) for fmt in ("PNG", "JPEG", "WEBP", "GIF")]
+    csv = _file(b"a,b", "text/csv")
+    parts = [pictures[0], Part(text="Match?"), csv, *pictures[1:]]
+    assert await make(image_input=True).invoke("", "ctx", context=_ctx(*parts)) == "done"
+    (run,) = cli.runs
+    paths = re.findall(r"^- (.+)$", run["prompt"], re.MULTILINE)
+    assert [os.path.basename(p) for p in paths] == ["0.png", "1.csv", "2.jpg", "3.webp", "4.gif"]
+    assert all(p.startswith(f"{workdir}/.a2a-files-") for p in paths)
+    assert run["files"] == [part.raw.hex() for part in parts if part.HasField("raw")]
+    assert run["prompt"].startswith("Match?\n\nThe user attached these files")
+    assert run["argv"] == ARGV
+    assert list(workdir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("parts", "error"),
+    [
+        ([_picture()], "OpenClaw requires a text prompt alongside images."),
+        ([Part(text="hi"), _picture(), _file()], "Missing or unsupported image MIME type."),
+        ([Part(text="hi"), _picture("GIF")], "Missing or unsupported image MIME type."),
+        ([Part(text="hi"), _picture(), Part(raw=b"bad", media_type="image/png")], "Invalid"),
+        (
+            [Part(text="hi"), Part(raw=_picture().raw[:-20], media_type="image/png"), _picture()],
+            "Invalid, truncated, or incorrectly labeled image.",
+        ),
+    ],
+    ids=["no text", "text file", "other type", "broken", "truncated"],
+)
+async def test_a_bad_image_message_never_starts_openclaw(make, cli, workdir, parts, error):
+    adapter = make(file_input=False, image_input=True, image_mime_types=["image/png"])
+    with pytest.raises(UserFacingError, match=error):
+        await adapter.invoke("", "ctx", context=_ctx(*parts))
+    assert cli.runs == [] and list(workdir.iterdir()) == []
+
+
+async def test_images_are_decoded_one_message_at_a_time_off_the_event_loop(make, monkeypatch):
+    adapter = make(image_input=True)
+    loop, entered, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    decoding, most = [], []
+    real = _image_input._decode_error
+
+    def slow(*args):
+        decoding.append(args)
+        most.append(len(decoding))
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        error = real(*args)
+        decoding.pop()
+        return error
+
+    monkeypatch.setattr(_image_input, "_decode_error", slow)
+    async with asyncio.timeout(15):
+        turns = [
+            asyncio.create_task(
+                adapter.invoke("", name, context=_ctx(Part(text=name), _picture(), task=name))
+            )
+            for name in ("one", "two")
+        ]
+        await entered.wait()
+        # A text message of another conversation is not held up.
+        assert await _send(adapter, "hello", "three", file=False) == "done"
+        assert most == [1]
+        release.set()
+        assert await asyncio.gather(*turns) == ["done", "done"]
+    assert most == [1, 1]
 
 
 async def test_media_output_with_a_file(make, cli):
@@ -523,11 +612,12 @@ async def test_a_stop_while_waiting_for_another_messages_check(make, cli, workdi
 
 
 @pytest.mark.parametrize("stop", STOPS)
-@pytest.mark.parametrize("during", ["check", "save"])
+@pytest.mark.parametrize("during", ["check", "decode", "save"])
 async def test_a_stop_waits_for_file_work(make, cli, workdir, monkeypatch, stop, during):
     loop, entered, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
     owner, name = {
         "check": (openclaw_module, "read_files"),
+        "decode": (_image_input, "_decode_error"),
         "save": (_file_input, "_write_files"),
     }[during]
     real = getattr(owner, name)
@@ -538,9 +628,10 @@ async def test_a_stop_waits_for_file_work(make, cli, workdir, monkeypatch, stop,
         return real(*args)
 
     monkeypatch.setattr(owner, name, slow)
-    adapter = make(timeout=0.3 if stop == "timeout" else 30)
+    adapter = make(image_input=True, timeout=0.3 if stop == "timeout" else 30)
+    context = _ctx(Part(text="stop me"), _file(), _picture(), task="stop me")
     async with asyncio.timeout(15):
-        turn = _send(adapter, "stop me")
+        turn = asyncio.create_task(adapter.invoke("", "ctx", context=context))
         await entered.wait()
         stopping = asyncio.create_task(_stop(adapter, turn, stop))
         await asyncio.sleep(0.5)

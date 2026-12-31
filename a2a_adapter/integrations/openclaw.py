@@ -441,13 +441,14 @@ class OpenClawAdapter(BaseA2AAdapter):
     and other references are skipped and logged as counts. A reply whose
     only content is media that could not be sent fails.
 
-    The CLI takes only text, so with ``file_input=True`` the files of a message
-    go through a private, git-ignored folder in ``working_directory``, named in
-    the prompt and removed when the command has ended. The agent opens them
-    itself: OpenClaw must run on this machine as the same user, without a
-    sandbox, and ``working_directory`` should be the agent's workspace. The
-    adapter cannot check that. This follows the source of OpenClaw 2026.12.25
-    and is tested with a fake CLI only, not with the real one.
+    The CLI takes only text, so with ``image_input=True`` or ``file_input=True``
+    the files of a message go through a private, git-ignored folder in
+    ``working_directory``, named in the prompt and removed when the command has
+    ended. The agent opens them itself: OpenClaw must run on this machine as
+    the same user, without a sandbox, and ``working_directory`` should be the
+    agent's workspace. The adapter cannot check that. This follows the source
+    of OpenClaw 2026.12.25 and is tested with a fake CLI only, not with the
+    real one.
 
     Each context ID gets its own OpenClaw session: ``<session_id>-<context_id>``
     when the context ID is valid as it is and the result fits in 64 characters,
@@ -490,6 +491,8 @@ class OpenClawAdapter(BaseA2AAdapter):
         media_output: bool = False,
         local: bool = False,
         *,
+        image_input: bool = False,
+        image_mime_types: Sequence[str] | None = None,
         file_input: bool = False,
         file_mime_types: Sequence[str] | None = None,
     ) -> None:
@@ -505,8 +508,8 @@ class OpenClawAdapter(BaseA2AAdapter):
             cli_args: Extra arguments inserted after ``openclaw agent``.
             working_directory: Working directory for the subprocess.
                 Defaults to the current directory at construction time.
-                With ``file_input``, the workspace of the agent (``openclaw
-                agents list`` shows it).
+                With ``image_input`` or ``file_input``, the workspace of the
+                agent (``openclaw agents list`` shows it).
             env_vars: Additional environment variables for the subprocess (the
                 Gateway does not see them).
             name: Optional agent name for AgentCard generation.
@@ -521,6 +524,12 @@ class OpenClawAdapter(BaseA2AAdapter):
                 output modes (default: False, text only).
             local: Run turns inside the CLI, one at a time, instead of in
                 OpenClaw's Gateway (default: False). Needs the Gateway stopped.
+            image_input: Accept static inline images next to a text prompt
+                (default: False). Requires the ``images`` extra and a model
+                that takes images; the adapter cannot check the model. Only
+                enable it for clients you trust.
+            image_mime_types: Optional subset of PNG, JPEG, WebP and GIF.
+                Requires ``image_input=True``.
             file_input: Accept inline text files next to a text prompt
                 (default: False). Only enable it for clients you trust: a file
                 can hold instructions the agent follows.
@@ -536,12 +545,13 @@ class OpenClawAdapter(BaseA2AAdapter):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
         if "--" in (cli_args or []):
             raise ValueError("cli_args must not contain '--'")
+        policy = ImageInputPolicy(image_input, image_mime_types)
         self._file_types = allowed_types("file", file_input, file_mime_types, FILE_SUFFIXES)
-        self._input_types = self._file_types
+        self._input_types = (*policy.mime_types, *self._file_types)
         if self._input_types:
             # Only now: with a policy, the server refuses a card that lists image types,
             # and a subclass that reads the files itself may have one.
-            self._image_policy = ImageInputPolicy()
+            self._image_policy = policy
             self._rejects_attachments = False
         self._decode_lock = asyncio.Lock()
 
@@ -578,7 +588,8 @@ class OpenClawAdapter(BaseA2AAdapter):
         if self._input_types and has_attachments(context):
             text = message_text_for_images(context)
             if not text.strip():
-                raise UserFacingError("OpenClaw requires a text prompt alongside files.")
+                kind = "files" if self._file_types else "images"
+                raise UserFacingError(f"OpenClaw requires a text prompt alongside {kind}.")
             turn = self._owned_stream(
                 task_id, lambda _deadline: self._file_turn(context, text, key, task_id)
             )
@@ -597,7 +608,7 @@ class OpenClawAdapter(BaseA2AAdapter):
         # Leaving these in order stops and reaps the CLI, removes the files, then lets the
         # next message start. The lock is the one text messages take in invoke().
         async with self._get_context_lock("" if self.local else key):
-            async with self._decode_lock:  # check one message at a time
+            async with self._decode_lock:  # decode one message's images at a time
                 files = await _in_worker(
                     lambda: read_files(context, self._image_policy, self._file_types)
                 )

@@ -697,6 +697,27 @@ async def scenario_dsh_headless(ws: Workspace) -> None:
             expect(not list(ws.cwd.glob(".a2a-*")), "files left behind")
 
 
+async def scenario_openclaw(ws: Workspace) -> None:
+    """Images and a text file reach OpenClaw as files in the working directory."""
+    png, png_block = _image("PNG", "teal")
+    text = "item,qty\nprivate-openclaw-row-7a90,2\n"
+    csv = raw_part(text.encode(), "text/csv")
+    gateway = ws.fake_state / "openclaw-gateway"  # exists while the fake Gateway runs
+    gateway.parent.mkdir(parents=True, exist_ok=True)
+    gateway.touch()
+    options = ["--session-id", "verify", "--agent-id", "reviewer", "--thinking", "medium"]
+    options += ["--image-input", "--file-input"]
+    args = cli_args("openclaw", ws, *options, executable=gateway_executable(ws, "openclaw"))
+    async with Server(ws, args) as server, client_for(server) as client:
+        async with check("openclaw: an image and a text file arrive in order and are removed"):
+            card = await expect_card(client, streaming=False)
+            images = ["image/png", "image/jpeg", "image/webp", "image/gif"]
+            expect(card["defaultInputModes"][:5] == ["text", *images], "wrong input modes")
+            expected = f"previous: none\n\n.png:{png_block[2]} .csv:{_digest(text)}"
+            await expect_reply(client, [png, {"text": "inspect"}, csv], expected)
+            expect(not list(ws.cwd.glob(".a2a-*")), "files left behind")
+
+
 SCENARIOS = {
     "antigravity": scenario_antigravity,
     "claude": scenario_claude,
@@ -704,6 +725,7 @@ SCENARIOS = {
     "omp": scenario_omp,
     "dsh": scenario_dsh,
     "dsh-headless": scenario_dsh_headless,
+    "openclaw": scenario_openclaw,
     "codex": scenario_codex,
 }
 

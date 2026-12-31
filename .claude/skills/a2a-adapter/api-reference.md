@@ -152,6 +152,8 @@ adapter = OpenClawAdapter(
     env_vars=None,            # Extra environment variables
     media_output=False,       # Return attached media as A2A URL parts
     local=False,              # True: run without OpenClaw's Gateway
+    image_input=False,        # Accept inline images next to text; needs [images]
+    image_mime_types=None,    # Subset of the image types; needs image_input=True
     file_input=False,         # Accept inline text files next to text
     file_mime_types=None,     # Subset of the text types; needs file_input=True
 )
@@ -164,7 +166,7 @@ The prompt goes to OpenClaw on stdin (`openclaw agent --message-file`), so it ne
 
 With `media_output=True`, `invoke()` returns `list[Part]` when the reply attaches media: text parts and `Part(url=..., media_type=...)` in reply order, each reference once. Only public `https` URLs are sent. Local paths, other schemes, URLs with credentials and local or private hosts are skipped and logged as counts. A reply with nothing but unsendable media fails: with OpenClaw's top-level `message` as a `RuntimeError` (generic error to the client), otherwise as a `UserFacingError`. The Agent Card adds the media types to its output modes only when this is enabled.
 
-`file_input=True` (CLI: `--file-input`, `--file-mime-type`) accepts the text files of Antigravity below, with the same storage and limits, next to nonblank text; no PDFs. It is off by default and for trusted clients only. The agent opens the files itself: OpenClaw must run on this machine as the same user, without a sandbox, and `working_directory` should be the workspace that `openclaw agents list` shows for the agent. The adapter cannot check that; a wrong setup shows only in the agent's answer, so test it with one message. The files are gone once the `openclaw` command has ended. For a message with files the timeout includes the wait for earlier messages, and a failure only says "OpenClaw file request failed" in the log. This follows the source of OpenClaw 2026.12.25 and is tested with a fake CLI only, not with the real one.
+`file_input=True` (CLI: `--file-input`, `--file-mime-type`) accepts the text files of Antigravity below, with the same storage and limits, next to nonblank text; no PDFs. `image_input=True` (CLI: `--image-input`, `--image-mime-type`) accepts static PNG, JPEG, WebP and GIF the same way; it needs `[images]` and a model that takes images. Both are off by default and for trusted clients only. The agent opens the files itself: OpenClaw must run on this machine as the same user, without a sandbox, and `working_directory` should be the workspace that `openclaw agents list` shows for the agent. The adapter cannot check that; a wrong setup shows only in the agent's answer, so test it with one message. The files are gone once the `openclaw` command has ended. For a message with files the timeout includes the wait for earlier messages, and a failure only says "OpenClaw file request failed" in the log. This follows the source of OpenClaw 2026.12.25 and is tested with a fake CLI only, not with the real one.
 
 ### Local coding-agent adapters
 
@@ -279,7 +281,7 @@ only restrict printing or copying. If the model refuses a file, the task fails a
 the conversation's next message starts without the earlier history.
 
 **Native image input** (optional `a2a-adapter[images]`) is available in
-`AntigravityAdapter` (see above), `DeepSeekHarnessHeadlessAdapter` (see below), `ClaudeCodeAdapter`, `CodexAdapter`, `PiAdapter`,
+`AntigravityAdapter` (see above), `OpenClawAdapter` (see above), `DeepSeekHarnessHeadlessAdapter` (see below), `ClaudeCodeAdapter`, `CodexAdapter`, `PiAdapter`,
 `OmpAdapter` and `DeepSeekHarnessAdapter` (also requires `[deepseek-harness]` and the route below):
 `image_input=True, image_mime_types=["image/png"]` on the constructor or
 `--image-input --image-mime-type image/png` on the corresponding CLI.
@@ -438,7 +440,7 @@ Run it from the project directory the agent should work in. Options before `--` 
 
 | Server option | Default | Purpose |
 |---|---|---|
-| `--cwd` | current directory | Directory the agent works in (OpenClaw works in its own workspace; with `--file-input`, set `--cwd` to it) |
+| `--cwd` | current directory | Directory the agent works in (OpenClaw works in its own workspace; with `--file-input` or `--image-input`, set `--cwd` to it) |
 | `--host` / `--port` | `127.0.0.1` / `9000` | Bind address; `--host 0.0.0.0` with `--auth-token` accepts remote connections |
 | `--auth-token` | none, or `$A2A_AUTH_TOKEN` | Require `Authorization: Bearer <token>` on every request except the Agent Card |
 | `--expose-error-details` | off | Send exception text to clients, for local debugging only |
@@ -457,7 +459,7 @@ Run it from the project directory the agent should work in. Options before `--` 
 Agent-specific options:
 - **`openclaw`:** `--local` (run without OpenClaw's Gateway, one message at a time), `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
 - **`antigravity`, `claude`:** `--file-input` (accept inline PDFs and text files), `--file-mime-type` (restrict it to a type; repeatable).
-- **`antigravity`:** `--image-input` (accept inline images), `--image-mime-type` (restrict it to a type; repeatable).
+- **`antigravity`, `openclaw`:** `--image-input` (accept inline images), `--image-mime-type` (restrict it to a type; repeatable).
 - **`codex`, `dsh`, `omp`, `openclaw`, `pi`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
 - **`antigravity`, `claude`, `codex`, `dsh`, `omp`, `pi`:** `--file-output` (return files from a private folder; requires write access).
 - **`pi`:** `--session-id` (one fixed session for one conversation; default: a session per conversation), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.

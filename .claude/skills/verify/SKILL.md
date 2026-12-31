@@ -35,8 +35,8 @@ resumed turns, path reuse on stale retry, and cleanup after success, failure,
 timeout and cancellation. It checks that debug logs expose neither image
 data nor temporary paths. The `antigravity` scenario checks images, a PDF and a
 text file in one message by order and digest, resume, rejection before `agy`
-starts, and cleanup and log privacy. The `dsh-headless` scenario checks an image and a
-text file in one message by order and digest, and cleanup. Missing image codecs fail the check. The core job uses
+starts, and cleanup and log privacy. The `dsh-headless` and `openclaw` scenarios check an
+image and a text file in one message by order and digest, and cleanup. Missing image codecs fail the check. The core job uses
 `uv sync --locked` without extras and checks that enabling images without
 Pillow gives installation instructions.
 

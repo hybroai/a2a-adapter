@@ -233,12 +233,11 @@ def test_codex_cli_does_not_treat_native_values_as_image_flags(tmp_path):
     assert serve.call_args.args[0].cli_args == native
 
 
-@pytest.mark.parametrize("flag", ["--image-input", "--image-mime-type=image/png"])
-def test_openclaw_rejects_image_flags(tmp_path, flag, capsys):
-    with patch("a2a_adapter.cli.serve_agent") as serve, pytest.raises(SystemExit, match="2"):
-        main(["openclaw", "--cwd", str(tmp_path), flag])
-    serve.assert_not_called()
-    assert "unrecognized arguments" in capsys.readouterr().err
+def test_openclaw_cli_image_input(tmp_path):
+    flags = ["--image-input", "--image-mime-type=image/png"]
+    with patch("a2a_adapter.cli.serve_agent") as serve:
+        main(["openclaw", "--cwd", str(tmp_path), *flags])
+    assert serve.call_args.args[0].get_metadata().input_modes == ["text", "image/png"]
 
 
 @pytest.mark.parametrize("agent", ["pi", "omp"])

@@ -372,11 +372,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "openclaw",
         help="Serve OpenClaw over A2A",
         description=(
-            "--file-input needs an OpenClaw on this machine whose agent can read files in --cwd."
+            "--file-input and --image-input need an OpenClaw on this machine whose agent can "
+            "read files in --cwd."
         ),
         add_help=False,
     )
     _add_server_options(openclaw_parser)
+    _add_image_options(openclaw_parser)
     _add_file_options(openclaw_parser, "inline text files next to a text prompt", FILE_SUFFIXES)
     openclaw_parser.add_argument("--session-id")
     openclaw_parser.add_argument("--agent-id")
@@ -677,6 +679,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 skills=skills,
                 media_output=args.media_output,
                 local=args.local,
+                **_image_options(args),
                 **_file_options(args),
             )
         except ValueError as error:
