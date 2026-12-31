@@ -766,7 +766,9 @@ class BaseA2AAdapter(ABC):
             weakref.WeakKeyDictionary()
         )
         self._owned_turns: dict[str, asyncio.Task[None]] = {}
-        self._closing = False
+        # How often the adapter was stopped (close, Ctrl+C): a run whose spawn sees it
+        # change is stopped too. Later runs may go on, so a flag would miss the next stop.
+        self._closing = 0
         self._cancelled_tasks: set[str] = set()
         self._killed_tasks: set[str] = set()
 
@@ -994,11 +996,15 @@ class BaseA2AAdapter(ABC):
 
         Called from the server's signal handler on Ctrl+C, so it does no
         awaiting and clears no state; in-flight requests then fail promptly
-        and ``close()`` does the rest. With ``_stop_grace`` the CLIs get a
-        SIGTERM now and the SIGKILL after it. No-op for non-CLI adapters.
+        and ``close()`` does the rest. A CLI that is just starting is killed
+        once its spawn returns, and new prepared turns are refused; one that
+        is still being prepared is not stopped here and may start its CLI.
+        With ``_stop_grace`` the CLIs get a SIGTERM now and the SIGKILL after
+        it. No-op for non-CLI adapters.
         """
         if not getattr(self, "_cli_runtime_enabled", False):
             return
+        self._closing += 1
         procs = list(self._active_processes.values())
         try:
             loop = asyncio.get_running_loop() if self._stop_grace else None
@@ -1021,7 +1027,7 @@ class BaseA2AAdapter(ABC):
         if not getattr(self, "_cli_runtime_enabled", False):
             return
 
-        self._closing = True
+        self._closing += 1
         if self._owned_turns:
             await self._stop_turns(list(self._owned_turns.values()))
         active = list(self._active_processes.items())
@@ -1068,6 +1074,7 @@ class BaseA2AAdapter(ABC):
         cap. The caller keeps any transient identity (for the per-context
         lock and the task-id fallback) separate from this key.
         """
+        stops = self._closing
         # 1. Cancel check
         if task_id in self._cancelled_tasks:
             self._cancelled_tasks.discard(task_id)
@@ -1086,7 +1093,6 @@ class BaseA2AAdapter(ABC):
         if deadline is not None and asyncio.get_running_loop().time() >= deadline:
             raise AgentTimeoutError(f"Command timed out after {self.timeout} seconds")
         spawn = _spawn_owned if deadline is not None or build_command is not None else _spawn_cli
-        was_closed = self._closing
         try:
             proc = await spawn(
                 create_subprocess_exec,
@@ -1115,7 +1121,7 @@ class BaseA2AAdapter(ABC):
         aborted = False
         try:
             try:
-                if self._closing and not was_closed:  # while the CLI was starting
+                if self._closing != stops:  # while the CLI was starting
                     raise RuntimeError(f"{type(self).__name__} is closed")
                 if deadline is not None and asyncio.get_running_loop().time() >= deadline:
                     raise asyncio.TimeoutError
@@ -1327,6 +1333,7 @@ class BaseA2AAdapter(ABC):
         ``context_key=None`` is context-free, as in :meth:`_run_subprocess`:
         no saved session is resumed and the returned session is not stored.
         """
+        stops = self._closing
         # 1. Cancel check
         if task_id in self._cancelled_tasks:
             self._cancelled_tasks.discard(task_id)
@@ -1414,6 +1421,8 @@ class BaseA2AAdapter(ABC):
         stale = False
 
         try:
+            if self._closing != stops:  # while the CLI was starting
+                raise RuntimeError(f"{type(self).__name__} is closed")
             assert proc.stdout is not None
             while True:
                 async with asyncio.timeout(_remaining()):

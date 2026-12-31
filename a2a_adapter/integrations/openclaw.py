@@ -536,17 +536,9 @@ class OpenClawAdapter(BaseA2AAdapter):
         task_id = context.task_id if context else key
         # No session ID is empty, so "" is one lock for all local turns.
         async with self._get_context_lock("" if self.local else key):
-            if self._closing:
+            if self._closing:  # each stopped turn frees the lock for a waiting message
                 raise RuntimeError("OpenClawAdapter is closed")
             return await self._run_subprocess(key, task_id, user_input=user_input)
-
-    def kill_children_now(self) -> None:
-        """Stop every running turn, and let no waiting message start another.
-
-        The server drains after Ctrl+C, and each stopped turn frees its lock.
-        """
-        self._closing = True
-        super().kill_children_now()
 
     def get_metadata(self) -> AdapterMetadata:
         """Return adapter metadata for AgentCard generation."""
