@@ -725,8 +725,8 @@ class BaseA2AAdapter(ABC):
         """Whether a message with raw or url parts is refused before a task exists.
 
         The built-in adapters that pass the agent only the text set it as a class
-        attribute (n8n: unless its option for files is on); here
-        it covers the adapters with image input, while that and their option for
+        attribute (n8n and headless DeepSeek Harness: unless an option for files is on);
+        here it covers the adapters with image input, while that and their option for
         files (``_file_types``) are off. A custom adapter can read the parts from
         kwargs["context"].message, and a subclass of a built-in that does so sets
         it to False as a class attribute.
@@ -1060,6 +1060,7 @@ class BaseA2AAdapter(ABC):
         build_command: Callable[[], CommandResult] | None = None,
         retry_if: Callable[[str, str], bool] | None = None,
         before_retry: Callable[[], Awaitable[None]] | None = None,
+        allow_empty_text: bool = False,
         deadline: float | None = None,
     ) -> str | list[Part]:
         """Template: spawn CLI subprocess with full lifecycle management.
@@ -1182,7 +1183,13 @@ class BaseA2AAdapter(ABC):
                 )
             if stale:
                 return await self._retry_without_resume(
-                    context_key, task_id, user_input, deadline, build_command, before_retry
+                    context_key,
+                    task_id,
+                    user_input,
+                    deadline,
+                    build_command,
+                    before_retry,
+                    allow_empty_text,
                 )
 
         # 7. Non-zero exit — prefer the CLI's structured error over stderr noise
@@ -1192,8 +1199,9 @@ class BaseA2AAdapter(ABC):
             detail = self._extract_error(stdout_text) or stderr_text or "(no stderr)"
             raise RuntimeError(f"Command failed with exit code {proc.returncode}: {detail}")
 
+        # An adapter collecting files checks for an empty reply after collection.
         output_text = self._select_invoke_output(stdout_text, stderr_text)
-        if not output_text.strip():
+        if not output_text.strip() and not allow_empty_text:
             raise RuntimeError("Command returned empty output")
 
         # 8. Parse (subclass hook). A CLI may exit 0 and report the missing
@@ -1203,7 +1211,13 @@ class BaseA2AAdapter(ABC):
         except Exception:
             if retryable and build_command is None and is_stale(stdout_text, stderr_text):
                 return await self._retry_without_resume(
-                    context_key, task_id, user_input, deadline, build_command, before_retry
+                    context_key,
+                    task_id,
+                    user_input,
+                    deadline,
+                    build_command,
+                    before_retry,
+                    allow_empty_text,
                 )
             raise
 
@@ -1221,6 +1235,7 @@ class BaseA2AAdapter(ABC):
         deadline: float | None,
         build_command: Callable[[], CommandResult] | None,
         before_retry: Callable[[], Awaitable[None]] | None,
+        allow_empty_text: bool,
     ) -> str | list[Part]:
         self._forget_stale_session(context_key)
         if before_retry is not None:
@@ -1231,6 +1246,7 @@ class BaseA2AAdapter(ABC):
             user_input=user_input,
             allow_retry=False,
             build_command=build_command,
+            allow_empty_text=allow_empty_text,
             deadline=deadline,
         )
 

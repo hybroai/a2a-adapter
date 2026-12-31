@@ -9,12 +9,36 @@ is a fresh dsh session and ``context_id`` carries no history. Prefer
 per conversation.
 """
 
+import asyncio
+import math
 import os
 import uuid
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import aclosing, nullcontext
 from typing import Any
 
-from ..base_adapter import AdapterMetadata, BaseA2AAdapter, CommandResult, ParseResult
+from .._file_input import (
+    FILE_SUFFIXES,
+    _in_worker,
+    prompt_with_files,
+    read_files,
+    staged_files,
+)
+from .._file_output import OUTPUT_TYPES, Outbox, outbox
+from .._image_input import (
+    ImageInputPolicy,
+    allowed_types,
+    has_attachments,
+    message_text_for_images,
+)
+from ..base_adapter import (
+    AdapterMetadata,
+    AgentMessages,
+    BaseA2AAdapter,
+    CommandResult,
+    ParseResult,
+)
+from ..exceptions import CancelledByAdapterError, UserFacingError
 from .deepseek_harness import _INSTALL_COMMANDS, DeepSeekHarnessAdapter
 
 
@@ -34,6 +58,28 @@ class DeepSeekHarnessHeadlessAdapter(BaseA2AAdapter):
     runtime executable itself as ``dsh_path`` there. On POSIX the whole
     process group is killed, so this does not apply.
 
+    The CLI takes only text, so files go through private, git-ignored
+    folders in ``working_dir``, named in the prompt and removed after the
+    turn. That follows the source of dsh 0.2.1rc2 and is tested with a fake
+    CLI only, not with the real one.
+
+    Args:
+        image_input: Accept static inline images next to a text prompt.
+            Requires the ``images`` extra and a model that takes images,
+            such as dsh's default ``deepseek-flash``; the adapter cannot
+            check the model.
+        image_mime_types: Optional subset of PNG, JPEG, WebP and GIF.
+            Requires ``image_input=True``.
+        file_input: Accept inline text files next to a text prompt. Only
+            enable it for clients you trust: a file can hold instructions
+            the agent follows.
+        file_mime_types: Optional subset of the supported text types.
+            Requires ``file_input=True``.
+        file_output: Return files dsh puts in the turn's outbox. dsh needs
+            write access in ``working_dir``, as its default permission mode
+            gives. Only enable it for clients you trust: dsh can copy any
+            file it can read.
+
     Example::
 
         from a2a_adapter import DeepSeekHarnessHeadlessAdapter, serve_agent
@@ -43,6 +89,8 @@ class DeepSeekHarnessHeadlessAdapter(BaseA2AAdapter):
     """
 
     _rejects_attachments = True
+    # dsh starts each shell command in a session of its own (0.2.1rc2).
+    _kill_detached_descendants = True
 
     def __init__(
         self,
@@ -58,9 +106,33 @@ class DeepSeekHarnessHeadlessAdapter(BaseA2AAdapter):
         agent_provider: dict | None = None,
         documentation_url: str | None = None,
         icon_url: str | None = None,
+        *,
+        image_input: bool = False,
+        image_mime_types: Sequence[str] | None = None,
+        file_input: bool = False,
+        file_mime_types: Sequence[str] | None = None,
+        file_output: bool = False,
     ) -> None:
         if isinstance(cli_args, str):
             raise TypeError("cli_args must be a sequence of arguments, not a string")
+        policy = ImageInputPolicy(image_input, image_mime_types)
+        self._file_types = allowed_types("file", file_input, file_mime_types, FILE_SUFFIXES)
+        if image_input and not working_dir:
+            raise ValueError("image_input requires a working_dir.")
+        if file_input and not working_dir:
+            raise ValueError("file_input requires a working_dir.")
+        if not isinstance(file_output, bool):
+            raise ValueError("file_output must be a boolean.")
+        if file_output and not working_dir:
+            raise ValueError("file_output requires a working_dir.")
+        self.file_output = file_output
+        self._input_types = (*policy.mime_types, *self._file_types)
+        if self._input_types:
+            # Only now: with a policy, the server refuses a card that lists image types,
+            # and a subclass that reads the files itself may have one.
+            self._image_policy = policy
+            self._rejects_attachments = False
+        self._decode_lock = asyncio.Lock()
         super().__init__(working_dir=working_dir, timeout=timeout, env_vars=env_vars)
         env_home = self.env_vars.get("DSH_HOME", "").strip()
         if env_home:
@@ -85,15 +157,88 @@ class DeepSeekHarnessHeadlessAdapter(BaseA2AAdapter):
     # ──── Public Interface ────
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any) -> str:
-        if not user_input.strip():
-            raise ValueError("DeepSeek Harness headless needs a non-empty task")
         context = kwargs.get("context")
+        attached = self._input_types and has_attachments(context)
+        if attached:
+            user_input = message_text_for_images(context)
+            if not user_input.strip():
+                kind = "files" if self._file_types else "images"
+                raise UserFacingError(f"DeepSeek Harness requires a text prompt alongside {kind}.")
+        elif not user_input.strip():
+            raise ValueError("DeepSeek Harness headless needs a non-empty task")
         key = context_id or "_default"
         # Turns share no state and take no lock, so concurrent calls without
         # a context need their own ids to stay cancellable.
         task_id = context.task_id if context else uuid.uuid4().hex
+        if attached or self.file_output:
+            turn = self._owned_stream(
+                task_id,
+                lambda _deadline: self._file_turn(
+                    context if attached else None, user_input, key, task_id
+                ),
+            )
+            async with aclosing(turn):
+                return await anext(turn)
         os.makedirs(self.env_vars["DSH_HOME"], exist_ok=True)
         return await self._run_subprocess(key, task_id, user_input=user_input)
+
+    async def _file_turn(
+        self, attachments: Any, text: str, key: str, task_id: str
+    ) -> AsyncGenerator[str, None]:
+        try:
+            files = []
+            if attachments is not None:
+                async with self._decode_lock:  # decode one message's images at a time
+                    files = await _in_worker(
+                        lambda: read_files(attachments, self._image_policy, self._file_types)
+                    )
+            # Leaving these kills and reaps dsh and its commands, then removes the folders.
+            async with (
+                staged_files(files, self.working_dir) if files else nullcontext([]) as paths,
+                outbox(self.working_dir) if self.file_output else nullcontext() as box,
+            ):
+                answer = await self._run_with_folders(text, paths, box, key, task_id)
+        except (CancelledByAdapterError, UserFacingError):
+            raise
+        except Exception:
+            if attachments is None:
+                raise
+            # dsh prints its reasoning on stderr: that, or an OSError, can quote a file or path.
+            raise UserFacingError(
+                "DeepSeek Harness could not process the attached files."
+            ) from None
+        yield answer
+
+    async def _run_with_folders(
+        self, text: str, paths: list[str], box: Outbox | None, key: str, task_id: str
+    ) -> str:
+        prompt = text
+        if paths:
+            # Absolute, since the agent has a tool that changes its working directory.
+            prompt = prompt_with_files(
+                text, [os.path.abspath(os.path.join(self.working_dir, path)) for path in paths]
+            )
+        if box is not None:
+            prompt += box.absolute_instruction
+        os.makedirs(self.env_vars["DSH_HOME"], exist_ok=True)
+        reply = await self._run_subprocess(
+            key,
+            task_id,
+            user_input=prompt,
+            # Keeps dsh's stderr out of the error that _file_turn replaces, too.
+            build_command=(lambda: self._build_command(prompt, key)) if paths else None,
+            allow_empty_text=box is not None,
+            # Only _owned_stream times this turn: a second timer could cut short the wait
+            # for dsh's exit, and the folders would go before dsh.
+            deadline=math.inf,
+        )
+        if box is None:
+            return reply
+        files, note = await box.collect()
+        if not (reply or files or note):
+            raise RuntimeError("DeepSeek Harness returned no visible output")
+        messages = ["\n\n".join(filter(None, (reply, note)))] if reply or note else []
+        return AgentMessages(*messages, files=files)
 
     def supports_streaming(self) -> bool:
         return False
@@ -102,6 +247,8 @@ class DeepSeekHarnessHeadlessAdapter(BaseA2AAdapter):
         return AdapterMetadata(
             name=self._name or "DeepSeek Harness (headless)",
             description=self._description or "DeepSeek Harness coding agent, one task per request",
+            input_modes=["text", *self._input_types],
+            output_modes=["text", *OUTPUT_TYPES] if self.file_output else ["text"],
             streaming=False,
             skills=self._skills,
             provider=self._agent_provider,

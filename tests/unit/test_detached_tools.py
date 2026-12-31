@@ -1,8 +1,8 @@
 """A stop must reach commands that the agent runs in a session of their own.
 
-claude 2.1.336, codex 0.162.1 and pi 1.10.0 start each shell command outside
-their own process group, so killing that group alone leaves it running. The
-fakes here do the same.
+claude 2.1.336, codex 0.162.1, pi 1.10.0 and headless dsh 0.2.1rc2 start each
+shell command outside their own process group, so killing that group alone leaves
+it running. The fakes here do the same.
 """
 
 import asyncio
@@ -16,7 +16,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from a2a_adapter import ClaudeCodeAdapter, CodexAdapter, PiAdapter
+from a2a_adapter import (
+    ClaudeCodeAdapter,
+    CodexAdapter,
+    DeepSeekHarnessHeadlessAdapter,
+    PiAdapter,
+)
 from a2a_adapter.exceptions import AgentTimeoutError, CancelledByAdapterError
 from a2a_adapter.integrations.pi import PiTurnTimeoutError
 from tests.e2e.harness import FAKE_AGENT
@@ -86,12 +91,46 @@ class _Pi:
         return [*self._fake.pids, child] if child else []
 
 
+class _DshHeadless:
+    """Headless dsh with a command that has its own output, or that holds dsh's pipes."""
+
+    prompt = "go"
+
+    def __init__(self, tmp_path: Path, *, holds_pipes: bool) -> None:
+        self._cwd = tmp_path
+        self._pids = tmp_path / "pids.json"
+        output = "None" if holds_pipes else "subprocess.DEVNULL"
+        self._cli = tmp_path / "cli"
+        self._cli.write_text(f"""#!{sys.executable}
+import json, os, subprocess, time
+tool = subprocess.Popen(["sleep", "30"], stdout={output}, stderr={output}, start_new_session=True)
+with open("pids.tmp", "w") as f:
+    json.dump([os.getpid(), tool.pid], f)
+os.replace("pids.tmp", "pids.json")
+time.sleep(30)
+""")
+        self._cli.chmod(0o755)
+
+    def adapter(self, timeout: float):
+        return DeepSeekHarnessHeadlessAdapter(
+            working_dir=str(self._cwd),
+            dsh_path=str(self._cli),
+            dsh_home=str(self._cwd / "home"),
+            timeout=timeout,
+        )
+
+    def pids(self) -> list[int]:
+        return json.loads(self._pids.read_text()) if self._pids.exists() else []
+
+
 @pytest.fixture
 def agent(name, tmp_path):
     if name == "claude":
         agent = _OneShot(ClaudeCodeAdapter, "claude_path", tmp_path)
     elif name == "codex":
         agent = _OneShot(CodexAdapter, "codex_path", tmp_path)
+    elif name.startswith("dsh-headless"):
+        agent = _DshHeadless(tmp_path, holds_pipes=name.endswith("pipes"))
     else:
         agent = _Pi(tmp_path)
     yield agent
@@ -114,6 +153,8 @@ async def _run(adapter, path: str, prompt: str) -> None:
         ("claude", "invoke"),
         ("claude", "stream"),
         ("codex", "invoke"),  # it does not stream
+        ("dsh-headless", "invoke"),  # nor does it
+        ("dsh-headless-pipes", "invoke"),
         ("pi", "invoke"),
         ("pi", "stream"),
     ],
@@ -147,6 +188,8 @@ async def test_a_stop_kills_a_command_in_its_own_session(agent, path, stop):
         assert await wait_dead(tool), f"the agent's command survived {stop}"
         for pid in pids:
             assert await wait_dead(pid), f"{pid} of {pids} survived {stop}"
+        ended, _ = await asyncio.wait({run}, timeout=5)
+        assert ended, f"the turn went on after {stop}"
     finally:
         await cancel_and_wait(run)
         await asyncio.wait_for(adapter.close(), 5)
