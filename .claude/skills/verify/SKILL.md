@@ -57,6 +57,7 @@ uv run --isolated --extra dev --extra images --with 'deepseek-harness-sdk==0.2.1
 | `omp`, `pi` | Persistent RPC processes across turns |
 | `antigravity`, `openclaw`, `dsh-headless` | Agent-specific CLI protocols |
 | `dsh` | DeepSeek Harness SDK double (`-k dsh` also selects headless) |
+| `openclaw-files` | OpenClaw with text files on, through a fake CLI (`-k openclaw` also selects it) |
 | `dsh-headless-files` | Headless dsh with file input and output on, through a fake CLI |
 | `n8n`, `ollama` | Local webhook and chat HTTP servers |
 | `timeout`, `auth`, `sigterm`, `input-required` | Shared deadlines, bearer auth, streams that finish after SIGTERM and task resumption |

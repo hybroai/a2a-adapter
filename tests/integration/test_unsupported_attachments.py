@@ -68,6 +68,21 @@ UNSUPPORTED = {
     "pi": lambda path: PiAdapter(working_dir=path),
 }
 
+# Text files on. State is created when the agent first runs, so a refused message leaves none.
+TEXT_FILES = {
+    "Antigravity": lambda path: AntigravityAdapter(
+        path, file_input=True, session_store_path=f"{path}/state"
+    ),
+    "Codex": lambda path: CodexAdapter(path, file_input=True, session_store_path=f"{path}/state"),
+    "DeepSeek Harness": lambda path: DeepSeekHarnessAdapter(
+        path, file_input=True, dsh_home=f"{path}/state"
+    ),
+    "DeepSeek Harness headless": lambda path: DeepSeekHarnessHeadlessAdapter(
+        path, file_input=True, dsh_home=f"{path}/state"
+    ),
+    "OpenClaw": lambda path: OpenClawAdapter(working_directory=path, file_input=True),
+}
+
 
 @pytest.fixture
 async def serve():
@@ -144,12 +159,9 @@ async def test_file_is_refused_before_a_task_exists(serve, monkeypatch, tmp_path
     ],
     ids=["url", "type", "oversized", "file only"],
 )
-@pytest.mark.parametrize(
-    "adapter_type",
-    [AntigravityAdapter, CodexAdapter, DeepSeekHarnessAdapter, DeepSeekHarnessHeadlessAdapter],
-)
+@pytest.mark.parametrize("name", TEXT_FILES)
 async def test_enabled_text_files_tell_the_client_why(
-    serve, monkeypatch, tmp_path, adapter_type, parts, error
+    serve, monkeypatch, tmp_path, name, parts, error
 ):
     spawns = []
 
@@ -158,11 +170,8 @@ async def test_enabled_text_files_tell_the_client_why(
         raise OSError("no agent here")
 
     monkeypatch.setattr("a2a_adapter.base_adapter.create_subprocess_exec", spawn)
-    # Created when the agent first runs, so it must not exist afterwards either.
-    dsh = adapter_type in (DeepSeekHarnessAdapter, DeepSeekHarnessHeadlessAdapter)
-    state = "dsh_home" if dsh else "session_store_path"
-    adapter = adapter_type(str(tmp_path), file_input=True, **{state: f"{tmp_path}/state"})
-    error = error.format(agent="DeepSeek Harness" if dsh else adapter.get_metadata().name)
+    adapter = TEXT_FILES[name](str(tmp_path))
+    error = error.format(agent=name.removesuffix(" headless"))
     client = await serve(adapter)
     for streaming in (False, True) if adapter.supports_streaming() else (False,):
         status = await _final(client, parts, streaming)

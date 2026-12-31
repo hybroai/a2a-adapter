@@ -39,6 +39,7 @@ from .gateways import (
     scenario_dsh_headless,
     scenario_dsh_headless_files,
     scenario_openclaw,
+    scenario_openclaw_files,
 )
 from .harness import (
     CARD_PATH,
@@ -892,6 +893,7 @@ SCENARIOS = {
     "rpc-file-output": scenario_rpc_file_output,
     "antigravity": scenario_antigravity,
     "openclaw": scenario_openclaw,
+    "openclaw-files": scenario_openclaw_files,
     "dsh": scenario_dsh,
     "dsh-files": scenario_dsh_files,
     "dsh-file-output": scenario_dsh_file_output,

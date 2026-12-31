@@ -37,14 +37,16 @@ OpenClaw's Gateway. Start it, or start this server with --local."
 
 The agent works in the Gateway's process, so it uses the workspace and
 environment configured there. `--cwd`, `working_directory` and `env_vars`
-only apply to the `openclaw` command that passes the message on.
+only apply to the `openclaw` command that passes the message on. With
+[text files](#text-files), `--cwd` is also where they are saved, and should be the
+agent's workspace.
 
 With `--local` (`OpenClawAdapter(local=True)`) that command runs the message
 itself. Use it when you have no Gateway. OpenClaw allows one such run at a
 time and none next to a Gateway:
 
 - Messages wait for each other, also those of different conversations. The
-  wait does not count toward `--timeout`.
+  wait does not count toward `--timeout`, except for a message with files.
 - While a Gateway or another `openclaw agent --local` runs, tasks fail with
   "OpenClaw refused a --local run, usually because its Gateway or another
   OpenClaw command is running. Stop it, or start this server without
@@ -69,6 +71,14 @@ can go on in the Gateway in these cases:
 
 With `--local`, the command and everything it started are killed at once.
 
+[Files](#text-files) exist only until the `openclaw` command has ended. Work
+that goes on after that, in the cases above, after the command lost its
+connection to the Gateway, or in subagents and background commands the agent
+left running, no longer finds them.
+
+For a message with files, `--timeout` also covers the wait for earlier messages
+of the conversation (with `--local`, of all conversations).
+
 ## Sessions
 
 Each A2A context gets its own OpenClaw session. When the context id is
@@ -88,6 +98,90 @@ cases:
 
 The old history stays on disk, unused, because it may mix several
 conversations.
+
+## Text files
+
+File input is off by default. With `--file-input`, a message can carry text
+files next to its text:
+
+```bash
+openclaw agents list   # shows the workspace of each agent
+a2a-adapter openclaw --file-input --cwd ~/.openclaw/workspace --name "OpenClaw"
+a2a-adapter openclaw --file-input --file-mime-type text/csv --cwd ~/.openclaw/workspace --name "OpenClaw"
+```
+
+Without `--name` the Agent Card would say "OpenClaw (workspace)". The same in
+Python, and the parts an A2A client would send:
+
+```python
+from pathlib import Path
+from a2a.types import Part
+from a2a_adapter import OpenClawAdapter
+
+adapter = OpenClawAdapter(
+    working_directory=str(Path("~/.openclaw/workspace").expanduser()), file_input=True
+)
+parts = [
+    Part(text="Which day had the most errors?"),
+    Part(raw=Path("errors.csv").read_bytes(), media_type="text/csv"),
+]
+```
+
+**Not checked with the real agent.** This follows the source of OpenClaw
+2026.12.25 and is tested with a fake CLI only, not with the real one.
+
+`openclaw agent` takes only text. So for each message with files the adapter saves
+them in a new private folder, `.a2a-files-<random>`, in `--cwd`, adds their absolute
+paths to the prompt, and removes the folder when the command has ended, also after
+an error, cancel or timeout. Git ignores the folder. The agent opens the files with
+its own tools.
+
+Types and limits are those of [Codex text files](codex.md#text-files): text,
+Markdown, CSV, JSON, logs, diffs and patches, at most 10 files, 3 MiB each and
+16 MiB in total. The message must include nonblank text. The agent does not see
+your filenames, so refer to files by their order ("the second file"). PDFs are not
+supported.
+
+**What OpenClaw needs.** The adapter cannot check any of this:
+
+- The Gateway runs on the same machine and as the same user as the adapter: only
+  that user can read the files.
+- The agent is not sandboxed.
+- `--cwd` is the workspace of the agent you serve, and the server can write there.
+  By its source, OpenClaw reads files elsewhere too, but not for an agent that is limited to its
+  workspace (`tools.fs.workspaceOnly` or a permission mode). On macOS, a Gateway
+  that runs as a background service may have no access to folders such as
+  `~/Documents`.
+- The agent has a tool that can read files. In OpenClaw's built-in runtime that is
+  `read`, which the `messaging` and `minimal` tool profiles leave out. A Codex
+  runtime uses its own shell instead, which a sandbox or a restricted tool policy
+  turns off.
+
+If one of these is missing, the task can still complete: the prompt asks the agent to
+say when it cannot read a file, and only its answer shows the problem. So test your
+setup with one message: attach a small file that holds a made-up word, and ask for
+the word.
+
+Before you turn this on:
+
+- **Trusted clients only.** A file can hold instructions the agent follows, and
+  OpenClaw agents often have broad access, such as a shell and your messaging
+  accounts.
+- **OpenClaw keeps what the agent read** in its transcript after the files are gone.
+- Other conversations of the agent can see the folder while the message runs.
+- If the server is killed with `kill -9`, or the removal fails, the folder stays in
+  the workspace. Delete `.a2a-files-*` there when no server is running.
+- A reply can name the path of a file: see
+  [How the reply is sent](../server.md#how-the-reply-is-sent).
+- If you supply your own Agent Card, it must not list image types, or the server
+  does not start.
+
+If OpenClaw fails while it works on a message with files, the client gets the generic
+error, and the log only says "OpenClaw file request failed", because OpenClaw's own
+error can quote a file.
+To see that error, send a message without files, or run `openclaw logs --follow` for
+the Gateway's log. "Could not save the files" in the log means that `--cwd` is
+missing or not writable.
 
 ## Media output
 

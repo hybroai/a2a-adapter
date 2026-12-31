@@ -152,6 +152,8 @@ adapter = OpenClawAdapter(
     env_vars=None,            # Extra environment variables
     media_output=False,       # Return attached media as A2A URL parts
     local=False,              # True: run without OpenClaw's Gateway
+    file_input=False,         # Accept inline text files next to text
+    file_mime_types=None,     # Subset of the text types; needs file_input=True
 )
 serve_agent(adapter, host="127.0.0.1", port=9004)  # cancel() stops the turn in the Gateway
 ```
@@ -161,6 +163,8 @@ OpenClaw's Gateway must be running; it runs the turns with its own workspace and
 The prompt goes to OpenClaw on stdin (`openclaw agent --message-file`), so it needs an OpenClaw release with that option.
 
 With `media_output=True`, `invoke()` returns `list[Part]` when the reply attaches media: text parts and `Part(url=..., media_type=...)` in reply order, each reference once. Only public `https` URLs are sent. Local paths, other schemes, URLs with credentials and local or private hosts are skipped and logged as counts. A reply with nothing but unsendable media fails: with OpenClaw's top-level `message` as a `RuntimeError` (generic error to the client), otherwise as a `UserFacingError`. The Agent Card adds the media types to its output modes only when this is enabled.
+
+`file_input=True` (CLI: `--file-input`, `--file-mime-type`) accepts the text files of Antigravity below, with the same storage and limits, next to nonblank text; no PDFs. It is off by default and for trusted clients only. The agent opens the files itself: OpenClaw must run on this machine as the same user, without a sandbox, and `working_directory` should be the workspace that `openclaw agents list` shows for the agent. The adapter cannot check that; a wrong setup shows only in the agent's answer, so test it with one message. The files are gone once the `openclaw` command has ended. For a message with files the timeout includes the wait for earlier messages, and a failure only says "OpenClaw file request failed" in the log. This follows the source of OpenClaw 2026.12.25 and is tested with a fake CLI only, not with the real one.
 
 ### Local coding-agent adapters
 
@@ -434,7 +438,7 @@ Run it from the project directory the agent should work in. Options before `--` 
 
 | Server option | Default | Purpose |
 |---|---|---|
-| `--cwd` | current directory | Directory the agent works in (OpenClaw works in its own workspace) |
+| `--cwd` | current directory | Directory the agent works in (OpenClaw works in its own workspace; with `--file-input`, set `--cwd` to it) |
 | `--host` / `--port` | `127.0.0.1` / `9000` | Bind address; `--host 0.0.0.0` with `--auth-token` accepts remote connections |
 | `--auth-token` | none, or `$A2A_AUTH_TOKEN` | Require `Authorization: Bearer <token>` on every request except the Agent Card |
 | `--expose-error-details` | off | Send exception text to clients, for local debugging only |
@@ -454,7 +458,7 @@ Agent-specific options:
 - **`openclaw`:** `--local` (run without OpenClaw's Gateway, one message at a time), `--agent-id`, `--session-id`, `--thinking` (default `low`), `--media-output` (return attached media as A2A URL parts).
 - **`antigravity`, `claude`:** `--file-input` (accept inline PDFs and text files), `--file-mime-type` (restrict it to a type; repeatable).
 - **`antigravity`:** `--image-input` (accept inline images), `--image-mime-type` (restrict it to a type; repeatable).
-- **`codex`, `dsh`, `omp`, `pi`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
+- **`codex`, `dsh`, `omp`, `openclaw`, `pi`:** `--file-input` (accept inline text files), `--file-mime-type` (restrict it to a type; repeatable).
 - **`antigravity`, `claude`, `codex`, `dsh`, `omp`, `pi`:** `--file-output` (return files from a private folder; requires write access).
 - **`pi`:** `--session-id` (one fixed session for one conversation; default: a session per conversation), `--session-dir`; `A2A_PI_COMMAND` selects a Pi source command.
 - **`omp`:** `--model`, `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`), `--session-dir`; `A2A_OMP_COMMAND` selects an omp source command. Session, mode, approval and provider flags after `--` are rejected (give `--model` as `provider/id`), as are a leading omp subcommand such as `acp` and a second `--`.

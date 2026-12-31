@@ -369,9 +369,15 @@ def _build_parser() -> argparse.ArgumentParser:
     omp_parser.add_argument("--session-dir")
 
     openclaw_parser = subparsers.add_parser(
-        "openclaw", help="Serve OpenClaw over A2A", add_help=False
+        "openclaw",
+        help="Serve OpenClaw over A2A",
+        description=(
+            "--file-input needs an OpenClaw on this machine whose agent can read files in --cwd."
+        ),
+        add_help=False,
     )
     _add_server_options(openclaw_parser)
+    _add_file_options(openclaw_parser, "inline text files next to a text prompt", FILE_SUFFIXES)
     openclaw_parser.add_argument("--session-id")
     openclaw_parser.add_argument("--agent-id")
     openclaw_parser.add_argument("--thinking", choices=sorted(VALID_THINKING_LEVELS), default="low")
@@ -657,20 +663,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(str(error))
     elif args.agent == "openclaw":
         command = shlex.join([args.executable or "openclaw", *agent_args])
-        adapter = OpenClawAdapter(
-            session_id=args.session_id,
-            agent_id=args.agent_id,
-            thinking=args.thinking,
-            timeout=args.timeout,
-            openclaw_path=args.executable or "openclaw",
-            working_directory=working_dir,
-            cli_args=agent_args,
-            name=name,
-            description=description,
-            skills=skills,
-            media_output=args.media_output,
-            local=args.local,
-        )
+        try:
+            adapter = OpenClawAdapter(
+                session_id=args.session_id,
+                agent_id=args.agent_id,
+                thinking=args.thinking,
+                timeout=args.timeout,
+                openclaw_path=args.executable or "openclaw",
+                working_directory=working_dir,
+                cli_args=agent_args,
+                name=name,
+                description=description,
+                skills=skills,
+                media_output=args.media_output,
+                local=args.local,
+                **_file_options(args),
+            )
+        except ValueError as error:
+            parser.error(str(error))
     elif args.agent == "dsh":
         # The SDK is imported on the first request; fail before serving instead.
         if not _dsh_sdk_installed():
