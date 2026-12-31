@@ -43,6 +43,8 @@ class DeepSeekHarnessHeadlessAdapter(BaseA2AAdapter):
     """
 
     _rejects_attachments = True
+    # dsh starts each shell command in a session of its own (0.2.1rc2).
+    _kill_detached_descendants = True
 
     def __init__(
         self,

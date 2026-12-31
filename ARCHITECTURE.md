@@ -126,9 +126,9 @@ cancel, timeout, `close()` and shutdown kill the CLI's whole process group
 (shells, MCP servers, tool processes), not only the direct child, also when the
 CLI itself has already exited and left children in the group. A process
 that moves itself into a new session escapes the group, unless the adapter
-sets `_kill_detached_descendants` (Claude Code, Codex, Antigravity and OpenClaw
-do, since those CLIs start tool commands outside their own group): on a kill it then
-stops the CLI's group, finds its descendants with `ps`, and kills those outside
+sets `_kill_detached_descendants` (Claude Code, Codex, Antigravity, OpenClaw and
+headless DeepSeek Harness do, since those CLIs start tool commands outside their own
+group): on a kill it then stops the CLI's group, finds its descendants with `ps`, and kills those outside
 the group first. A process whose parent has already exited is not found.
 Windows still kills only the direct child.
 

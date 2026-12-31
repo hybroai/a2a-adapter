@@ -360,7 +360,7 @@ async def scenario_dsh_headless(ws: Workspace) -> None:
         async with check("dsh-headless: partial output on error and empty success both fail"):
             await expect_failure(client, "fail")
             await expect_failure(client, "empty")
-        async with check("dsh-headless: cancel stops the CLI and its child"):
+        async with check("dsh-headless: cancel stops the CLI, its child and its tool"):
             await cancel_mid_run(ws, client, "hang", tag="dsh-headless-cancel")
 
 

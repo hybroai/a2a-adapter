@@ -141,10 +141,8 @@ def main() -> int:
         hang_in_gateway()
         return 1
     if prompt == "hang":
-        tag, tools = (
-            ("dsh-headless-cancel", []) if headless else ("openclaw-cancel", [start_tool()])
-        )
-        record_pids(tag, start_child(), *tools)
+        tag = "dsh-headless-cancel" if headless else "openclaw-cancel"
+        record_pids(tag, start_child(), start_tool())
         time.sleep(60)
         return 1
     if headless:
