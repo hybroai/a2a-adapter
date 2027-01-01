@@ -598,8 +598,8 @@ class OpenClawAdapter(BaseA2AAdapter):
                 return await anext(turn)
         # No session ID is empty, so "" is one lock for all local turns.
         # Each stopped turn frees the lock for a waiting message.
-        async with self._hold(self._get_context_lock("" if self.local else key)):
-            return await self._run_subprocess(key, task_id, user_input=user_input)
+        async with self._hold(self._get_context_lock("" if self.local else key)) as stops:
+            return await self._run_subprocess(key, task_id, user_input=user_input, stops=stops)
 
     async def _file_turn(
         self, context: Any, text: str, key: str, task_id: str

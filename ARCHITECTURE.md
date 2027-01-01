@@ -149,12 +149,12 @@ streaming or not, in every adapter built on this runtime. New turns that run und
 Neither reaches every waiting turn: Ctrl+C stops only CLIs, `close()` also the turns
 under `_owned_stream`, and each stopped turn frees a lock for the next one. So the CLI
 adapters check `_check_open()` after each wait (`_hold()` takes the conversation lock
-or the file-check lock and checks) and before they save files; the runtime checks
-right before it starts a CLI, also for a stale-session retry. A turn that waited then
-fails with "`<Adapter>` is closed". `_closing` counts the stops: a text turn compares
-it with the count at its arrival, and hands that on to its retry, so a text message
-sent after `close()` still runs (OpenClaw, Pi and omp refuse it). A custom adapter that
-waits before its run can use the same two methods.
+or the file-check lock and checks) and before they save files or make the output folder;
+the runtime checks right before it starts a CLI, also for a stale-session retry. A turn
+that waited then fails with "`<Adapter>` is closed". `_closing` counts the stops: a text
+turn compares it with the count at its arrival, and hands that on to the runtime and its
+retry, so a text message sent after `close()` still runs (OpenClaw, Pi and omp refuse
+it). A custom adapter that waits before its run can use the same two methods.
 
 `PiAdapter` and `OmpAdapter`, which
 run their own long-lived process, spawn it the same way. Pi gets SIGTERM first

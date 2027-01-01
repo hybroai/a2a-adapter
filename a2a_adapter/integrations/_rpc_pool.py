@@ -215,6 +215,7 @@ class RpcPoolAdapter(BaseA2AAdapter):
                 paths = [os.path.abspath(os.path.join(self.working_dir, name)) for name in names]
                 text = prompt_with_files(text, paths)
             if self.file_output:
+                self._check_open()
                 output.box = await stack.enter_async_context(outbox(self.working_dir))
                 text += output.box.absolute_instruction
             yield text, images, output.deadline

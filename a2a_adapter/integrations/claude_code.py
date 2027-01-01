@@ -212,8 +212,10 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         # resumes and stores as before.
         transient_key = context_id if context_id is not None else uuid.uuid4().hex
         task_id = context.task_id if context else transient_key
-        async with self._hold(self._get_context_lock(transient_key), self._closing):
-            return await self._run_subprocess(context_id, task_id, user_input=user_input)
+        async with self._hold(self._get_context_lock(transient_key), self._closing) as stops:
+            return await self._run_subprocess(
+                context_id, task_id, user_input=user_input, stops=stops
+            )
 
     async def stream(
         self, user_input: str, context_id: str | None = None, **kwargs
@@ -246,9 +248,11 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 for part in files:
                     yield part
             return
-        async with self._hold(lock, self._closing):
+        async with self._hold(lock, self._closing) as stops:
             run = _StreamRun()
-            inner = self._run_subprocess_streaming(context_id, task_id, user_input=user_input)
+            inner = self._run_subprocess_streaming(
+                context_id, task_id, user_input=user_input, stops=stops
+            )
             try:
                 while True:
                     # Set around each step only: a consumer may run every step
@@ -311,9 +315,9 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         async with self._hold(self._decode_lock):
             read = asyncio.to_thread(self._read_message, context)
             content, files = await await_image_worker(asyncio.create_task(read))
+            self._check_open()
             run.has_media = any(block["type"] != "text" for block in content)
             if files:
-                self._check_open()
                 names = await stack.enter_async_context(staged_files(files, self.working_dir))
                 # Absolute, since a session can have moved to a worktree.
                 paths = [os.path.abspath(os.path.join(self.working_dir, name)) for name in names]

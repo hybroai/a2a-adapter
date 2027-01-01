@@ -1637,11 +1637,14 @@ class BaseA2AAdapter(ABC):
             raise _AdapterClosedError(f"{type(self).__name__} is closed")
 
     @contextlib.asynccontextmanager
-    async def _hold(self, lock: asyncio.Lock, stops: int = 0) -> AsyncIterator[None]:
-        """Hold ``lock``, unless the adapter was stopped meanwhile (see :meth:`_check_open`)."""
+    async def _hold(self, lock: asyncio.Lock, stops: int = 0) -> AsyncIterator[int]:
+        """Hold ``lock``, unless the adapter was stopped meanwhile (see :meth:`_check_open`).
+
+        Yields ``stops`` for the runtime: a signal can come before that reads the count.
+        """
         async with lock:
             self._check_open(stops)
-            yield
+            yield stops
 
     def _build_env(self) -> dict[str, str]:
         """Build subprocess environment: os.environ (minus server secrets) + self.env_vars."""
