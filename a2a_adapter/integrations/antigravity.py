@@ -45,6 +45,7 @@ from ..base_adapter import (
     ParseResult,
     StreamEvent,
     default_state_dir,
+    _AdapterClosedError,
 )
 from ..exceptions import CancelledByAdapterError, UserFacingError
 
@@ -228,7 +229,7 @@ class AntigravityAdapter(BaseA2AAdapter):
         # "_default") does both.
         transient_key = context_id if context_id is not None else uuid.uuid4().hex
         task_id = context.task_id if context else transient_key
-        async with self._get_context_lock(transient_key):
+        async with self._hold(self._get_context_lock(transient_key), self._closing):
             with self._drop_blocked_conversation(context_id):
                 return await self._run_subprocess(context_id, task_id, user_input=user_input)
 
@@ -263,7 +264,7 @@ class AntigravityAdapter(BaseA2AAdapter):
                 for part in files:
                     yield part
             return
-        async with self._get_context_lock(transient_key):
+        async with self._hold(self._get_context_lock(transient_key), self._closing):
             inner = cast(
                 AsyncGenerator[str, None],
                 self._run_subprocess_streaming(context_id, task_id, user_input=user_input),
@@ -310,7 +311,7 @@ class AntigravityAdapter(BaseA2AAdapter):
         # Leaving these in order kills and reaps agy, removes the files, then
         # lets the context's next turn start.
         async with (
-            self._get_context_lock(transient_key),
+            self._hold(self._get_context_lock(transient_key)),
             self._staged_inputs(context) as paths,
             output as box,
         ):
@@ -346,7 +347,7 @@ class AntigravityAdapter(BaseA2AAdapter):
                                 leading.clear()
                             replied = replied or bool(chunk.strip())
                             yield chunk
-            except (CancelledByAdapterError, UserFacingError):
+            except (CancelledByAdapterError, UserFacingError, _AdapterClosedError):
                 raise
             except Exception as error:
                 if box is not None and isinstance(error, FileNotFoundError):
@@ -379,8 +380,9 @@ class AntigravityAdapter(BaseA2AAdapter):
         if context is None:
             yield []
             return
-        async with self._decode_lock:  # decode one message's images at a time
+        async with self._hold(self._decode_lock):  # decode one message's images at a time
             files = await _in_worker(lambda: self._checked_files(context))
+        self._check_open()
         async with staged_files(files, self.working_dir) as paths:
             yield paths
 

@@ -208,6 +208,7 @@ class RpcPoolAdapter(BaseA2AAdapter):
                 return
             # The gate replaces user_input with the original message text. Append to it
             # only afterwards, and write files only once we have a place.
+            self._check_open()
             if files:
                 names = await stack.enter_async_context(staged_files(files, self.working_dir))
                 # Absolute, since a session can have moved to another working directory.
@@ -220,8 +221,7 @@ class RpcPoolAdapter(BaseA2AAdapter):
 
     def _enter(self, context_id: str | None) -> Any:
         """Find or make the conversation of a message; it is now the last one used."""
-        if self._closed:
-            raise RuntimeError(f"{type(self).__name__} is closed")
+        self._check_open()
         name = self._conversation_name(context_id)
         if name not in self._conversations:
             self._conversations[name] = self._new_conversation(name)
@@ -285,6 +285,7 @@ class RpcPoolAdapter(BaseA2AAdapter):
     async def _place(self, conversation: Any) -> AsyncIterator[None]:
         """One of the places for running turns; entered by a turn that holds its gate."""
         async with self._places:
+            self._check_open()
             self._not_idle(conversation)
             try:
                 yield

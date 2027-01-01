@@ -676,7 +676,7 @@ class TestProcessTreeKill:
             "_build_command",
             lambda *_: CommandResult(args=args, used_resume=False, stdin="hi"),
         )
-        if stopped_before:  # Ctrl+C, after which a waiting message may still start
+        if stopped_before:  # an earlier stop: a text message sent after it may still start
             adapter.kill_children_now()
         pids = []
 
@@ -703,6 +703,77 @@ class TestProcessTreeKill:
             assert asyncio.all_tasks() == {asyncio.current_task()}, "a helper task was left"
         finally:
             kill_pids(tmp_path)
+
+    @pytest.mark.parametrize("how", ["close", "kill_children_now"])
+    @pytest.mark.parametrize("run", ["invoke", "invoke, exit 0", "stream"])
+    @pytest.mark.parametrize("when", ["found stale", "session dropped"])
+    async def test_a_stop_before_a_stale_session_retry_starts_no_second_cli(
+        self, tmp_path, monkeypatch, when, run, how
+    ):
+        from tests.process_helpers import TreeCliAdapter
+
+        stopping = []
+
+        class StaleAdapter(TreeCliAdapter):
+            def _build_command(self, message, context_key):
+                code = 0 if run == "invoke, exit 0" else 1
+                script = f"echo run >> runs; echo gone >&2; echo; exit {code}"
+                return CommandResult(args=["sh", "-c", script], used_resume=True)
+
+            def _handle_stream_line(self, line):
+                return None
+
+            def _select_invoke_output(self, stdout_text, stderr_text):
+                return stderr_text
+
+            def _parse_invoke_output(self, stdout_text, context_key):
+                raise RuntimeError("no such session")
+
+            def _is_stale_session_error(self, stdout_text, stderr_text):
+                stopping.append(stderr_text)
+                self._stop_if("found stale")
+                return True
+
+            def _forget_stale_session(self, context_key):
+                super()._forget_stale_session(context_key)
+                self._stop_if("session dropped")
+
+            def _stop_if(self, now):
+                """Stop after the CLI has exited and before the retry starts another."""
+                if now != when:
+                    return
+                if how == "close":
+                    stop = self.close()
+                    with pytest.raises(StopIteration):  # it has nothing left to wait for
+                        stop.send(None)
+                else:
+                    self.kill_children_now()
+
+        adapter = StaleAdapter(tmp_path)
+        adapter._sessions["ctx"] = "saved"
+        with pytest.raises(RuntimeError, match="StaleAdapter is closed") as caught:
+            async with asyncio.timeout(10):
+                if run == "stream":
+                    [chunk async for chunk in adapter.stream("hi")]
+                else:
+                    await adapter.invoke("hi")
+        assert caught.value.__context__ is None, "the log would quote the CLI's output"
+        assert stopping == ["gone"]
+        assert (tmp_path / "runs").read_text() == "run\n"
+        # A CLI killed by the stop can look stale: on Windows it exits with 1, not -9.
+        assert ("ctx" in adapter._sessions) == (when == "found stale")
+
+    async def test_a_parse_hook_that_returns_nothing_runs_the_cli_once(self, tmp_path):
+        from tests.process_helpers import TreeCliAdapter
+
+        adapter = TreeCliAdapter(tmp_path)
+        adapter._build_command = lambda *_: CommandResult(
+            args=["sh", "-c", "echo run >> runs; echo hi"], used_resume=True
+        )
+        adapter._parse_invoke_output = lambda *_: None
+        with pytest.raises(AttributeError):
+            await asyncio.wait_for(adapter.invoke("hi"), 10)
+        assert (tmp_path / "runs").read_text() == "run\n"
 
     @staticmethod
     async def _prepared_turn(adapter):

@@ -41,6 +41,7 @@ from ..base_adapter import (
     CommandResult,
     ParseResult,
     default_state_dir,
+    _AdapterClosedError,
 )
 from ..exceptions import CancelledByAdapterError, UserFacingError
 
@@ -287,7 +288,7 @@ class CodexAdapter(BaseA2AAdapter):
             )
             async with aclosing(owned):
                 return await anext(owned)
-        async with self._get_context_lock(transient_key):
+        async with self._hold(self._get_context_lock(transient_key), self._closing):
             return await self._run_subprocess(
                 context_id,
                 task_id,
@@ -311,15 +312,17 @@ class CodexAdapter(BaseA2AAdapter):
         def prepare() -> tuple[ImageInput, list[str]]:
             message = extract_image_input(context, self._image_policy, file_types=self._file_types)
             assert message is not None
+            self._check_open()
             return message, self._stage_images(message, images)
 
         async with AsyncExitStack() as stack:
             stack.push_async_callback(_finish_io, images.close)
-            async with self._attachment_io:
+            async with self._hold(self._attachment_io):
                 message, image_paths = await _finish_io(prepare)
             files = [(p.media_type, p.data) for p in message.parts if isinstance(p, InlineFile)]
             file_paths: list[str] = []
             if files:
+                self._check_open()
                 file_paths = await stack.enter_async_context(staged_files(files, self.working_dir))
             yield image_paths, file_paths
 
@@ -353,7 +356,7 @@ class CodexAdapter(BaseA2AAdapter):
     ) -> AsyncGenerator[str, None]:
         # Keep the context locked until both input and output directories are gone.
         output = outbox(self.working_dir) if self.file_output else nullcontext()
-        async with self._get_context_lock(transient_key), output as box:
+        async with self._hold(self._get_context_lock(transient_key)), output as box:
             if attachments is None:
                 assert box is not None
                 answer = await self._run_subprocess(
@@ -402,7 +405,7 @@ class CodexAdapter(BaseA2AAdapter):
                     before_retry=box.reset if box else None,
                     deadline=deadline,
                 )
-        except (CancelledByAdapterError, UserFacingError):
+        except (CancelledByAdapterError, UserFacingError, _AdapterClosedError):
             raise
         except Exception:
             # Even a filesystem exception or CLI diagnostic can quote a private path.

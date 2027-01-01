@@ -272,6 +272,7 @@ size fails the task:
 - Pi text files: [adapters/pi.md](adapters/pi.md#text-files)
 - omp text files: [adapters/omp.md](adapters/omp.md#text-files)
 - OpenClaw text files: [adapters/openclaw.md](adapters/openclaw.md#files-and-images)
+- Hermes text files: [adapters/hermes.md](adapters/hermes.md#text-files)
 - `N8nAdapter(multimodal_mode=True)`: [adapters/n8n.md](adapters/n8n.md)
 - An adapter you write directly on `BaseA2AAdapter` receives every
   message and can read the files from `kwargs["context"].message.parts`.
@@ -308,11 +309,18 @@ messages the shutdown can take several agent timeouts.
 There is no other limit: pass `timeout_graceful_shutdown` to `serve_agent` to
 set one, or send SIGINT (Ctrl+C) after the SIGTERM to stop the agents and end
 the server at once (with OpenClaw within about 5 seconds). A second SIGTERM also
-stops the running agents; with Pi, omp and OpenClaw no waiting message starts
-after it. Give a process supervisor a stop timeout
-that is long enough: after a SIGKILL nothing stops the agents. This applies to
-the CLI and `serve_agent`. If you serve `to_a2a()` with your own uvicorn,
+stops the running agents. With Claude Code, Codex, Antigravity, Pi, omp, OpenClaw and
+headless DeepSeek Harness no waiting message starts after either. Give a process
+supervisor a stop timeout that is long enough: after a SIGKILL nothing stops the
+agents. This applies to the CLI and `serve_agent`. If you serve `to_a2a()` with your own uvicorn,
 SIGTERM cuts streams without a final state.
+
+Hermes runs inside the server, so it is asked to stop and cannot be killed. Ctrl+C or a
+second SIGTERM ends only streamed messages: the server waits for the others, also those
+that still wait for their turn. A single SIGTERM gives messages with
+[files](adapters/hermes.md#before-you-turn-this-on) up to 5 more seconds at the end to
+remove them. Ctrl+C after the SIGTERM ends the server at once, and their files can stay
+behind.
 
 Agents run detached from the server's terminal, so a tool that prompts on
 `/dev/tty` (an SSH passphrase, a GPG pinentry) fails instead of prompting.
