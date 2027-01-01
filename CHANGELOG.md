@@ -8,6 +8,87 @@ Conventional Commits. Earlier entries follow
 [Keep a Changelog](https://keepachangelog.com/). This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.0](https://github.com/hybroai/a2a-adapter/compare/v0.5.0...v0.6.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **openclaw:** OpenClaw's Gateway must be running. Without one, start the server with `--local` or pass `local=True`.
+
+### Features
+
+* **antigravity:** accept images and PDFs ([bb72f0b](https://github.com/hybroai/a2a-adapter/commit/bb72f0bc0fc796d7e545114ffde1c4fb55943ace))
+* **antigravity:** accept images and PDFs, and recover from refused files ([63f8a2b](https://github.com/hybroai/a2a-adapter/commit/63f8a2b5b4c9fef5428f9f1d97894436a72e3a29))
+* **antigravity:** return files from a per-turn outbox ([d0fdbe3](https://github.com/hybroai/a2a-adapter/commit/d0fdbe3e11d4e6fa33c47ee778c974bf6b65b952))
+* **antigravity:** return files from a per-turn outbox ([6c0d114](https://github.com/hybroai/a2a-adapter/commit/6c0d11417c377eb2e6ff281198f53bd16d44b26e)), refs [#137](https://github.com/hybroai/a2a-adapter/issues/137)
+* **claude-code:** return outbox files after a successful stream ([75321a8](https://github.com/hybroai/a2a-adapter/commit/75321a857073c2d62242dc36b4e154988b7339bd))
+* **claude-code:** return outbox files after a successful stream ([0d8539e](https://github.com/hybroai/a2a-adapter/commit/0d8539ea593b33c5b02df2b15457361cb3c077ec)), refs [#137](https://github.com/hybroai/a2a-adapter/issues/137)
+* **claude:** accept PDF files ([09424b8](https://github.com/hybroai/a2a-adapter/commit/09424b85f7bdca0b83bc7d18dc6f2d87099a0746)), refs [#136](https://github.com/hybroai/a2a-adapter/issues/136) [#129](https://github.com/hybroai/a2a-adapter/issues/129)
+* **claude:** accept PDF files, and fail when Claude refuses a file ([e2c8ac1](https://github.com/hybroai/a2a-adapter/commit/e2c8ac16cd831fe012c281d79785944dd741e06b))
+* **claude:** accept text files ([04734ec](https://github.com/hybroai/a2a-adapter/commit/04734ecf2818e7eeb371831b2be0fbc03a88468e))
+* **claude:** accept text files ([3dced4b](https://github.com/hybroai/a2a-adapter/commit/3dced4bf80885d66e72cf867bf4180c87373b12a))
+* **codex:** accept text files ([2ce85b4](https://github.com/hybroai/a2a-adapter/commit/2ce85b478e81512aa43b174d476cbe32ab619898))
+* **codex:** accept text files ([8e327d3](https://github.com/hybroai/a2a-adapter/commit/8e327d3b969ccf5835ffd3f3ab0b81ca42ed8593)), refs [#132](https://github.com/hybroai/a2a-adapter/issues/132) [#129](https://github.com/hybroai/a2a-adapter/issues/129)
+* **codex:** return files from an outbox folder ([1305094](https://github.com/hybroai/a2a-adapter/commit/1305094b0c4c2a779c08620568702e1549146540))
+* **codex:** return files from an outbox folder ([92c185f](https://github.com/hybroai/a2a-adapter/commit/92c185f555b823602ab77e5f3fab682c85ea41b7)), refs [#137](https://github.com/hybroai/a2a-adapter/issues/137)
+* **deepseek-harness:** accept text files ([1b52e45](https://github.com/hybroai/a2a-adapter/commit/1b52e4598e94d7c3e1b42f70afb6548358c3f720))
+* **deepseek-harness:** accept text files ([70ba0a5](https://github.com/hybroai/a2a-adapter/commit/70ba0a5ad8f64f2e6278f98c49e6c5b15eaa36cf))
+* **deepseek-harness:** return files from a per-turn outbox ([f1ff244](https://github.com/hybroai/a2a-adapter/commit/f1ff24495a50c0e289293b7ab59c76e2c4fdb24d))
+* **deepseek-harness:** return files from a per-turn outbox ([83c9a31](https://github.com/hybroai/a2a-adapter/commit/83c9a31d90ad68de223f170854032a3eafbe00e0)), refs [#137](https://github.com/hybroai/a2a-adapter/issues/137)
+* **dsh:** accept images in headless mode ([e1863de](https://github.com/hybroai/a2a-adapter/commit/e1863def8a993a0664711037c53d04cb9b3e2813))
+* **dsh:** send and return files in headless mode ([f4107ec](https://github.com/hybroai/a2a-adapter/commit/f4107ecd26f2f5eb74cec2d0927fc681fe05335e))
+* **dsh:** send and return files in headless mode ([878132f](https://github.com/hybroai/a2a-adapter/commit/878132f15ed0d29ce5a2caa71549192ce7551ea5))
+* **executor:** send files next to an agent's last message ([59ece96](https://github.com/hybroai/a2a-adapter/commit/59ece961ae71fbbf5009291973ad71a55715d2ae)), refs [#137](https://github.com/hybroai/a2a-adapter/issues/137)
+* **hermes:** accept images ([2ab3a39](https://github.com/hybroai/a2a-adapter/commit/2ab3a393c157eb11ab4b39d10436586d9c4e1309)), refs [#133](https://github.com/hybroai/a2a-adapter/issues/133)
+* **hermes:** accept text files ([778d0ae](https://github.com/hybroai/a2a-adapter/commit/778d0aece42d70220c1c46842256746d85bdce88)), refs [#133](https://github.com/hybroai/a2a-adapter/issues/133)
+* **hermes:** accept text files and images, and stop waiting messages at shutdown ([00ce134](https://github.com/hybroai/a2a-adapter/commit/00ce13425bb9f4d97bd62ce92b5b42a941c6fbc9))
+* **openclaw:** accept images ([ccd72b3](https://github.com/hybroai/a2a-adapter/commit/ccd72b3527c68de16b9ab0d298b11fddfb1ff8d7)), refs [#129](https://github.com/hybroai/a2a-adapter/issues/129)
+* **openclaw:** accept text files ([213bdb2](https://github.com/hybroai/a2a-adapter/commit/213bdb27ea0b7e15e753897a74bc63a4d2411316)), refs [#129](https://github.com/hybroai/a2a-adapter/issues/129)
+* **openclaw:** accept text files and images ([50057f0](https://github.com/hybroai/a2a-adapter/commit/50057f0100c2d7b18e50cfe340aa348a513e3120))
+* **pi,omp:** accept text files ([e83589f](https://github.com/hybroai/a2a-adapter/commit/e83589f400eac56a54ec73362205a5e406d0c405))
+* **pi,omp:** accept text files ([ee54649](https://github.com/hybroai/a2a-adapter/commit/ee5464964e03c91e077952ae20557248fb263631)), refs [#129](https://github.com/hybroai/a2a-adapter/issues/129)
+* **pi,omp:** return files from a per-turn outbox ([7ca4838](https://github.com/hybroai/a2a-adapter/commit/7ca48386904346d0a2055f6712bf21ca91c51cb9))
+* **pi,omp:** return files from a per-turn outbox ([a1a69ee](https://github.com/hybroai/a2a-adapter/commit/a1a69eed60f0585356e3b13a134801727b912976)), refs [#137](https://github.com/hybroai/a2a-adapter/issues/137)
+
+
+### Bug Fixes
+
+* **antigravity:** start over when a file has blocked the conversation ([de5ef01](https://github.com/hybroai/a2a-adapter/commit/de5ef012bcfdde1c0c75186f598befc085b343e0))
+* **claude-code:** skip blank output before message boundaries and preserve startup errors ([fb51213](https://github.com/hybroai/a2a-adapter/commit/fb512135b4d5b867086375deaa263ca3ceab1c5c)), refs [#137](https://github.com/hybroai/a2a-adapter/issues/137)
+* **claude:** fail a turn whose attached file was refused ([0b49814](https://github.com/hybroai/a2a-adapter/commit/0b49814154d2822e0bfef36fdde9104c066fe4a9)), refs [#136](https://github.com/hybroai/a2a-adapter/issues/136)
+* **claude:** let Claude finish a turn whose file was refused ([b2b2bcc](https://github.com/hybroai/a2a-adapter/commit/b2b2bcc872b2fa2b66039e484b85c209eb6ab7be)), refs [#136](https://github.com/hybroai/a2a-adapter/issues/136)
+* **claude:** reject a PDF whose end marker is before its header ([607b8f2](https://github.com/hybroai/a2a-adapter/commit/607b8f2a53ebb6f9af6475c158db20527a96d164))
+* **claude:** reject a PDF whose end marker is before its header ([8b6d804](https://github.com/hybroai/a2a-adapter/commit/8b6d804eac0efd1a32ce198e7a0dcc0e20ea4f73)), refs [#136](https://github.com/hybroai/a2a-adapter/issues/136)
+* **cli:** keep the saved session when a stop kills the CLI ([9b84fd4](https://github.com/hybroai/a2a-adapter/commit/9b84fd46bd831ab9325321903022aa6a70585e16)), refs [#129](https://github.com/hybroai/a2a-adapter/issues/129)
+* **cli:** notice a stop between the lock check and the run ([c1c56ec](https://github.com/hybroai/a2a-adapter/commit/c1c56ec0df89c526cf14985ee8fab2a7f486e2ff)), refs [#129](https://github.com/hybroai/a2a-adapter/issues/129)
+* **cli:** notice a stop while a stale session is dropped ([a27499a](https://github.com/hybroai/a2a-adapter/commit/a27499a45753d4ec85150d70342a7c93a8bc3558)), refs [#129](https://github.com/hybroai/a2a-adapter/issues/129)
+* **cli:** start no waiting turn after Ctrl+C or close ([ab0fa94](https://github.com/hybroai/a2a-adapter/commit/ab0fa94d394aea3b765f0c54050e5a1836357645)), refs [#129](https://github.com/hybroai/a2a-adapter/issues/129)
+* **codex:** track direct invocations separately and keep recovered file replies ([ed0551b](https://github.com/hybroai/a2a-adapter/commit/ed0551bfb063aaf2daab575a58a940e1917efed9)), refs [#137](https://github.com/hybroai/a2a-adapter/issues/137)
+* **deepseek-harness:** keep a turn's files until a failed runtime has closed ([f369919](https://github.com/hybroai/a2a-adapter/commit/f3699199ddc10339bf325a77f0e25cce40b87dab))
+* **deepseek-harness:** separate skipped-file notices from streamed progress ([d568e08](https://github.com/hybroai/a2a-adapter/commit/d568e08211a2af87b8a42aac82eb588e8c9b8175)), refs [#137](https://github.com/hybroai/a2a-adapter/issues/137)
+* **dsh:** stop commands the headless CLI started ([30c27b6](https://github.com/hybroai/a2a-adapter/commit/30c27b6c21875a582a1dad9582a3c2f48ce3c650))
+* **hermes:** start no work for a message that waits at close ([64e9a20](https://github.com/hybroai/a2a-adapter/commit/64e9a206877218dd724f32d2edfab0edda4a1618)), refs [#133](https://github.com/hybroai/a2a-adapter/issues/133)
+* **hermes:** stop queued turns before interrupting the running ones ([603e528](https://github.com/hybroai/a2a-adapter/commit/603e5289fa31dd6ff453895fffcd94d43be25b97)), refs [#133](https://github.com/hybroai/a2a-adapter/issues/133)
+* **openclaw:** keep the real error when the Gateway's own is blank ([739af9d](https://github.com/hybroai/a2a-adapter/commit/739af9d7adaa20f5a32d8a247bf7ee76d3ab9e12))
+* **openclaw:** run turns through OpenClaw's Gateway by default ([a89b974](https://github.com/hybroai/a2a-adapter/commit/a89b974e3273d4df9b920309d3029f87c8ed6ae9))
+* **openclaw:** stop waiting file turns before they read or save files ([2e4fc1c](https://github.com/hybroai/a2a-adapter/commit/2e4fc1ce5187d9b46c4e654307b4069de5f7191e)), refs [#129](https://github.com/hybroai/a2a-adapter/issues/129)
+* **pi,omp:** use one path separator for attached files on Windows ([a1780e8](https://github.com/hybroai/a2a-adapter/commit/a1780e8e72229b5e7612b208fa4603289869ee0b)), refs [#173](https://github.com/hybroai/a2a-adapter/issues/173)
+* **runtime:** kill what an interrupted CLI left on a later cancel or close ([f5598cd](https://github.com/hybroai/a2a-adapter/commit/f5598cd0917e48a58518b8f09b95db036a7c517f))
+* **runtime:** stop a CLI that is just starting at close or Ctrl+C ([601dbbc](https://github.com/hybroai/a2a-adapter/commit/601dbbcc5c2102a9a3cb9492f7034574b87d544c))
+* **runtime:** stop a CLI that is just starting at close or Ctrl+C ([fad6804](https://github.com/hybroai/a2a-adapter/commit/fad6804b140c154e15fb27da41488a388eb2f55d))
+* **runtime:** stop everything a CLI left when it exits within its grace ([bd879ef](https://github.com/hybroai/a2a-adapter/commit/bd879ef64f9b889d78a05d7a0918042405e65b40))
+* **server:** limit the file bytes kept in finished tasks ([2c378c1](https://github.com/hybroai/a2a-adapter/commit/2c378c17d9beca55a87b3f9437cd16ae78248465)), refs [#137](https://github.com/hybroai/a2a-adapter/issues/137)
+
+
+### Documentation
+
+* **antigravity:** say a card may list some of the accepted image types ([87ed152](https://github.com/hybroai/a2a-adapter/commit/87ed152f5f4b5ef133f35e40880d86d8a529fbaa))
+* **codex:** record the live check of text files ([81846cb](https://github.com/hybroai/a2a-adapter/commit/81846cb02e46bae52eaaac66c9e2013f95daab9f))
+* describe Hermes files and which waiting messages a stop reaches ([94b0957](https://github.com/hybroai/a2a-adapter/commit/94b09572f1ae25e05a9f42b4d164be8520ba586c)), refs [#133](https://github.com/hybroai/a2a-adapter/issues/133)
+* document single-tenant trust boundary and add SECURITY.md ([5fc64be](https://github.com/hybroai/a2a-adapter/commit/5fc64bebde7652bdd9c58d473c007ff448c242e6))
+* document single-tenant trust boundary and add SECURITY.md ([180ef28](https://github.com/hybroai/a2a-adapter/commit/180ef2864b6de8e218246fcb586ed74c74207fca))
+* say that a reply can name a server path ([abc9b3c](https://github.com/hybroai/a2a-adapter/commit/abc9b3c6e84b35939be7ec8e0ed99259fc8319b4))
+
 ## [0.5.0](https://github.com/hybroai/a2a-adapter/compare/v0.4.11...v0.5.0) (2026-12-26)
 
 
