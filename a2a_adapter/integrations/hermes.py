@@ -21,7 +21,6 @@ registry/loader purposes.
 
 import asyncio
 import logging
-import os
 import uuid
 import weakref
 from collections.abc import Callable, Sequence
@@ -38,6 +37,7 @@ from .._image_input import (
     allowed_types,
     extract_image_input,
     has_attachments,
+    message_text_for_images,
 )
 from ..base_adapter import AdapterMetadata, BaseA2AAdapter
 from ..exceptions import AgentTimeoutError, UserFacingError
@@ -207,6 +207,7 @@ class HermesAdapter(BaseA2AAdapter):
         self._icon_url = icon_url
 
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="hermes")
+        self._closing = False  # set by close(); see _check_open()
         self._session_db = None  # lazy — see _ensure_session_db()
         self._turns: dict[str, _Turn] = {}  # task_id → turn, while a call waits on it
         # Turns with attachments whose thread runs, also after their call is gone.
@@ -328,6 +329,7 @@ class HermesAdapter(BaseA2AAdapter):
     async def _begin_turn(
         self, session_id: str, context_id: str | None, deadline: float | None
     ) -> _Turn:
+        self._check_open()
         # A one-off session (no context_id) is never shared, so it needs no
         # lock, and skipping it keeps _session_locks from growing per call.
         lock = self._session_lock(session_id) if context_id else None
@@ -341,6 +343,9 @@ class HermesAdapter(BaseA2AAdapter):
                     await lock.acquire()
             except TimeoutError:
                 raise self._timeout_error() from None
+            if self._closing:  # closed while this waited
+                lock.release()
+                self._check_open()
         return _Turn(asyncio.get_running_loop(), lock)
 
     def _deadline(self) -> float | None:
@@ -392,7 +397,8 @@ class HermesAdapter(BaseA2AAdapter):
             message = extract_image_input(context, self._image_policy, file_types=self._file_types)
             turn.check_open()
             step = "saving"
-            content = self._content(user_input, message, cleanup, call["task_id"])
+            text = message_text_for_images(context)
+            content = self._content(text, message, cleanup, call["task_id"])
             turn.check_open()
             step = "running"
             result = agent.run_conversation(user_message=content, **call)
@@ -410,12 +416,11 @@ class HermesAdapter(BaseA2AAdapter):
         raise RuntimeError(f"Hermes file request failed while {step} ({failure})")
 
     def _content(
-        self, user_input: str, message: ImageInput, cleanup: ExitStack, session_id: str
+        self, text: str, message: ImageInput, cleanup: ExitStack, session_id: str
     ) -> str | list[dict[str, Any]]:
         """The user message for Hermes. ``cleanup`` removes the files it saves."""
         files = [(p.media_type, p.data) for p in message.parts if isinstance(p, InlineFile)]
         images = [part for part in message.parts if isinstance(part, InlineImage)]
-        text = user_input
         if files:
             if not text.strip():
                 raise UserFacingError("Hermes requires a text prompt alongside files.")
@@ -449,7 +454,7 @@ class HermesAdapter(BaseA2AAdapter):
         root = get_hermes_dir("cache/documents", "document_cache")
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         paths = [
-            to_agent_visible_cache_path(os.path.join(root, path), task_id=session_id)
+            to_agent_visible_cache_path(str(root / path), task_id=session_id)
             for path in _write_files(files, str(root), cleanup)
         ]
         if None in paths:
@@ -685,6 +690,7 @@ class HermesAdapter(BaseA2AAdapter):
         the interpreter waits for pool threads at exit. After SIGTERM it does not,
         so turns with files get a moment to end and remove them.
         """
+        self._closing = True
         self._executor.shutdown(wait=False, cancel_futures=True)
         for turn in list(self._turns.values()):
             turn.interrupt("Interrupting a Hermes run on close failed")

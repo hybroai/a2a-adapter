@@ -670,15 +670,16 @@ real one.
 
 Every stop goes through `_Turn.interrupt()`, which sets a flag first. The thread checks
 it before the check, before saving and before the run (`check_open()`). A stop after the
-last check reaches Hermes as an interrupt, which it keeps if the run has not begun. This
-takes the place of `_check_open()` of the CLI adapters and also covers cancel and
+last check reaches Hermes as an interrupt, which it keeps if the run has not begun. In
+the thread this takes the place of `_check_open()`, as it also covers cancel and
 timeout. `kill_children_now()` does nothing for Hermes, so Ctrl+C reaches only streamed
 turns, whose streams the server cuts.
 
 `close()` shuts the pool down before it interrupts, so that a freed worker takes no
-queued turn; a turn that gets the lock later cannot be submitted. After SIGTERM the
-process does not wait for pool threads, so `close()` waits up to `_CLOSE_WAIT` (5
-seconds) for turns with attachments, also those whose request is gone.
+queued turn. A turn that gets the lock later, or arrives later, fails at `_check_open()`
+before it reads the history or makes an agent. After SIGTERM the process does not wait
+for pool threads, so `close()` waits up to `_CLOSE_WAIT` (5 seconds) for turns with
+attachments, also those whose request is gone.
 
 Hermes can report a failure next to an answer that quotes it. A turn with attachments
 fails on any of `failed`, `error`, `failure_reason` and `interrupted`, with a neutral
