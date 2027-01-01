@@ -3,6 +3,7 @@
 import asyncio
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from a2a.types import Message, Part
@@ -224,3 +225,55 @@ async def test_a_text_message_after_a_stop_still_runs(make, steps, name, how):
             await turn
     assert steps.begun == ["start"]
     assert str(caught.value) == f"{type(adapter).__name__} is closed"
+
+
+@pytest.mark.parametrize("name", ["antigravity", "dsh", "pi", "omp"])
+async def test_ctrl_c_while_files_are_saved_makes_no_output_folder(make, workdir, steps, name):
+    """Codex and Claude Code make the output folder first."""
+    adapter = make(name, file_output=True)
+    steps.during["save"] = adapter.kill_children_now
+    async with asyncio.timeout(10):
+        with pytest.raises(RuntimeError, match=f"^{type(adapter).__name__} is closed$"):
+            await KINDS["file"](adapter)
+    assert steps.begun == ["read", "save"] and list(workdir.iterdir()) == []
+
+
+async def test_ctrl_c_while_claude_reads_an_image_encodes_no_message(make, steps, monkeypatch):
+    adapter = make("claude")
+    encode = Mock()
+    monkeypatch.setattr(adapter, "_message_frame", encode)
+    steps.during["read"] = adapter.kill_children_now
+    async with asyncio.timeout(10):
+        with pytest.raises(RuntimeError, match="^ClaudeCodeAdapter is closed$"):
+            await adapter.invoke("hi", "ctx", context=_ctx(_png()))
+    encode.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("name", "kind", "stopped_before"),
+    [
+        (name, kind, stopped_before)
+        for name, kind in [*WAITS, ("dsh", "text")]
+        if name not in POOLS and kind != "file"
+        for stopped_before in (False, True)
+        if name != "openclaw" or not stopped_before  # it takes no message after a stop
+    ],
+)
+async def test_ctrl_c_between_the_lock_and_the_runtime(
+    make, steps, monkeypatch, name, kind, stopped_before
+):
+    """A signal handler can run there, although nothing is awaited."""
+    adapter = make(name)
+    if stopped_before:
+        adapter.kill_children_now()
+    for method in ("_run_subprocess", "_run_subprocess_streaming"):
+
+        def run(*args, _real=getattr(adapter, method), **kwargs):
+            adapter.kill_children_now()
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(adapter, method, run)
+    async with asyncio.timeout(10):
+        with pytest.raises(RuntimeError, match=f"^{type(adapter).__name__} is closed$"):
+            await KINDS[kind](adapter)
+    assert steps.begun == []

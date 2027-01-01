@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import threading
+import time
 import traceback
 from io import BytesIO
 from pathlib import Path
@@ -271,6 +272,20 @@ async def test_prompt_and_files(make, hermes, monkeypatch, how):
     assert ("stream_callback" in call) == (how == "stream")
     assert hermes.folders == []
     assert held == [True]
+
+
+@BOTH
+@pytest.mark.parametrize("user_input", ["", "something else"])
+async def test_the_text_comes_from_the_message_with_the_file(make, hermes, how, user_input):
+    """As with the other adapters, for a call that passes the two separately."""
+    call = getattr(make(), how)(user_input, "ctx", context=_ctx(*ATTACHED))
+    assert (await call if how == "invoke" else [chunk async for chunk in call]) in (
+        "done",
+        ["done"],
+    )
+    (agent,) = hermes.agents
+    assert agent.text.startswith("Read it\n\nThe user attached")
+    assert agent.files == [SECRET.encode()]
 
 
 @BOTH
@@ -587,7 +602,8 @@ async def test_the_files_stay_until_the_agent_has_stopped(
         adapter.timeout = 30
         following = _send(adapter, how, Part(text="next"), _file(), task="next")
         await asyncio.sleep(0.05)
-        assert not following.done() and len(hermes.ran) == 1
+        # After close() it fails at once; after another stop it waits for the thread.
+        assert following.done() == (stop == "close") and len(hermes.ran) == 1
         agent.release.set()
         await stopping
         with pytest.raises(STOPS[stop]):
@@ -637,10 +653,47 @@ async def test_close_starts_none_of_the_waiting_messages(make, hermes, monkeypat
         for_worker = _send(adapter, how, context_id="b", task="3")
         await _until(lambda: len(hermes.agents) == 2)
         await adapter.close()
-        for turn in (running, for_lock, for_worker):
+        for turn in (running, for_worker):
             with pytest.raises(RuntimeError):
                 await turn
+        with pytest.raises(RuntimeError, match="^HermesAdapter is closed$"):
+            await for_lock
     assert hermes.ran == [agent] and saved == [1] and hermes.folders == []
+    assert len(hermes.agents) == 2, "an agent was made for the message that waited for the lock"
+
+
+@BOTH
+@pytest.mark.parametrize("context_id", ["ctx", None])
+async def test_a_message_after_close_reads_no_history(make, hermes, how, context_id):
+    adapter = make()
+    async with asyncio.timeout(5), _lock(adapter):  # a run that ignores close() can hold it
+        await adapter.close()
+        adapter._session_db = None  # opening one would need a real Hermes
+        with pytest.raises(RuntimeError, match="^HermesAdapter is closed$"):
+            await _answer(adapter, how, Part(text="hi"), context_id=context_id)
+    assert hermes.agents == []
+
+
+@BOTH
+@pytest.mark.parametrize("also", ["nothing", "cancel", "timeout"])
+async def test_a_message_that_gets_the_lock_after_close_gives_it_back(make, hermes, how, also):
+    adapter = make(timeout=0.2 if also == "timeout" else 30)
+    lock = _lock(adapter)
+    await lock.acquire()
+    turn = _send(adapter, how, Part(text="hi"))
+    await _until(lambda: lock._waiters)
+    await adapter.close()
+    if also == "timeout":  # right after the release, before the turn has woken up
+        time.sleep(0.3)
+        asyncio.get_running_loop().call_soon(lock.release)
+    else:
+        lock.release()
+    if also == "cancel":
+        turn.cancel()
+    errors = {"cancel": asyncio.CancelledError, "timeout": AgentTimeoutError}
+    with pytest.raises(errors.get(also, RuntimeError)):
+        await asyncio.wait_for(turn, 5)
+    assert not lock.locked() and hermes.agents == []
 
 
 def test_the_files_go_also_after_the_loop_has_closed(make, hermes):

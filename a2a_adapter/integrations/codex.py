@@ -288,12 +288,13 @@ class CodexAdapter(BaseA2AAdapter):
             )
             async with aclosing(owned):
                 return await anext(owned)
-        async with self._hold(self._get_context_lock(transient_key), self._closing):
+        async with self._hold(self._get_context_lock(transient_key), self._closing) as stops:
             return await self._run_subprocess(
                 context_id,
                 task_id,
                 user_input=user_input,
                 retry_if=self._thread_is_missing(context_id),
+                stops=stops,
             )
 
     def _thread_is_missing(self, context_id: str | None) -> Callable[[str, str], bool]:
