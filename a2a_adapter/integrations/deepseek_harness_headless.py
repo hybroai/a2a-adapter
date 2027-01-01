@@ -37,6 +37,7 @@ from ..base_adapter import (
     BaseA2AAdapter,
     CommandResult,
     ParseResult,
+    _AdapterClosedError,
 )
 from ..exceptions import CancelledByAdapterError, UserFacingError
 from .deepseek_harness import _INSTALL_COMMANDS, DeepSeekHarnessAdapter
@@ -179,8 +180,9 @@ class DeepSeekHarnessHeadlessAdapter(BaseA2AAdapter):
             )
             async with aclosing(turn):
                 return await anext(turn)
+        stops = self._closing
         os.makedirs(self.env_vars["DSH_HOME"], exist_ok=True)
-        return await self._run_subprocess(key, task_id, user_input=user_input)
+        return await self._run_subprocess(key, task_id, user_input=user_input, stops=stops)
 
     async def _file_turn(
         self, attachments: Any, text: str, key: str, task_id: str
@@ -188,17 +190,17 @@ class DeepSeekHarnessHeadlessAdapter(BaseA2AAdapter):
         try:
             files = []
             if attachments is not None:
-                async with self._decode_lock:  # decode one message's images at a time
+                async with self._hold(self._decode_lock):  # decode one message's images at a time
                     files = await _in_worker(
                         lambda: read_files(attachments, self._image_policy, self._file_types)
                     )
+            self._check_open()
             # Leaving these kills and reaps dsh and its commands, then removes the folders.
-            async with (
-                staged_files(files, self.working_dir) if files else nullcontext([]) as paths,
-                outbox(self.working_dir) if self.file_output else nullcontext() as box,
-            ):
-                answer = await self._run_with_folders(text, paths, box, key, task_id)
-        except (CancelledByAdapterError, UserFacingError):
+            async with staged_files(files, self.working_dir) if files else nullcontext([]) as paths:
+                self._check_open()
+                async with outbox(self.working_dir) if self.file_output else nullcontext() as box:
+                    answer = await self._run_with_folders(text, paths, box, key, task_id)
+        except (CancelledByAdapterError, UserFacingError, _AdapterClosedError):
             raise
         except Exception:
             if attachments is None:

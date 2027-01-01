@@ -1,9 +1,12 @@
 """A2A contracts for Python adapters, through the real in-process ASGI app."""
 
 import asyncio
+import re
+import sys
 import threading
 from contextlib import AsyncExitStack
-from types import SimpleNamespace
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
@@ -16,7 +19,13 @@ from a2a_adapter import (
     LangGraphAdapter,
     to_a2a,
 )
-from tests.e2e.contracts import expect_card, expect_failure, expect_reply, expect_stream
+from tests.e2e.contracts import (
+    expect_card,
+    expect_failure,
+    expect_reply,
+    expect_stream,
+    raw_part,
+)
 from tests.e2e.harness import call, send, task_id_of_running
 
 
@@ -200,3 +209,50 @@ async def test_hermes_cancel_interrupts_worker_and_discards_late_answer(hermes):
         stored = await call(client, "GetTask", {"id": task_id})
         assert stored["status"]["state"] == "TASK_STATE_CANCELED"
         assert not stored.get("artifacts")
+
+
+async def test_hermes_text_file_then_a_canceled_one_then_a_normal_reply(
+    serve, monkeypatch, tmp_path
+):
+    loop, started, interrupted = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    kept = []
+
+    class Agent:
+        def __init__(self, session_id):
+            pass
+
+        def run_conversation(self, *, user_message, **_call):
+            files = [Path(path) for path in re.findall(r"^- (.+)$", user_message, re.MULTILINE)]
+            text = user_message.split("\n")[0]
+            if text == "block":
+                loop.call_soon_threadsafe(started.set)
+                interrupted.wait(timeout=5)
+                kept.extend(path.is_file() for path in files)
+                return {"final_response": "late answer", "interrupted": True}
+            return {"final_response": " ".join([text, *(path.read_text() for path in files)])}
+
+        def interrupt(self):
+            interrupted.set()
+
+    constants = ModuleType("hermes_constants")
+    constants.get_hermes_dir = lambda new, old: tmp_path / new
+    files = ModuleType("terminal_backends.credential_files")
+    files.to_agent_visible_cache_path = lambda path, *, task_id: path
+    monkeypatch.setitem(sys.modules, "hermes_constants", constants)
+    monkeypatch.setitem(sys.modules, "terminal_backends", ModuleType("terminal_backends"))
+    monkeypatch.setitem(sys.modules, "terminal_backends.credential_files", files)
+    adapter = HermesAdapter(max_workers=1, timeout=5, file_input=True)
+    adapter._session_db = SimpleNamespace(get_messages_as_conversation=lambda session: [])
+    monkeypatch.setattr(adapter, "_make_agent", Agent)
+    client = await serve(adapter, streaming=True)
+    csv = raw_part(b"a,b", "text/csv")
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        await expect_reply(client, [{"text": "read"}, csv], "read a,b", context_id="A")
+        sent = group.create_task(send(client, [{"text": "block"}, csv], context_id="A"))
+        await started.wait()
+        task_id = await task_id_of_running(client, sent)
+        canceled = await call(client, "CancelTask", {"id": task_id})
+        assert canceled["status"]["state"] == "TASK_STATE_CANCELED"
+        assert (await sent)["status"]["state"] == "TASK_STATE_CANCELED"
+        await expect_reply(client, "next", "next", context_id="A")
+    assert kept == [True] and list(tmp_path.rglob(".a2a-files-*")) == []

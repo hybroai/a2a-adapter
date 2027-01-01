@@ -7,6 +7,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import signal
 from io import BytesIO
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from PIL import Image, PngImagePlugin
 from .e2e.contracts import expect_card, expect_reply, expect_stream, raw_part
 from .e2e.cli_lifecycle import agy_executable, rpc_executable
 from .e2e.gateways import dsh_env, gateway_executable
+from .e2e.hermes import folders, hermes_server, stop_mid_stream
 from .e2e.harness import (
     Server,
     Workspace,
@@ -718,6 +720,33 @@ async def scenario_openclaw(ws: Workspace) -> None:
             expect(not list(ws.cwd.glob(".a2a-*")), "files left behind")
 
 
+async def scenario_hermes(ws: Workspace) -> None:
+    """Images reach Hermes as native parts, a text file as a path."""
+    png, png_block = _image("PNG", "purple")
+    text = "item,qty\nprivate-hermes-row-3b77,2\n"
+    csv = raw_part(text.encode(), "text/csv")
+    server, home = hermes_server(ws, "--files", "--images", "--debug")
+    async with server, client_for(server) as client:
+        async with check("hermes: an image and a text file arrive unchanged; the file is removed"):
+            card = await expect_card(client, streaming=True)
+            images = ["image/png", "image/jpeg", "image/webp", "image/gif"]
+            expect(card["defaultInputModes"][:5] == ["text", *images], "wrong input modes")
+            expected = f"previous: none\n\n.csv:{_digest(text)} image/png:{png_block[2]}"
+            await expect_reply(client, [png, {"text": "inspect"}, csv], expected)
+            expect(not folders(home), "files left behind")
+        async with check("hermes: an image alone reaches the agent and is not saved"):
+            await expect_stream(client, [png], f"previous: none\n\nimage/png:{png_block[2]}")
+            expect(not folders(home), "an image was saved")
+    async with check("hermes: the debug log holds no image or file content"):
+        output = server.log_path.read_text(errors="replace")
+        expect(bool(output), "no server output captured")
+        for marker in (PNG_MARKER, png["raw"][56:88], "private-hermes-row"):
+            expect(marker not in output, "sensitive data in server output")
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        async with check(f"hermes: {sig.name} during a stream with an image leaves no file"):
+            await stop_mid_stream(ws, [png, {"text": "hang"}, csv], sig, "--files", "--images")
+
+
 SCENARIOS = {
     "antigravity": scenario_antigravity,
     "claude": scenario_claude,
@@ -726,6 +755,7 @@ SCENARIOS = {
     "dsh": scenario_dsh,
     "dsh-headless": scenario_dsh_headless,
     "openclaw": scenario_openclaw,
+    "hermes": scenario_hermes,
     "codex": scenario_codex,
 }
 

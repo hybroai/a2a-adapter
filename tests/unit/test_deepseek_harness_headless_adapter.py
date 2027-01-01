@@ -187,7 +187,7 @@ class TestInvoke:
     async def test_calls_without_context_get_distinct_task_ids(self, adapter, monkeypatch):
         seen = []
 
-        async def record(key, task_id, *, user_input):
+        async def record(key, task_id, **kwargs):
             seen.append(task_id)
             return "ok"
 

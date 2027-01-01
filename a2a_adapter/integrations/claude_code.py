@@ -38,6 +38,7 @@ from ..base_adapter import (
     ParseResult,
     StreamEvent,
     default_state_dir,
+    _AdapterClosedError,
 )
 from ..exceptions import CancelledByAdapterError, UserFacingError
 
@@ -211,8 +212,10 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
         # resumes and stores as before.
         transient_key = context_id if context_id is not None else uuid.uuid4().hex
         task_id = context.task_id if context else transient_key
-        async with self._get_context_lock(transient_key):
-            return await self._run_subprocess(context_id, task_id, user_input=user_input)
+        async with self._hold(self._get_context_lock(transient_key), self._closing) as stops:
+            return await self._run_subprocess(
+                context_id, task_id, user_input=user_input, stops=stops
+            )
 
     async def stream(
         self, user_input: str, context_id: str | None = None, **kwargs
@@ -245,9 +248,11 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                 for part in files:
                     yield part
             return
-        async with lock:
+        async with self._hold(lock, self._closing) as stops:
             run = _StreamRun()
-            inner = self._run_subprocess_streaming(context_id, task_id, user_input=user_input)
+            inner = self._run_subprocess_streaming(
+                context_id, task_id, user_input=user_input, stops=stops
+            )
             try:
                 while True:
                     # Set around each step only: a consumer may run every step
@@ -307,9 +312,10 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
 
         Apart from ``_file_turn``, so that the decoded parts are not kept while Claude runs.
         """
-        async with self._decode_lock:
+        async with self._hold(self._decode_lock):
             read = asyncio.to_thread(self._read_message, context)
             content, files = await await_image_worker(asyncio.create_task(read))
+            self._check_open()
             run.has_media = any(block["type"] != "text" for block in content)
             if files:
                 names = await stack.enter_async_context(staged_files(files, self.working_dir))
@@ -334,7 +340,7 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
     ) -> AsyncGenerator[str, None]:
         if run.has_attachments and not (self._image_policy.enabled or self._file_types):
             raise UserFacingError(NO_ATTACHMENTS)
-        async with lock, AsyncExitStack() as stack:
+        async with self._hold(lock), AsyncExitStack() as stack:
             box = None
             if self.file_output:
                 box = await stack.enter_async_context(outbox(self.working_dir))
@@ -367,7 +373,12 @@ class ClaudeCodeAdapter(BaseA2AAdapter):
                         # Claude goes on without a refused file: do not send that answer.
                         if not run.file_refused:
                             yield chunk
-            except (CancelledByAdapterError, UserFacingError, FileNotFoundError):
+            except (
+                CancelledByAdapterError,
+                UserFacingError,
+                FileNotFoundError,
+                _AdapterClosedError,
+            ):
                 raise
             except Exception:
                 if not run.file_refused:

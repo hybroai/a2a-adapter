@@ -192,7 +192,9 @@ pi = PiAdapter(working_dir="/path/to/project")              # pi_command, model,
 omp = OmpAdapter(working_dir="/path/to/project")            # omp_command, cli_args, model, approval_mode,
                                                             # session_dir, cancel_grace_timeout, enforce_single_context,
                                                             # file_input, file_mime_types, file_output
-hermes = HermesAdapter(model=None, provider=None)           # enabled_toolsets, max_workers
+hermes = HermesAdapter(model=None, provider=None)           # enabled_toolsets, max_workers,
+                                                            # image_input, image_mime_types,
+                                                            # file_input, file_mime_types
 dsh = DeepSeekHarnessAdapter(working_dir="/path/to/project")
 dsh_headless = DeepSeekHarnessHeadlessAdapter(working_dir="/path/to/project")
 ```
@@ -280,8 +282,16 @@ prompt and the other rules are those of Antigravity text files above: nonblank t
 only restrict printing or copying. If the model refuses a file, the task fails and
 the conversation's next message starts without the earlier history.
 
+**Hermes text files and images**: `HermesAdapter(file_input=True, image_input=True)`
+(Python only). Text files have the types and limits above, need nonblank text and Hermes
+1.0.8+, and are saved in Hermes's `cache/documents` folder until the agent's thread has
+ended. Images (needs `[images]`) go natively after the text and can come alone; a later
+message does not have them, and a model or provider that takes no images can mean a
+completed task without the image. A failed or interrupted run fails the task even if
+Hermes returned text. Tested with a fake Hermes only.
+
 **Native image input** (optional `a2a-adapter[images]`) is available in
-`AntigravityAdapter` (see above), `OpenClawAdapter` (see above), `DeepSeekHarnessHeadlessAdapter` (see below), `ClaudeCodeAdapter`, `CodexAdapter`, `PiAdapter`,
+`AntigravityAdapter` (see above), `OpenClawAdapter` (see above), `HermesAdapter` (see above), `DeepSeekHarnessHeadlessAdapter` (see below), `ClaudeCodeAdapter`, `CodexAdapter`, `PiAdapter`,
 `OmpAdapter` and `DeepSeekHarnessAdapter` (also requires `[deepseek-harness]` and the route below):
 `image_input=True, image_mime_types=["image/png"]` on the constructor or
 `--image-input --image-mime-type image/png` on the corresponding CLI.

@@ -14,25 +14,50 @@ AIAgent.run_conversation() is synchronous, so all calls are dispatched to
 a ThreadPoolExecutor via loop.run_in_executor().
 
 Hermes-agent must be importable at runtime (e.g. via PYTHONPATH). All Hermes
-imports are lazy — inside _make_agent() and _ensure_session_db() — so the
-adapter class always loads for registry/loader purposes.
+imports are lazy — inside _make_agent(), _ensure_session_db() and, for messages
+with files, _save_files() — so the adapter class always loads for
+registry/loader purposes.
 """
 
 import asyncio
 import logging
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from typing import Any, AsyncIterator
 
+from .._file_input import FILE_SUFFIXES, _remove_files, _write_files, prompt_with_files
+from .._image_input import (
+    ImageInput,
+    ImageInputPolicy,
+    InlineFile,
+    InlineImage,
+    allowed_types,
+    extract_image_input,
+    has_attachments,
+    message_text_for_images,
+)
 from ..base_adapter import AdapterMetadata, BaseA2AAdapter
-from ..exceptions import AgentTimeoutError
+from ..exceptions import AgentTimeoutError, UserFacingError
 
 logger = logging.getLogger(__name__)
 
 _SENTINEL = object()
+
+# Seconds close() gives interrupted turns to end and remove their files. After
+# SIGTERM the process does not wait for the pool's threads.
+_CLOSE_WAIT = 5.0
+
+# What a result of run_conversation() holds when the run failed or was cut short.
+# Each can come alone, next to a final_response that quotes the error.
+_FAILURE_KEYS = ("failed", "error", "failure_reason", "interrupted")
+
+
+class _TurnStopped(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("Hermes turn stopped before the agent started")
 
 
 class _Turn:
@@ -43,10 +68,10 @@ class _Turn:
     thread, so the lock must outlive the coroutine: otherwise the next
     message on the conversation races the run on SessionDB.
 
-    ``_started``, ``_abandoned`` and ``_finished`` are shared with the worker
-    thread. ``run`` sets started and then checks abandoned; ``abandon`` sets
-    abandoned and then checks started, so one always sees the other. The lock
-    is released only on the event loop.
+    ``_started``, ``_stopped`` and ``_finished`` are shared with the worker
+    thread. ``_run`` sets started, and the call then checks stopped before each
+    step; ``interrupt`` sets stopped and then checks started, so one always sees
+    the other. The lock is released only on the event loop.
     """
 
     def __init__(self, loop: asyncio.AbstractEventLoop, lock: asyncio.Lock | None) -> None:
@@ -55,7 +80,7 @@ class _Turn:
         self._agent: Any = None
         self._submitted = False
         self._started = False
-        self._abandoned = False
+        self._stopped = False
         self._finished = False
         self._interrupted = False
 
@@ -78,13 +103,16 @@ class _Turn:
     def _run(self, call: Callable[[], Any]) -> Any:
         self._started = True
         try:
-            if self._abandoned:
-                return None
             return call()
         finally:
             self._finished = True
             with suppress(RuntimeError):  # the loop closed while this ran
                 self._loop.call_soon_threadsafe(self._release)
+
+    def check_open(self) -> None:
+        """In the thread, before each step: go on only if nobody stopped the turn."""
+        if self._stopped:
+            raise _TurnStopped
 
     def _on_done(self, future: asyncio.Future) -> None:
         if future.cancelled():  # close() dropped it from the pool's queue
@@ -98,11 +126,11 @@ class _Turn:
         if not self._submitted:
             self._release()
             return
-        self._abandoned = True
         self.interrupt("Interrupting an abandoned Hermes run failed")
 
     def interrupt(self, failure_message: str) -> None:
-        """Interrupt the run once if its thread is running; log a failure."""
+        """Stop the turn, and interrupt the run once if its thread is running; log a failure."""
+        self._stopped = True
         if self._started and not self._finished and not self._interrupted:
             try:
                 self._agent.interrupt()
@@ -151,7 +179,19 @@ class HermesAdapter(BaseA2AAdapter):
         agent_provider: dict | None = None,
         documentation_url: str | None = None,
         icon_url: str | None = None,
+        image_input: bool = False,
+        image_mime_types: Sequence[str] | None = None,
+        file_input: bool = False,
+        file_mime_types: Sequence[str] | None = None,
     ) -> None:
+        policy = ImageInputPolicy(image_input, image_mime_types)
+        self._file_types = allowed_types("file", file_input, file_mime_types, FILE_SUFFIXES)
+        self._input_types = (*policy.mime_types, *self._file_types)
+        if self._input_types:
+            # Only now: with a policy, the server refuses a card that lists image types,
+            # and a subclass that reads the files itself may have one.
+            self._image_policy = policy
+            self._rejects_attachments = False
         self._model = model
         self._provider_name = provider
         self._enabled_toolsets = enabled_toolsets
@@ -167,8 +207,11 @@ class HermesAdapter(BaseA2AAdapter):
         self._icon_url = icon_url
 
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="hermes")
+        self._closing = False  # set by close(); see _check_open()
         self._session_db = None  # lazy — see _ensure_session_db()
         self._turns: dict[str, _Turn] = {}  # task_id → turn, while a call waits on it
+        # Turns with attachments whose thread runs, also after their call is gone.
+        self._file_turns: set[asyncio.Future] = set()
         # context_id → lock. Weak: an entry lives only while a holder or waiter
         # references the lock.
         self._session_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -286,6 +329,7 @@ class HermesAdapter(BaseA2AAdapter):
     async def _begin_turn(
         self, session_id: str, context_id: str | None, deadline: float | None
     ) -> _Turn:
+        self._check_open()
         # A one-off session (no context_id) is never shared, so it needs no
         # lock, and skipping it keeps _session_locks from growing per call.
         lock = self._session_lock(session_id) if context_id else None
@@ -299,6 +343,9 @@ class HermesAdapter(BaseA2AAdapter):
                     await lock.acquire()
             except TimeoutError:
                 raise self._timeout_error() from None
+            if self._closing:  # closed while this waited
+                lock.release()
+                self._check_open()
         return _Turn(asyncio.get_running_loop(), lock)
 
     def _deadline(self) -> float | None:
@@ -319,6 +366,100 @@ class HermesAdapter(BaseA2AAdapter):
 
     def _timeout_error(self) -> AgentTimeoutError:
         return AgentTimeoutError(f"Hermes turn timed out after {self.timeout} seconds")
+
+    # ──── Internal: running the agent ────
+
+    def _takes_attachments(self, context: Any) -> bool:
+        return bool(self._input_types) and has_attachments(context)
+
+    def _submit(
+        self, turn: _Turn, agent: Any, context: Any, call: Callable[[], Any]
+    ) -> asyncio.Future:
+        future = turn.submit(self._executor, agent, call)
+        if self._takes_attachments(context):
+            self._file_turns.add(future)
+            future.add_done_callback(self._file_turns.discard)
+        return future
+
+    def _run_agent(
+        self, turn: _Turn, agent: Any, user_input: str, context: Any, **call: Any
+    ) -> dict:
+        """Run one turn, in its pool thread.
+
+        A turn's files are handled here and not in the coroutine, which can end long
+        before the agent does: they exist as long as the thread that uses them.
+        """
+        turn.check_open()
+        if not self._takes_attachments(context):
+            return agent.run_conversation(user_message=user_input, **call)
+        cleanup, step = ExitStack(), "checking"
+        try:
+            message = extract_image_input(context, self._image_policy, file_types=self._file_types)
+            turn.check_open()
+            step = "saving"
+            text = message_text_for_images(context)
+            content = self._content(text, message, cleanup, call["task_id"])
+            turn.check_open()
+            step = "running"
+            result = agent.run_conversation(user_message=content, **call)
+            if not any(map(result.get, _FAILURE_KEYS)):
+                return result
+            failure = "reported by Hermes"
+        except (UserFacingError, _TurnStopped):
+            raise  # Neither quotes the message, its files or Hermes's error.
+        except Exception as error:
+            failure = type(error).__name__
+        finally:
+            _remove_files(cleanup)
+        # Hermes's error can quote a path or file. Raised out here, it is not kept
+        # in __context__ either, where an error reporter would find it.
+        raise RuntimeError(f"Hermes file request failed while {step} ({failure})")
+
+    def _content(
+        self, text: str, message: ImageInput, cleanup: ExitStack, session_id: str
+    ) -> str | list[dict[str, Any]]:
+        """The user message for Hermes. ``cleanup`` removes the files it saves."""
+        files = [(p.media_type, p.data) for p in message.parts if isinstance(p, InlineFile)]
+        images = [part for part in message.parts if isinstance(part, InlineImage)]
+        if files:
+            if not text.strip():
+                raise UserFacingError("Hermes requires a text prompt alongside files.")
+            text = prompt_with_files(text, self._save_files(files, cleanup, session_id))
+        if not images:
+            return text
+        if not text.strip():
+            text = "What do you see in this image?"  # what Hermes's own gateways ask
+        # Hermes goes on without the images if the model's provider refuses them.
+        text += (
+            f"\n\nThe user attached {len(images)} image(s). If you have neither an image nor a "
+            "description of it, say so instead of guessing."
+        )
+        urls = [f"data:{image.media_type};base64,{image.base64_data()}" for image in images]
+        return [
+            {"type": "text", "text": text},
+            *({"type": "image_url", "image_url": {"url": url}} for url in urls),
+        ]
+
+    @staticmethod
+    def _save_files(
+        files: Sequence[tuple[str, bytes]], cleanup: ExitStack, session_id: str
+    ) -> list[str]:
+        """Save files where Hermes's gateways do; return their paths as the agent sees them.
+
+        Hermes mounts or copies this folder into the sandbox its tools run in.
+        """
+        from hermes_constants import get_hermes_dir
+        from terminal_backends.credential_files import to_agent_visible_cache_path
+
+        root = get_hermes_dir("cache/documents", "document_cache")
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        paths = [
+            to_agent_visible_cache_path(str(root / path), task_id=session_id)
+            for path in _write_files(files, str(root), cleanup)
+        ]
+        if None in paths:
+            raise UserFacingError("Hermes cannot read files in its current sandbox.")
+        return paths
 
     # ──── Internal: result inspection ────
 
@@ -375,11 +516,16 @@ class HermesAdapter(BaseA2AAdapter):
             agent = self._make_agent(session_id)
             self._turns[task_id] = turn
 
-            future = turn.submit(
-                self._executor,
+            context = kwargs.get("context")
+            future = self._submit(
+                turn,
                 agent,
-                lambda: agent.run_conversation(
-                    user_message=user_input,
+                context,
+                lambda: self._run_agent(
+                    turn,
+                    agent,
+                    user_input,
+                    context,
                     conversation_history=history,
                     task_id=session_id,
                 ),
@@ -432,10 +578,15 @@ class HermesAdapter(BaseA2AAdapter):
                 ended = True
                 queue.put_nowait(_SENTINEL)
 
+            context = kwargs.get("context")
+
             def _run():
                 try:
-                    return agent.run_conversation(
-                        user_message=user_input,
+                    return self._run_agent(
+                        turn,
+                        agent,
+                        user_input,
+                        context,
                         conversation_history=history,
                         task_id=session_id,
                         stream_callback=post,
@@ -444,7 +595,7 @@ class HermesAdapter(BaseA2AAdapter):
                     with suppress(RuntimeError):  # an abandoned run can outlive the loop
                         loop.call_soon_threadsafe(finish)
 
-            future = turn.submit(self._executor, agent, _run)
+            future = self._submit(turn, agent, context, _run)
             # The timeout bounds the whole call, so each await gets the time
             # that is left. One asyncio.timeout() around the loop would fire
             # while this generator is suspended at ``yield`` and cancel the
@@ -521,6 +672,7 @@ class HermesAdapter(BaseA2AAdapter):
                 "Hermes AI Agent \u2014 multi-purpose assistant with tool use, "
                 "persistent memory, and subagent delegation."
             ),
+            input_modes=["text", *self._input_types],
             streaming=True,
             skills=self._skills,
             provider=self._agent_provider,
@@ -531,12 +683,17 @@ class HermesAdapter(BaseA2AAdapter):
     # ──── Optional: cleanup ────
 
     async def close(self) -> None:
-        """Interrupt running agents, then shut down the thread pool.
+        """Drop the queued turns, then interrupt the running agents.
 
-        Without the interrupt a run keeps its worker thread busy, and the
-        interpreter waits for pool threads at exit.
+        In this order: an interrupt frees a worker, which would otherwise take a
+        queued turn. Without the interrupt a run keeps its worker thread busy, and
+        the interpreter waits for pool threads at exit. After SIGTERM it does not,
+        so turns with files get a moment to end and remove them.
         """
+        self._closing = True
+        self._executor.shutdown(wait=False, cancel_futures=True)
         for turn in list(self._turns.values()):
             turn.interrupt("Interrupting a Hermes run on close failed")
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        if self._file_turns:
+            await asyncio.wait(self._file_turns, timeout=_CLOSE_WAIT)
         self._session_locks.clear()
