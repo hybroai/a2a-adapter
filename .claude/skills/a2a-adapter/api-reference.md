@@ -389,7 +389,7 @@ serve_agent(adapter, host="127.0.0.1", port=9013)
 - The timeout includes checking and collecting files. If dsh fails on a message with files, the error only says "DeepSeek Harness could not process the attached files."; a message without files shows dsh's own error in the server log.
 - Do not combine them with `--session-id` or `--json` in `cli_args`. A command that runs over 60 seconds can leave a half-written file in the reply.
 
-See `examples/claude_code_agent.py`, `examples/codex_agent.py`, `examples/pi_agent.py`, `examples/hermes_agent.py` and `examples/deepseek_harness_agent.py` for complete setups.
+See `claude_code_agent.py`, `codex_agent.py`, `pi_agent.py`, `hermes_agent.py` and `deepseek_harness_agent.py` in <https://github.com/hybroai/a2a-adapter/tree/main/examples> for complete setups.
 
 ### OllamaAdapter -- Local Ollama LLM (streaming)
 

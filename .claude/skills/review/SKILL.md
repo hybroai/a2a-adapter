@@ -2,6 +2,8 @@
 name: review
 description: Review an a2a-adapter PR, branch or working-tree diff for regressions against the repository's historical bug rules. Use for pre-merge review, not implementation or formatting.
 argument-hint: "[PR number or base ref]"
+metadata:
+  internal: true
 ---
 
 # Review a change

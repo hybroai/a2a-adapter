@@ -1,6 +1,8 @@
 ---
 name: verify
 description: Run offline end-to-end checks before committing changes to the A2A server, executor, subprocess runtime, CLI or HTTP integrations. Exercises real loopback servers against local fakes, never a real agent.
+metadata:
+  internal: true
 ---
 
 # verify
