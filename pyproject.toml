@@ -5,13 +5,17 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "a2a-adapter"
 version = "0.6.0"
-description = "Convert any AI agent into an A2A Protocol server in 3 lines"
+description = "Run Claude Code, Codex, LangGraph, CrewAI, n8n or any AI agent as an A2A (Agent2Agent) protocol server, with one command or a few lines of Python"
 readme = "README.md"
 license = "Apache-2.0"
 authors = [
     {name = "HYBRO AI", email = "info@hybro.ai"}
 ]
 requires-python = ">=3.11"
+keywords = [
+    "a2a", "a2a-protocol", "a2a-server", "agent2agent", "ai-agents",
+    "claude-code", "codex", "langgraph", "langchain", "crewai", "n8n",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
