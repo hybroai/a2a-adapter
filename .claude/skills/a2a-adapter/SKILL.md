@@ -1,6 +1,6 @@
 ---
 name: a2a-adapter
-description: Use when building A2A Protocol agents, converting AI agents from any framework (LangChain, LangGraph, CrewAI, n8n, Ollama, or custom) or local coding agents (Claude Code, Codex, Antigravity CLI, Pi, omp, OpenClaw, Hermes, DeepSeek Harness) into A2A-compatible servers, or working with the a2a-adapter Python SDK
+description: Use when asked to start, run or expose a local coding agent (Claude Code, Codex, Antigravity CLI, Pi, omp, OpenClaw, Hermes, DeepSeek Harness) as an A2A (Agent2Agent) server, or to turn an agent built with LangChain, LangGraph, CrewAI, n8n, Ollama or custom Python into one. Covers the a2a-adapter CLI and Python SDK.
 ---
 
 # a2a-adapter SDK
@@ -8,6 +8,17 @@ description: Use when building A2A Protocol agents, converting AI agents from an
 Convert any AI agent into an A2A Protocol server. Adapters only answer "given text, return text" -- all protocol handling (JSON-RPC, task management, SSE streaming, push notifications) is delegated to the A2A SDK automatically.
 
 ## Install
+
+To serve an installed agent from the command line, install the CLI as an isolated tool:
+
+```bash
+uv tool install a2a-adapter                             # or: pipx install a2a-adapter
+uv tool install "a2a-adapter[images]"                   # for --image-input
+uv tool install "a2a-adapter[deepseek-harness]"         # for dsh
+uv tool install "a2a-adapter[deepseek-harness,images]"  # for dsh with --image-input
+```
+
+To use the Python SDK, install into the project's virtual environment (Python 3.11+):
 
 ```bash
 pip install a2a-adapter                    # Core (n8n, callable, ollama, CLI-backed agents)
@@ -22,10 +33,23 @@ pip install "a2a-adapter[deepseek-harness,images]"  # dsh with image input
 
 ## CLI Pattern
 
-Expose an installed local agent without writing Python:
+Expose an installed local agent without writing Python. The agent must already be installed and signed in (except dsh, whose runtime comes with its extra). Run the command from the directory the agent should work in, or pass `--cwd`; the server runs until it is stopped. Hermes has no CLI command; use `HermesAdapter` in Python.
 
 ```bash
 a2a-adapter claude --port 9010
+a2a-adapter codex --port 9011
+a2a-adapter antigravity --port 9014
+a2a-adapter pi --port 9012
+a2a-adapter omp --port 9015
+a2a-adapter dsh --port 9013    # needs [deepseek-harness] and DEEPSEEK_API_KEY
+a2a-adapter openclaw --port 9008  # works in its own workspace; needs its Gateway running, or --local
+```
+
+Check that it is up with `curl http://127.0.0.1:<port>/.well-known/agent-card.json`.
+
+Options for files and images:
+
+```bash
 a2a-adapter claude --image-input --image-mime-type image/png  # vision route, PNG only
 a2a-adapter claude --file-input                               # inline PDFs, and text files next to text
 a2a-adapter claude --file-output                              # files in replies, trusted clients only
@@ -41,15 +65,9 @@ a2a-adapter omp --file-output                                 # files in replies
 a2a-adapter dsh --provider deepseek-official --model deepseek-flash --image-input
 a2a-adapter dsh --file-input --file-mime-type text/x-log      # inline text files, text required
 a2a-adapter dsh --file-output                                 # files in replies, trusted clients only
-a2a-adapter codex --port 9011
-a2a-adapter antigravity --port 9014
 a2a-adapter antigravity --file-input --file-mime-type text/csv  # inline text files, text required
 a2a-adapter antigravity --image-input --file-input            # images and PDFs too, agy 1.6.1+, text required
 a2a-adapter antigravity --file-output                         # files in replies, trusted clients only
-a2a-adapter pi --port 9012
-a2a-adapter omp --port 9015
-a2a-adapter dsh --port 9013    # needs [deepseek-harness] and DEEPSEEK_API_KEY
-a2a-adapter openclaw --port 9008
 ```
 
 The CLI binds to `127.0.0.1` by default (unauthenticated). The agent runs tools for anyone who can reach it, so pass `--host 0.0.0.0` only together with `--auth-token` (or `A2A_AUTH_TOKEN`), which requires `Authorization: Bearer <token>` on every request except the Agent Card. `auth_token` is a single shared secret for one trust boundary (not multi-user auth); all holders share one task store, one `contextId` session namespace, and the agent's workspace.

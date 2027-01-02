@@ -3,6 +3,8 @@ name: verify-live
 description: Manual release check. Runs core A2A flows against one real installed CLI (claude, codex, antigravity, pi, omp, openclaw or dsh) and records versions and compatibility findings.
 argument-hint: <adapter> [port]
 disable-model-invocation: true
+metadata:
+  internal: true
 ---
 
 # verify-live

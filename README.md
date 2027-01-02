@@ -26,6 +26,14 @@ CrewAI, Ollama, Hermes Agent, DeepSeek Harness, and custom Python functions.
 Both need Python 3.11+ and serve the same A2A server, with an auto-generated
 Agent Card at `/.well-known/agent-card.json`.
 
+Or let your coding agent do it. Install the `a2a-adapter` skill in your project
+(needs Node.js; add `-g` for all your projects), then ask for what you need,
+such as "start Codex as an A2A server":
+
+```bash
+npx skills add hybroai/a2a-adapter
+```
+
 ## 1. Use It as an SDK
 
 Add A2A support to your own agent code. Install `a2a-adapter` into your
