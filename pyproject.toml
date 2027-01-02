@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "a2a-adapter"
-version = "0.6.0"
+version = "0.6.1"
 description = "Run Claude Code, Codex, LangGraph, CrewAI, n8n or any AI agent as an A2A (Agent2Agent) protocol server, with one command or a few lines of Python"
 readme = "README.md"
 license = "Apache-2.0"

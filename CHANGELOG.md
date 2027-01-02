@@ -8,6 +8,16 @@ Conventional Commits. Earlier entries follow
 [Keep a Changelog](https://keepachangelog.com/). This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.1](https://github.com/hybroai/a2a-adapter/compare/v0.6.0...v0.6.1) (2027-01-02)
+
+
+### Documentation
+
+* **pypi:** name Claude Code, Codex and the CLI in the summary and add keywords ([a9960f3](https://github.com/hybroai/a2a-adapter/commit/a9960f3373bf2f5238a0e6092fdfd8c27823f68d))
+* **pypi:** name Claude Code, Codex and the CLI in the summary and add keywords ([c20e992](https://github.com/hybroai/a2a-adapter/commit/c20e99203585944ea90ca9b85cdec9de7c4a17f5)), refs [#189](https://github.com/hybroai/a2a-adapter/issues/189)
+* **skills:** make the a2a-adapter skill installable in other projects ([15d41f8](https://github.com/hybroai/a2a-adapter/commit/15d41f8bfd5e1f5a3d59ab6b25d533d1ad5c0473))
+* **skills:** make the a2a-adapter skill installable in other projects ([04f5ee7](https://github.com/hybroai/a2a-adapter/commit/04f5ee76463945109834140c1afdaf6f44d32108)), refs [#190](https://github.com/hybroai/a2a-adapter/issues/190)
+
 ## [0.6.0](https://github.com/hybroai/a2a-adapter/compare/v0.5.0...v0.6.0) (2027-01-01)
 
 
