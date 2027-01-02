@@ -52,6 +52,13 @@ def test_all_extra_covers_every_framework_extra():
     assert set(extras["all"]) == expected
 
 
+def test_pypi_accepts_the_summary():
+    with open(ROOT / "pyproject.toml", "rb") as f:
+        summary = tomllib.load(f)["project"]["description"]
+    # PyPI rejects an upload whose summary is longer or has a line break.
+    assert len(summary) <= 512 and "\n" not in summary
+
+
 def test_manifest_matches_package_version():
     manifest = json.loads((ROOT / ".release-please-manifest.json").read_text())
     assert manifest == {".": _pyproject_version()}
